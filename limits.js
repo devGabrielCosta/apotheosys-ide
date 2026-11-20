@@ -1,6 +1,7 @@
 'use strict';
 
 const QUOTA_NAME = { claude: 'Claude', gemini: 'Gemini', agy3p: 'Claude/GPT via Antigravity', gpt: 'GPT (ChatGPT)' };
+const STALE_MS = 6 * 3600 * 1000;
 
 function quotaOf(value) {
   const [kind, ...rest] = String(value || '').split(':');
@@ -9,22 +10,56 @@ function quotaOf(value) {
   return /^gemini/i.test(rest.join(':')) ? 'gemini' : 'agy3p';
 }
 
-function parseResetText(t) {
+function timeOnly(text, now) {
+  const m = String(text)
+    .trim()
+    .match(/^(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([^)]*)\))?$/i);
+  if (!m) return null;
+  let h = Number(m[1]);
+  const min = Number(m[2] || 0);
+  const ap = (m[3] || '').toLowerCase();
+  if (!ap && !m[2]) return null;
+  if (h > 23 || min > 59) return null;
+  if (ap === 'pm' && h < 12) h += 12;
+  if (ap === 'am' && h === 12) h = 0;
+  const d = new Date(now);
+  d.setHours(h, min, 0, 0);
+  if (d.getTime() <= now.getTime() - 60000) d.setDate(d.getDate() + 1);
+  return d.getTime();
+}
+
+function parseResetText(t, nowArg) {
   if (!t) return null;
-  const now = new Date();
-  const norm = String(t)
+  const now = nowArg ? new Date(nowArg) : new Date();
+  const clean = String(t).replace(/\s*\([^)]*\)\s*$/, '').trim();
+  const only = timeOnly(clean, now);
+  if (only) return Math.floor(only / 1000);
+  const norm = clean
     .replace(/\b(\d{1,2})\s*(am|pm)\b/i, '$1:00 $2')
     .replace(/(\d)(am|pm)\b/i, '$1 $2')
-    .replace(/^(\w{3} \d{1,2}),?\s*/, `$1, ${now.getFullYear()} `);
+    .replace(/^(\w{3,9}\.? \d{1,2})(?:st|nd|rd|th)?,?\s*(?!\d{4})/i, `$1, ${now.getFullYear()} `);
   let ms = Date.parse(norm);
   if (Number.isNaN(ms)) return null;
-  if (ms < now.getTime() - 86400000) ms = new Date(ms).setFullYear(now.getFullYear() + 1);
+  if (ms < now.getTime() - 86400000) {
+    const d = new Date(ms);
+    d.setFullYear(d.getFullYear() + 1);
+    ms = d.getTime();
+  }
   return Math.floor(ms / 1000);
 }
 
-function windowsFor(key, subUsage, live) {
+function fresh(reading, nowMs) {
+  return !!reading && (!reading.at || nowMs - reading.at < STALE_MS);
+}
+
+function windowsFor(key, subUsage, live, nowMs) {
+  const now = nowMs || Date.now();
+  const usage = subUsage || {};
   if (key === 'claude') {
-    const base = ((subUsage.claude && subUsage.claude.windows) || []).map((w) => ({ key: w.key, label: w.label, utilization: w.utilization, resetsAt: parseResetText(w.resets) }));
+    const reading = usage.claude;
+    const base = ((reading && reading.windows) || [])
+      .map((w) => ({ key: w.key, label: w.label, utilization: w.utilization, resetsAt: parseResetText(w.resets, now) }))
+      .filter((w) => w.resetsAt || fresh(reading, now));
     Object.entries(live || {}).forEach(([k, v]) => {
       if (!v || v.utilization == null) return;
       const w = base.find((x) => x.key === k);
@@ -35,9 +70,14 @@ function windowsFor(key, subUsage, live) {
     });
     return base;
   }
-  const groups = (subUsage.gemini && subUsage.gemini.groups) || [];
+  if (key === 'gpt') {
+    const reading = usage.gpt;
+    return ((reading && reading.windows) || []).filter((w) => w.resetsAt || fresh(reading, now));
+  }
+  const reading = usage.gemini;
+  const groups = (reading && reading.groups) || [];
   const g = groups.find((x) => (key === 'gemini' ? /gemini/i.test(x.name) : !/gemini/i.test(x.name)));
-  return g ? g.windows : [];
+  return g ? g.windows.filter((w) => w.resetsAt || fresh(reading, now)) : [];
 }
 
 function quotaStatus(key, { subUsage, live, forced, threshold }) {
@@ -51,7 +91,7 @@ function quotaStatus(key, { subUsage, live, forced, threshold }) {
     if (w.utilization > worst) worst = w.utilization;
     if (w.utilization >= threshold && (!w.resetsAt || w.resetsAt > now)) {
       if (!until || (w.resetsAt && w.resetsAt > until)) until = w.resetsAt || null;
-      reason = `${Math.round(w.utilization * 100)}% da ${/5|five|sess/i.test(w.key + w.label) ? 'janela de 5h' : 'semana'}`;
+      reason = `${Math.round(w.utilization * 100)}% da ${/5|five|sess/i.test(`${w.key} ${w.label}`) ? 'janela de 5h' : 'semana'}`;
     }
   });
   return { exhausted: !!reason, until, reason, worst };
@@ -70,10 +110,11 @@ const FALLBACK_ORDER = {
   gpt: [/^claude:opus$/, /^claude:/, /^gemini:claude-opus/, /^gemini:gemini-4-neon$/, /^gemini:/],
 };
 
-function pickFallback(current, choices, statusOf) {
+function pickFallback(current, choices, statusOf, skip) {
   const from = quotaOf(current);
+  const avoid = new Set([from, ...(skip || [])]);
   for (const re of FALLBACK_ORDER[from] || []) {
-    const c = choices.find((x) => re.test(x.value) && x.value !== current && quotaOf(x.value) !== from && !statusOf(quotaOf(x.value)).exhausted);
+    const c = choices.find((x) => re.test(x.value) && x.value !== current && !avoid.has(quotaOf(x.value)) && !statusOf(quotaOf(x.value)).exhausted);
     if (c) return c.value;
   }
   return null;

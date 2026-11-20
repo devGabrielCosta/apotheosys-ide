@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { onPath } = require('../lib/proc');
 
 const WIN = process.platform === 'win32';
 const EDITOR_DIRS = ['.vscode', '.vscode-insiders', '.cursor', '.windsurf', '.vscode-oss', '.vscode-server'];
@@ -12,18 +13,6 @@ function exists(p) {
   } catch {
     return false;
   }
-}
-
-function onPath(name) {
-  const exts = WIN ? (process.env.PATHEXT || '.EXE;.CMD;.BAT').split(';').map((e) => e.toLowerCase()) : [''];
-  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
-    if (!dir) continue;
-    for (const ext of exts) {
-      const p = path.join(dir, name + ext);
-      if (exists(p)) return p;
-    }
-  }
-  return null;
 }
 
 function claudeFromEditors() {

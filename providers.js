@@ -1,44 +1,12 @@
 'use strict';
-const cp = require('child_process');
 const path = require('path');
+const proc = require('./lib/proc');
 const { findClaude } = require('./engines/claude');
 const { findAgy } = require('./engines/gemini');
 const { findOnPath, onPath } = require('./engines/locate');
 
-function run(exe, args, timeoutMs) {
-  return new Promise((resolve) => {
-    let out = '';
-    let err = '';
-    let done = false;
-    let child;
-    const finish = (r) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve(r);
-    };
-    try {
-      child = cp.spawn(exe, args, { windowsHide: true, shell: !path.isAbsolute(exe), env: process.env });
-    } catch (e) {
-      return resolve({ code: -1, out: '', err: e.message, missing: true });
-    }
-    const timer = setTimeout(() => {
-      try {
-        child.kill();
-      } catch {
-      }
-      finish({ code: -1, out, err: err || 'tempo esgotado' });
-    }, timeoutMs);
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (d) => (out += d));
-    child.stderr.on('data', (d) => (err += d));
-    child.on('error', (e) => finish({ code: -1, out, err: e.message, missing: e.code === 'ENOENT' }));
-    child.on('close', (code) => {
-      const missing = !out.trim() && (code === 9009 || code === 127 || /not recognized|reconhecido|command not found/i.test(err));
-      finish({ code, out, err, missing });
-    });
-  });
+function run(exe, args, timeoutMs, input) {
+  return proc.run(exe, args, { timeoutMs, input });
 }
 
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -152,7 +120,7 @@ const PROVIDERS = {
       if (r.missing) return { status: 'missing', detail: 'Codex CLI não encontrado' };
       const text = `${r.out}\n${r.err}`;
       if (/not logged in/i.test(text) || !/logged in/i.test(text)) return { status: 'disconnected', detail: 'Não conectado' };
-      const acpOk = require('path').isAbsolute(ctx.acpExe) || !!onPath(ctx.acpExe);
+      const acpOk = (path.isAbsolute(ctx.acpExe) && proc.isFile(ctx.acpExe)) || !!onPath(ctx.acpExe);
       if (!acpOk) return { status: 'missing', detail: 'Logado, mas falta o adaptador codex-acp' };
       const how = (text.match(/logged in (?:using|with) ([^\r\n]+)/i) || [])[1] || 'ChatGPT';
       const cached = ctx.cachedModels && ctx.cachedModels.length ? ctx.cachedModels : null;
@@ -230,7 +198,7 @@ async function fetchClaudeUsage(exe) {
 }
 
 async function fetchGeminiUsage(exe) {
-  const r = await run(exe, ['-p', '/usage', '--output-format', 'json', '--print-timeout', '60s'], 45000);
+  const r = await run(exe, ['-p', '/usage', '--output-format', 'json', '--print-timeout', '60s'], 75000);
   let data = null;
   try {
     data = JSON.parse(r.out.slice(r.out.indexOf('{')));
@@ -242,7 +210,7 @@ async function fetchGeminiUsage(exe) {
     windows: (g.buckets || []).map((b) => ({
       key: b.window === '5h' ? 'five_hour' : b.window === 'weekly' ? 'seven_day' : b.window,
       label: b.window === '5h' ? 'Janela de 5h' : b.window === 'weekly' ? 'Semana' : b.name,
-      utilization: Math.max(0, Math.min(1, 1 - Number(b.remaining_fraction))),
+      utilization: Number.isFinite(Number(b.remaining_fraction)) ? Math.max(0, Math.min(1, 1 - Number(b.remaining_fraction))) : 0,
       resetsAt: b.reset_time ? Math.floor(Date.parse(b.reset_time) / 1000) : null,
     })),
   }));

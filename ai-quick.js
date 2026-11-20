@@ -1,51 +1,114 @@
 'use strict';
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
 const { run } = require('./providers');
 
-function extractJson(text) {
-  const s = String(text || '');
-  const start = s.indexOf('{');
-  const end = s.lastIndexOf('}');
-  if (start < 0 || end <= start) return null;
+function parseCandidate(text) {
   try {
-    return JSON.parse(s.slice(start, end + 1));
+    return JSON.parse(text);
   } catch {
     return null;
   }
 }
 
+function balancedObjects(s) {
+  const out = [];
+  for (let i = s.indexOf('{'); i >= 0; i = s.indexOf('{', i + 1)) {
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    for (let j = i; j < s.length; j++) {
+      const ch = s[j];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') inStr = true;
+      else if (ch === '{') depth++;
+      else if (ch === '}' && --depth === 0) {
+        out.push(s.slice(i, j + 1));
+        break;
+      }
+    }
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function extractJson(text) {
+  const s = String(text || '');
+  const fences = [...s.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/gi)].map((m) => m[1]);
+  for (const f of fences) {
+    const j = parseCandidate(f.trim());
+    if (j && typeof j === 'object') return j;
+  }
+  const whole = parseCandidate(s.trim());
+  if (whole && typeof whole === 'object') return whole;
+  const objs = balancedObjects(s).sort((x, y) => y.length - x.length);
+  for (const o of objs) {
+    const j = parseCandidate(o);
+    if (j && typeof j === 'object') return j;
+  }
+  return null;
+}
+
 async function askClaude(exe, prompt) {
-  const r = await run(
-    exe,
-    ['-p', prompt, '--model', 'haiku', '--output-format', 'json', '--strict-mcp-config', '--disable-slash-commands', '--tools', '', '--no-session-persistence'],
-    120000
-  );
+  const r = await run(exe, ['-p', '--model', 'haiku', '--output-format', 'json', '--strict-mcp-config', '--disable-slash-commands', '--tools', '', '--no-session-persistence'], 120000, prompt);
   const outer = extractJson(r.out);
   if (!outer) throw new Error((r.err || r.out || 'sem resposta').trim().slice(-300));
   if (outer.is_error) throw new Error(String(outer.result || 'erro do Claude').slice(0, 300));
   return extractJson(outer.result);
 }
 
-async function askGemini(exe, prompt) {
-  const r = await run(exe, ['-p', prompt, '--output-format', 'text', '--mode', 'plan', '--model', 'gemini-3.8-flash-low', '--print-timeout', '100s'], 120000);
-  return extractJson(r.out);
+async function askGemini(exe, prompt, model) {
+  const args = ['-p', prompt, '--output-format', 'text', '--mode', 'plan', '--print-timeout', '100s'];
+  if (model) args.push('--model', model);
+  const r = await run(exe, args, 130000);
+  const j = extractJson(r.out);
+  if (!j && r.code !== 0) throw new Error((r.err || r.out || 'sem resposta').trim().slice(-300));
+  return j;
 }
 
-async function quickAI(prompt, { claudeExe, agyExe }) {
-  const errors = [];
-  if (claudeExe) {
+async function askGpt(exe, prompt) {
+  const file = path.join(os.tmpdir(), `apotheosys-quick-${crypto.randomUUID()}.txt`);
+  try {
+    const r = await run(exe, ['exec', '--skip-git-repo-check', '--ephemeral', '-s', 'read-only', '-o', file, '-'], 150000, prompt);
+    let last = '';
     try {
-      const j = await askClaude(claudeExe, prompt);
-      if (j) return j;
-    } catch (e) {
-      errors.push('Claude: ' + e.message);
-    }
+      last = fs.readFileSync(file, 'utf8');
+    } catch {}
+    const j = extractJson(last || r.out);
+    if (!j && r.code !== 0) throw new Error((r.err || 'sem resposta').trim().slice(-300));
+    return j;
+  } finally {
+    try {
+      fs.unlinkSync(file);
+    } catch {}
   }
-  if (agyExe) {
+}
+
+const ASKERS = {
+  claude: (x, p) => askClaude(x.claudeExe, p),
+  gemini: (x, p) => askGemini(x.agyExe, p, x.geminiModel),
+  gpt: (x, p) => askGpt(x.gptExe, p),
+};
+const EXE_KEY = { claude: 'claudeExe', gemini: 'agyExe', gpt: 'gptExe' };
+
+async function quickAI(prompt, exes) {
+  const x = exes || {};
+  const order = (x.order && x.order.length ? x.order : ['claude', 'gemini', 'gpt']).filter((id) => x[EXE_KEY[id]]);
+  const errors = [];
+  for (const id of order) {
     try {
-      const j = await askGemini(agyExe, prompt);
+      const j = await ASKERS[id](x, prompt);
       if (j) return j;
+      errors.push(`${id}: resposta sem JSON`);
     } catch (e) {
-      errors.push('Gemini: ' + e.message);
+      errors.push(`${id}: ${e.message}`);
     }
   }
   throw new Error(errors.join(' | ') || 'nenhuma IA disponível para validar');
