@@ -1,0 +1,361 @@
+{
+  "name": "apotheosys",
+  "displayName": "Apotheosys",
+  "description": "Central de IAs no VS Code: Claude, Gemini e GPT orquestrando agentes juntos, com regras, memória, skills e limites de uso.",
+  "publisher": "matheus-local",
+  "version": "1.2.0",
+  "icon": "media/logo.png",
+  "license": "UNLICENSED",
+  "private": true,
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": [
+    "AI",
+    "Chat",
+    "Machine Learning",
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "secondarySidebar": [
+        {
+          "id": "apotheosys",
+          "title": "Apotheosys",
+          "icon": "media/icon.svg"
+        }
+      ],
+      "activitybar": [
+        {
+          "id": "apotheosys-hub",
+          "title": "Apotheosys",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "apotheosys": [
+        {
+          "type": "webview",
+          "id": "apotheosys.chat",
+          "name": "Apotheosys"
+        }
+      ],
+      "apotheosys-hub": [
+        {
+          "type": "webview",
+          "id": "apotheosys.hub",
+          "name": "Central"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "apotheosys.focus",
+        "title": "Apotheosys: Abrir chat"
+      },
+      {
+        "command": "apotheosys.newChat",
+        "title": "Apotheosys: Nova conversa",
+        "icon": "$(add)"
+      },
+      {
+        "command": "apotheosys.history",
+        "title": "Apotheosys: Conversas salvas",
+        "icon": "$(history)"
+      },
+      {
+        "command": "apotheosys.restart",
+        "title": "Apotheosys: Reiniciar o orquestrador",
+        "icon": "$(debug-restart)"
+      },
+      {
+        "command": "apotheosys.accounts",
+        "title": "Apotheosys: Suas IAs (conectar contas)",
+        "icon": "$(account)"
+      },
+      {
+        "command": "apotheosys.settings",
+        "title": "Apotheosys: Configurações (o que os agentes podem fazer)",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "apotheosys.export",
+        "title": "Apotheosys: Exportar conversa (Markdown)",
+        "icon": "$(export)"
+      },
+      {
+        "command": "apotheosys.rules",
+        "title": "Apotheosys: Gerenciar regras",
+        "icon": "$(law)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "apotheosys.newChat",
+          "when": "view == apotheosys.chat",
+          "group": "navigation@1"
+        },
+        {
+          "command": "apotheosys.history",
+          "when": "view == apotheosys.chat",
+          "group": "navigation@2"
+        },
+        {
+          "command": "apotheosys.rules",
+          "when": "view == apotheosys.chat",
+          "group": "navigation@3"
+        },
+        {
+          "command": "apotheosys.accounts",
+          "when": "view == apotheosys.chat",
+          "group": "navigation@3"
+        },
+        {
+          "command": "apotheosys.settings",
+          "when": "view == apotheosys.chat",
+          "group": "navigation@4"
+        },
+        {
+          "command": "apotheosys.restart",
+          "when": "view == apotheosys.chat",
+          "group": "more@1"
+        },
+        {
+          "command": "apotheosys.export",
+          "when": "view == apotheosys.chat",
+          "group": "more@2"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "apotheosys.focus",
+        "key": "ctrl+alt+g"
+      }
+    ],
+    "configuration": {
+      "title": "Apotheosys",
+      "properties": {
+        "apotheosys.path": {
+          "type": "string",
+          "default": "",
+          "description": "Caminho do executável agy. Vazio = %LOCALAPPDATA%\\agy\\bin\\agy.exe ou 'agy' do PATH."
+        },
+        "apotheosys.claudePath": {
+          "type": "string",
+          "default": "",
+          "description": "Caminho do executável do Claude Code. Vazio = o claude.exe que vem com a extensão do Claude Code."
+        },
+        "apotheosys.access.level": {
+          "type": "string",
+          "enum": [
+            "ask",
+            "edits",
+            "auto",
+            "full"
+          ],
+          "default": "auto",
+          "enumDescriptions": [
+            "Pede permissão para editar e para rodar comandos",
+            "Edita arquivos sem pedir; pede para comandos",
+            "Edita e roda comandos seguros sem pedir; pede antes de ações irreversíveis",
+            "Acesso total: faz qualquer coisa sem pedir"
+          ],
+          "description": "O que os agentes podem fazer sem pedir permissão."
+        },
+        "apotheosys.access.wholeComputer": {
+          "type": "boolean",
+          "default": false,
+          "description": "Deixa os agentes lerem e editarem arquivos em qualquer pasta do computador (todas as unidades), não só no projeto."
+        },
+        "apotheosys.access.folders": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Pastas extras que os agentes podem acessar além do projeto."
+        },
+        "apotheosys.access.admin": {
+          "type": "boolean",
+          "default": false,
+          "description": "Deixa os agentes pedirem elevação de administrador (o Windows mostra o aviso do UAC)."
+        },
+        "apotheosys.access.web": {
+          "type": "boolean",
+          "default": true,
+          "description": "Deixa os agentes buscarem e lerem páginas na internet."
+        },
+        "apotheosys.limits.autoSwitch": {
+          "type": "boolean",
+          "default": true,
+          "description": "Quando a IA do orquestrador (ou de um agente) bater o limite da assinatura, troca sozinho para outra IA com limite sobrando, passando um resumo da conversa."
+        },
+        "apotheosys.limits.threshold": {
+          "type": "number",
+          "default": 0.95,
+          "minimum": 0.5,
+          "maximum": 1,
+          "description": "A partir de quanto do limite (0 a 1) uma IA é tratada como esgotada. 0.95 = 95%."
+        },
+        "apotheosys.codexPath": {
+          "type": "string",
+          "default": "",
+          "description": "Caminho do Codex CLI (GPT). Vazio = 'codex' do PATH."
+        },
+        "apotheosys.codexAcpPath": {
+          "type": "string",
+          "default": "",
+          "description": "Caminho do adaptador codex-acp. Vazio = 'codex-acp' do PATH."
+        },
+        "apotheosys.sessions.restoreLast": {
+          "type": "boolean",
+          "default": true,
+          "description": "Ao abrir o VS Code, reabre a última conversa desta pasta."
+        },
+        "apotheosys.rules.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Usar as regras do usuário (globais e do projeto)."
+        },
+        "apotheosys.memory.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Usar a memória de longo prazo."
+        },
+        "apotheosys.memory.autoSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Deixar a IA guardar memórias sozinha (com etiquetas e contexto)."
+        },
+        "apotheosys.memory.perMessage": {
+          "type": "number",
+          "default": 3,
+          "minimum": 0,
+          "maximum": 10,
+          "description": "Quantas memórias relevantes entram automaticamente em cada mensagem."
+        },
+        "apotheosys.skills.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Oferecer as skills (SKILL.md) ao orquestrador."
+        },
+        "apotheosys.skills.disabled": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Skills desligadas no Apotheosys."
+        },
+        "apotheosys.nodePath": {
+          "type": "string",
+          "default": "",
+          "description": "Node usado para rodar os servidores MCP do Apotheosys. Vazio = o Node embutido no próprio editor (recomendado)."
+        },
+        "apotheosys.subagents.maxMinutes": {
+          "type": "number",
+          "default": 10,
+          "minimum": 0,
+          "description": "Avisa quando um subagente passa desse tempo (minutos) rodando. 0 desliga."
+        },
+        "apotheosys.subagents.maxSteps": {
+          "type": "number",
+          "default": 80,
+          "minimum": 0,
+          "description": "Avisa quando um subagente passa desse número de passos. 0 desliga."
+        },
+        "apotheosys.subagents.autoKill": {
+          "type": "boolean",
+          "default": false,
+          "description": "Encerra sozinho o subagente que passar dos limites, em vez de só avisar."
+        },
+        "apotheosys.disabledProviders": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "gemini",
+              "gpt"
+            ]
+          },
+          "default": [],
+          "description": "IAs desligadas no Apotheosys (continuam logadas, mas não orquestram, não viram agente e não entram na reserva)."
+        }
+      }
+    },
+    "walkthroughs": [
+      {
+        "id": "apotheosys.start",
+        "title": "Comece com o Apotheosys",
+        "description": "Conecte suas IAs e coloque o orquestrador para trabalhar.",
+        "steps": [
+          {
+            "id": "connect",
+            "title": "Conecte suas IAs",
+            "description": "O Apotheosys usa as contas que você já tem: Claude Code, Antigravity (Gemini) e Codex (GPT). Nada de chave de API.\n[Abrir contas](command:apotheosys.accounts)",
+            "media": {
+              "markdown": "media/walkthrough/connect.md"
+            }
+          },
+          {
+            "id": "chat",
+            "title": "Abra o chat e escolha o orquestrador",
+            "description": "O chat fica na barra lateral secundária. Embaixo você escolhe quem orquestra e o nível de autonomia.\n[Abrir o chat](command:apotheosys.focus)",
+            "media": {
+              "markdown": "media/walkthrough/chat.md"
+            }
+          },
+          {
+            "id": "rules",
+            "title": "Diga como os agentes devem trabalhar",
+            "description": "Regras em texto livre, validadas por IA, para o projeto ou para todos.\n[Abrir regras](command:apotheosys.rules)",
+            "media": {
+              "markdown": "media/walkthrough/rules.md"
+            }
+          },
+          {
+            "id": "access",
+            "title": "Decida o que os agentes podem fazer",
+            "description": "De \"pedir tudo\" até \"acesso total\", com pastas liberadas e limites de uso.\n[Abrir configurações](command:apotheosys.settings)",
+            "media": {
+              "markdown": "media/walkthrough/access.md"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "keywords": [
+    "ai",
+    "agents",
+    "claude",
+    "gemini",
+    "gpt",
+    "codex",
+    "orchestrator",
+    "multi-agent",
+    "antigravity",
+    "chat"
+  ],
+  "galleryBanner": {
+    "color": "#141428",
+    "theme": "dark"
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Em pastas não confiáveis os agentes só leem e propõem; não editam nem rodam comandos."
+    }
+  }
+}
