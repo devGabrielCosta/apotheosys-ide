@@ -1,0 +1,96 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { orchestratorPrompt } = require('../orchestrator/prompt');
+
+const DASH_RE = /[\u2013\u2014]/;
+
+test('orchestratorPrompt varia conforme git, lead, repoMap, routing, verify e access.level', () => {
+  const baseRepoSmall = {
+    name: 'mini-app',
+    sizeTier: 'small',
+    approxFiles: 6,
+    capped: false,
+    isGit: true,
+    stack: ['Node'],
+    packageManager: 'npm',
+    topDirs: ['src'],
+    scripts: { test: 'npm test', lint: 'npm run lint' },
+  };
+  const baseRepoLarge = {
+    ...baseRepoSmall,
+    name: 'mega-app',
+    sizeTier: 'large',
+    approxFiles: 250,
+    isGit: false,
+  };
+
+  const withGit = orchestratorPrompt({
+    cwd: 'C:/proj',
+    lead: 'gemini',
+    helpers: { claude: true, gpt: true },
+    repos: { root: true, list: [] },
+    repoMap: baseRepoSmall,
+    routing: true,
+    verify: { enabled: true, maxCycles: 2 },
+    access: { level: 'full' },
+  });
+  assert.match(withGit, /rodam isolados em git worktree/);
+  assert.match(withGit, /invoke_subagent/);
+  assert.match(withGit, /## Subagentes em segundo plano/);
+  assert.match(withGit, /Este projeto é pequeno/);
+  assert.match(withGit, /## Roteamento inteligente de modelos/);
+  assert.match(withGit, /## Verificar antes de entregar/);
+  assert.match(withGit, /test: `npm test`/);
+  assert.match(withGit, /git diff/);
+  assert.match(withGit, /até 2 ciclos/);
+  assert.equal(DASH_RE.test(withGit), false);
+
+  const withoutGit = orchestratorPrompt({
+    cwd: 'C:/sem-git',
+    lead: 'claude',
+    helpers: { gemini: true, gpt: true },
+    repos: { root: false, list: [] },
+    repoMap: baseRepoLarge,
+    routing: true,
+    verify: { enabled: true, maxCycles: 2 },
+    access: { level: 'ask' },
+  });
+  assert.match(withoutGit, /Esta pasta NÃO é um repositório git e não tem repositórios dentro/);
+  assert.doesNotMatch(withoutGit, /invoke_subagent/);
+  assert.doesNotMatch(withoutGit, /## Subagentes em segundo plano/);
+  assert.match(withoutGit, /Base média\/grande/);
+  assert.match(withoutGit, /ask_gemini \(servidor "gemini"\), com cwd = "C:\/sem-git" e mode "plan"\./);
+  assert.doesNotMatch(withoutGit, /ask_gemini[^\n]*mode "edit"/);
+  assert.doesNotMatch(withoutGit, /Faça uma revisão enxuta do `git diff`/);
+  assert.equal(DASH_RE.test(withoutGit), false);
+
+  const gptLeadEdit = orchestratorPrompt({
+    cwd: 'C:/proj-gpt',
+    lead: 'gpt',
+    helpers: { gemini: true, claude: true },
+    repos: { root: true, list: [] },
+    repoMap: baseRepoLarge,
+    routing: false,
+    verify: { enabled: false },
+    access: { level: 'edits' },
+  });
+  assert.doesNotMatch(gptLeadEdit, /invoke_subagent/);
+  assert.doesNotMatch(gptLeadEdit, /## Subagentes em segundo plano/);
+  assert.doesNotMatch(gptLeadEdit, /## Roteamento inteligente de modelos/);
+  assert.doesNotMatch(gptLeadEdit, /## Verificar antes de entregar/);
+  assert.match(gptLeadEdit, /ask_gemini \(servidor "gemini"\), com cwd = "C:\/proj-gpt", usando mode "plan" para leitura e análise ou mode "edit" quando precisar alterar arquivos/);
+  assert.equal(DASH_RE.test(gptLeadEdit), false);
+
+  const claudeLeadAuto = orchestratorPrompt({
+    cwd: 'C:/proj-auto',
+    lead: 'claude',
+    helpers: { gemini: true },
+    repos: { root: true, list: [] },
+    access: { level: 'auto' },
+  });
+  assert.match(claudeLeadAuto, /ask_gemini[^\n]*mode "edit"/);
+  assert.match(claudeLeadAuto, /\(isolation: "worktree"\)/);
+  assert.match(claudeLeadAuto, /Regra de encapsulamento em agentes/);
+  assert.equal(DASH_RE.test(claudeLeadAuto), false);
+});

@@ -1,0 +1,24 @@
+{
+	"name": "apotheosys-theme",
+	"displayName": "Apotheosys Theme",
+	"description": "Tema oficial da Apotheosys IDE",
+	"version": "1.0.0",
+	"publisher": "vscode",
+	"license": "MIT",
+	"engines": {
+		"vscode": "*"
+	},
+	"categories": [
+		"Themes"
+	],
+	"contributes": {
+		"themes": [
+			{
+				"id": "Apotheosys Dark",
+				"label": "Apotheosys Dark",
+				"uiTheme": "vs-dark",
+				"path": "./themes/apotheosys-dark.json"
+			}
+		]
+	}
+}

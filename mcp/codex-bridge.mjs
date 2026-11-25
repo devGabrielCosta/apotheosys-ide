@@ -1,12 +1,13 @@
-
-import { spawn } from "node:child_process";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { readFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import readline from "node:readline";
+import { randomUUID } from "node:crypto";
+import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, text } from "./lib/server.mjs";
 
 const CODEX = process.env.CODEX_PATH || "codex";
-const DEFAULT_TIMEOUT_S = Number(process.env.CODEX_TIMEOUT_S || 900);
+const DEFAULT_TIMEOUT_S = clampTimeout(process.env.CODEX_TIMEOUT_S, 900);
+const LIMIT = /usage limit|rate.?limit|limit (reached|exceeded)|reached your|quota|exhausted|resource_exhausted|\b429\b|too many requests|out of (credits|usage)/i;
+const EFFORTS = ["minimal", "low", "medium", "high", "xhigh"];
 
 const TOOLS = [
   {
@@ -14,7 +15,7 @@ const TOOLS = [
     description:
       "Delega uma tarefa para um agente GPT (Codex CLI, conta do ChatGPT do usuário). Bom para código, " +
       "depuração, raciocínio e segunda opinião. Mande um pacote enxuto: objetivo, critério de pronto, caminhos " +
-      "dos arquivos. mode 'plan' só lê; 'edit' pode editar arquivos e rodar comandos no projeto.",
+      "dos arquivos. mode 'plan' só lê; 'edit' pode editar arquivos e rodar comandos no projeto, se o usuário liberou.",
     inputSchema: {
       type: "object",
       properties: {
@@ -22,107 +23,57 @@ const TOOLS = [
         cwd: { type: "string", description: "Pasta do projeto (caminho absoluto)." },
         mode: { type: "string", enum: ["plan", "edit"], description: "plan (padrão) só lê; edit pode editar." },
         model: { type: "string", description: "Modelo opcional do Codex. Padrão: o configurado no Codex." },
-        timeout_seconds: { type: "number", description: `Limite de tempo. Padrão: ${DEFAULT_TIMEOUT_S}.` },
+        effort: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh"], description: "Esforço de raciocínio opcional: low para tarefa simples, high para a difícil." },
+        timeout_seconds: { type: "number", description: `Limite de tempo (máximo 3600). Padrão: ${DEFAULT_TIMEOUT_S}.` },
       },
       required: ["prompt"],
     },
   },
 ];
 
-const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
-
-function runCodex({ prompt, cwd, mode, model, timeout_seconds }) {
-  return new Promise((resolve) => {
-    const timeout = Math.max(10, Number(timeout_seconds) || DEFAULT_TIMEOUT_S);
-    const access = process.env.APO_ACCESS || "edits";
-    const outFile = join(tmpdir(), `apotheosys-gpt-${process.pid}-${Date.now()}.txt`);
-    const tail = "\n\nNo final, responda só neste formato curto: RESUMO (até 5 linhas) · ARQUIVOS alterados · PENDÊNCIAS.";
-    const args = ["exec", "--skip-git-repo-check", "--ephemeral", "-o", outFile];
-    if (mode === "edit") {
-      if (access === "full") args.push("--dangerously-bypass-approvals-and-sandbox");
-      else args.push("-s", "workspace-write");
-    } else args.push("-s", "read-only");
-    if (model) args.push("-m", model);
-    (process.env.APO_ADD_DIRS || "").split("|").filter(Boolean).forEach((d) => args.push("--add-dir", d));
-    args.push("-");
-
-    let out = "";
-    let err = "";
-    let child;
+async function askGpt(a, ctx) {
+  if (!a.prompt || typeof a.prompt !== "string") return text("Falta o 'prompt'.", true);
+  const cwd = resolveCwd(a.cwd);
+  const model = safeOption(a.model, "model");
+  const timeout = clampTimeout(a.timeout_seconds, DEFAULT_TIMEOUT_S);
+  const access = accessLevel();
+  const editing = a.mode === "edit" && access !== "plan" && access !== "ask";
+  const outFile = join(tmpdir(), `apotheosys-gpt-${randomUUID()}.txt`);
+  const args = ["exec", "--skip-git-repo-check", "--ephemeral", "-o", outFile];
+  if (editing) {
+    if (access === "full") args.push("--dangerously-bypass-approvals-and-sandbox");
+    else args.push("-s", "workspace-write");
+  } else args.push("-s", "read-only");
+  if (model) args.push("-m", model);
+  const effort = safeOption(a.effort, "effort");
+  if (effort && !EFFORTS.includes(effort)) return text(`Esforço inválido: ${effort}.`, true);
+  if (effort) args.push("-c", `model_reasoning_effort="${effort}"`);
+  validAddDirs().forEach((d) => args.push("--add-dir", d));
+  args.push("-");
+  const tail = "\n\nNo final, responda só neste formato curto: RESUMO (até 5 linhas) · ARQUIVOS alterados · PENDÊNCIAS.";
+  const note = a.mode === "edit" && !editing ? "\n\n[O usuário não liberou edição agora: só leia e proponha.]" : "";
+  ctx.progress("GPT trabalhando");
+  try {
+    const r = await runChild(CODEX, args, { cwd, input: a.prompt + note + tail, timeoutMs: timeout * 1000, ctx });
+    if (r.cancelled) return text("Cancelado.", true);
+    if (r.timedOut) return text(`Tempo esgotado (${timeout}s).`, true);
+    if (r.spawnError) return text(`Falha ao iniciar o Codex (${CODEX}): ${r.err}`, true);
+    let last = "";
     try {
-      child = spawn(CODEX, args, {
-        cwd: cwd && existsSync(cwd) ? cwd : process.cwd(),
-        windowsHide: true,
-        stdio: ["pipe", "pipe", "pipe"],
-        shell: !/[\\/]/.test(CODEX),
-      });
-    } catch (e) {
-      return resolve({ ok: false, text: `Falha ao iniciar o Codex (${CODEX}): ${e.message}` });
-    }
-    child.stdin.end(prompt + tail);
-    const killer = setTimeout(() => {
-      child.kill();
-      resolve({ ok: false, text: `Tempo esgotado (${timeout}s).` });
-    }, timeout * 1000);
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (d) => (out += d));
-    child.stderr.on("data", (d) => (err += d));
-    child.on("error", (e) => {
-      clearTimeout(killer);
-      resolve({ ok: false, text: `Erro ao rodar o Codex: ${e.message}` });
-    });
-    child.on("close", (code) => {
-      clearTimeout(killer);
-      let last = "";
-      try {
-        last = readFileSync(outFile, "utf8").trim();
-        unlinkSync(outFile);
-      } catch {
-      }
-      if (code === 0 && (last || out.trim())) return resolve({ ok: true, text: last || out.trim() });
-      const hint = /login|auth|sign in/i.test(err + out) ? "\n\nO Codex parece não estar logado. Peça ao usuário para conectar o GPT no Apotheosys." : "";
-      resolve({ ok: false, text: `Codex saiu com código ${code}.\n${last || out.trim()}\n${err.trim().slice(-2000)}${hint}`.trim() });
-    });
-  });
+      last = readFileSync(outFile, "utf8").trim();
+    } catch {}
+    if (r.code === 0 && (last || r.out.trim())) return text(last || r.out.trim());
+    const hint = LIMIT.test(r.err + r.out + last)
+      ? "\n\nLIMITE: o GPT atingiu o limite de uso da conta. Delegue esta parte para outra IA conectada."
+      : /login|auth|sign in/i.test(r.err + r.out)
+        ? "\n\nO Codex parece não estar logado. Peça ao usuário para conectar o GPT no Apotheosys."
+        : "";
+    return text(`Codex saiu com código ${r.code}.\n${last || r.out.trim()}\n${r.err.trim().slice(-2000)}${hint}`.trim(), true);
+  } finally {
+    try {
+      unlinkSync(outFile);
+    } catch {}
+  }
 }
 
-readline.createInterface({ input: process.stdin }).on("line", async (line) => {
-  line = line.replace(/^﻿/, "");
-  if (!line.trim()) return;
-  let msg;
-  try {
-    msg = JSON.parse(line);
-  } catch {
-    return send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
-  }
-  const { id, method, params } = msg;
-  if (id === undefined || id === null) return;
-  switch (method) {
-    case "initialize":
-      return send({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          protocolVersion: params?.protocolVersion || "2025-06-18",
-          capabilities: { tools: {} },
-          serverInfo: { name: "codex-bridge", version: "1.0.0" },
-        },
-      });
-    case "ping":
-      return send({ jsonrpc: "2.0", id, result: {} });
-    case "tools/list":
-      return send({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
-    case "tools/call": {
-      if (params?.name !== "ask_gpt")
-        return send({ jsonrpc: "2.0", id, error: { code: -32602, message: `Ferramenta desconhecida: ${params?.name}` } });
-      const a = params.arguments || {};
-      if (!a.prompt)
-        return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "Falta o 'prompt'." }], isError: true } });
-      const r = await runCodex(a);
-      return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: r.text }], isError: !r.ok } });
-    }
-    default:
-      return send({ jsonrpc: "2.0", id, error: { code: -32601, message: `Método não suportado: ${method}` } });
-  }
-});
+serve({ name: "codex-bridge", tools: TOOLS, maxConcurrent: 3, call: (name, args, ctx) => askGpt(args, ctx) });

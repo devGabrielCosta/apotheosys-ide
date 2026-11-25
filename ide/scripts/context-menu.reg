@@ -1,0 +1,29 @@
+Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Classes\*\shell\ApotheosysIDE]
+@="Abrir com Apotheosys"
+"Icon"="\"M:\\Code\\Pessoal\\apotheosys-vscode\\ide\\assets\\apotheosys.ico\""
+
+[HKEY_CURRENT_USER\Software\Classes\*\shell\ApotheosysIDE\command]
+@="\"M:\\Code\\Pessoal\\apotheosys-vscode\\ide\\VSCode-win32-x64\\Apotheosys.exe\" \"%1\""
+
+[HKEY_CURRENT_USER\Software\Classes\directory\shell\ApotheosysIDE]
+@="Abrir com Apotheosys"
+"Icon"="\"M:\\Code\\Pessoal\\apotheosys-vscode\\ide\\assets\\apotheosys.ico\""
+
+[HKEY_CURRENT_USER\Software\Classes\directory\shell\ApotheosysIDE\command]
+@="\"M:\\Code\\Pessoal\\apotheosys-vscode\\ide\\VSCode-win32-x64\\Apotheosys.exe\" \"%V\""
+
+[HKEY_CURRENT_USER\Software\Classes\directory\background\shell\ApotheosysIDE]
+@="Abrir com Apotheosys"
+"Icon"="\"M:\\Code\\Pessoal\\apotheosys-vscode\\ide\\assets\\apotheosys.ico\""
+
+[HKEY_CURRENT_USER\Software\Classes\directory\background\shell\ApotheosysIDE\command]
+@="\"M:\\Code\\Pessoal\\apotheosys-vscode\\ide\\VSCode-win32-x64\\Apotheosys.exe\" \"%V\""
+
+[HKEY_CURRENT_USER\Software\Classes\Drive\shell\ApotheosysIDE]
+@="Abrir com Apotheosys"
+"Icon"="\"M:\\Code\\Pessoal\\apotheosys-vscode\\ide\\assets\\apotheosys.ico\""
+
+[HKEY_CURRENT_USER\Software\Classes\Drive\shell\ApotheosysIDE\command]
+@="\"M:\\Code\\Pessoal\\apotheosys-vscode\\ide\\VSCode-win32-x64\\Apotheosys.exe\" \"%V\""

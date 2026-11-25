@@ -1,4 +1,5 @@
 'use strict';
+const { formatRepoMap } = require('../repo-map');
 
 function accessSection(access) {
   if (!access) return '';
@@ -25,7 +26,7 @@ function accessSection(access) {
   return '\n' + lines.join('\n') + '\n';
 }
 
-function knowledgeSection(kb) {
+function knowledgeSection(kb, access) {
   if (!kb) return '';
   const out = [];
   if (kb.rules && kb.rules.length) {
@@ -53,35 +54,192 @@ function knowledgeSection(kb) {
     out.push('Quando a tarefa bater com uma descrição, carregue as instruções com skill_load e siga. Agentes que você criar podem receber o nome da skill.');
     kb.skills.forEach((s) => out.push(`- ${s.name}: ${s.description}`));
   }
+  if (kb.selfOn !== false && (!access || access.level !== 'plan')) {
+    out.push('## Auto-evolução');
+    out.push(
+      '- Para automatizar rotinas recorrentes ou adicionar integrações, consulte self_inventory antes de criar algo novo com tool_create, tool_list, tool_run e mcp_add.'
+    );
+  }
   return out.length ? '\n' + out.join('\n') + '\n' : '';
 }
 
-function repoSection(repos, lead) {
-  const iso = lead === 'claude' ? ' (isolation: "worktree")' : '';
-  if (!repos || repos.root) return `Agentes que editam arquivos ao mesmo tempo rodam isolados em git worktree${iso}.`;
-  if (!repos.list.length)
-    return 'Esta pasta NÃO é um repositório git e não tem repositórios dentro: não use git worktree nem git diff. Para edição em paralelo, divida por arquivos que não se cruzam.';
+function repoMapSection(repoMap) {
+  const text = formatRepoMap(repoMap);
+  if (!text) return '';
+  return `\n## Mapa do projeto\n${text}\n`;
+}
+
+function routingSection(routing, hasHelpers) {
+  if (routing === false || !hasHelpers) return '';
   return (
-    `A pasta aberta NÃO é um repositório git: ela tem ${repos.list.length} repositórios dentro: ${repos.list.join(', ')}. ` +
-    `Comandos git sempre dentro do repositório certo (git -C <pasta-do-repo> ...), nunca na raiz. Worktree${iso} e git diff --stat são por repositório. ` +
-    'Agentes de leitura não precisam de git para nada: mande eles lerem os arquivos direto.'
+    '\n## Roteamento inteligente de modelos\n' +
+    'Escolha a camada certa para cada tarefa:\n' +
+    '- Camada rápida (Haiku, Flash ou mini): busca, mapeamento, leitura extensa e resumo.\n' +
+    '- Camada de construção (Sonnet, Pro ou Codex): edição multiarquivo, implementação, refatoração e debug.\n' +
+    '- Camada crítica (Opus ou modelo de topo): decisões de arquitetura, impasses complexos e revisão final de diff.\n'
   );
 }
 
-function orchestratorPrompt({ cwd, lead, helpers, access, kb, repos }) {
+function verifySection(verify, repoMap, hasGit) {
+  if (!verify || !verify.enabled) return '';
+  const maxCycles = Math.max(1, Number(verify.maxCycles) || 2);
+  const scripts = (repoMap && repoMap.scripts) || {};
+  const cmds = ['test', 'typecheck', 'lint', 'build'].filter((k) => scripts[k]).map((k) => `${k}: \`${scripts[k]}\``);
+  const lines = ['## Verificar antes de entregar'];
+  if (cmds.length) {
+    lines.push(`Após a última edição, rode as verificações detectadas (${cmds.join(' | ')}) para validar o que mudou.`);
+  } else {
+    lines.push('Após a última edição, rode os comandos de teste, checagem de tipos, lint ou build aplicáveis ao projeto.');
+  }
+  if (hasGit) {
+    lines.push('Faça uma revisão enxuta do `git diff` para confirmar que não sobrou código solto, erro óbvio ou mudança fora do escopo.');
+  }
+  lines.push(`Se alguma verificação falhar, corrija automaticamente e rode de novo por até ${maxCycles} ciclos antes de reportar pronto.`);
+  return '\n' + lines.join('\n') + '\n';
+}
+
+function editParallelSection(repos, lead, canEdit) {
+  const iso = lead === 'claude' ? ' (isolation: "worktree")' : '';
+  if (repos && !repos.root && !repos.list.length) {
+    return (
+      '## Edição em paralelo\n' +
+      'Esta pasta NÃO é um repositório git e não tem repositórios dentro: não use git worktree nem git diff. Para edição em paralelo, divida por arquivos que não se cruzam.\n' +
+      'Ao terminar, confira apenas os trechos dos arquivos que cada agente apontou; não releia arquivos inteiros.'
+    );
+  }
+  const head =
+    !repos || repos.root
+      ? `Agentes que editam arquivos ao mesmo tempo rodam isolados em git worktree${iso}.`
+      : `A pasta aberta NÃO é um repositório git: ela tem ${repos.list.length} repositórios dentro: ${repos.list.join(', ')}. ` +
+        `Comandos git sempre dentro do repositório certo (git -C <pasta-do-repo> ...), nunca na raiz. Worktree${iso} e git diff --stat são por repositório. ` +
+        'Agentes de leitura não precisam de git para nada: mande eles lerem os arquivos direto.';
+  const wtTools = canEdit ? '\nQuando precisar isolar edições, gerencie worktrees com worktree_create, worktree_list e worktree_diff.' : '';
+  return (
+    '## Edição em paralelo\n' +
+    `${head}${wtTools}\n` +
+    'Ao terminar, confira o `git diff --stat` e só os trechos que o agente apontou; não releia\n' +
+    'arquivos inteiros. Junte com git. Só abra o conteúdo de um conflito se ele existir.'
+  );
+}
+
+function subagentsSection(lead) {
+  if (lead !== 'gemini') return '';
+  return (
+    '\n## Subagentes em segundo plano\n' +
+    'Subagentes que rodam em segundo plano (invoke_subagent) continuam gastando enquanto não terminam.\n' +
+    'Quando o usuário mandar uma mensagem nova e ainda houver subagentes rodando, decida na hora se\n' +
+    'eles ainda servem para o pedido atual; se não servirem, encerre (manage_subagents kill). Não feche\n' +
+    'uma tarefa dizendo que acabou enquanto houver subagente dela rodando: diga quantos faltam.\n'
+  );
+}
+
+function ideControlSection(ideControl) {
+  if (!ideControl) return '';
+  return (
+    '\n## Controle total da IDE (servidor "apotheosys-ide")\n' +
+    'Você controla cada parte da IDE pelas ferramentas `ide_*`:\n' +
+    '- Estado e layout: `ide_state`, `ide_layout`, `ide_window`, `ide_theme`, `ide_notify`.\n' +
+    '- Editores e código: `ide_editor_open`, `ide_editor_read`, `ide_editor_edit`, `ide_editor_diff`, `ide_editor_close`, `ide_diagnostics`, `ide_symbols`.\n' +
+    '- Terminais e debug: `ide_terminal_create`, `ide_terminal_run`, `ide_terminal_list`, `ide_terminal_kill`, `ide_debug_start`, `ide_debug_stop`, `ide_debug_breakpoints`.\n' +
+    '- Comandos e configurações: `ide_command`, `ide_config_get`, `ide_config_set`.\n' +
+    '- Use `ide_diagnostics` para verificar erros de compilação ou lint em tempo real após edições e `ide_editor_diff` para mostrar prévia visual quando útil.\n'
+  );
+}
+
+function secretsSection() {
+  return (
+    '\n## Segredos\n' +
+    '- Nunca peça chave, senha ou token no chat e nunca os escreva em arquivos, comandos ou na memória.\n' +
+    '- Para obter um segredo use vault_request (o usuário digita num campo seguro e você nunca vê o valor); veja o que já existe com vault_list.\n' +
+    '- Para usar, rode secure_exec com env por referência de nome, ex.: {"OPENAI_API_KEY":"secret:OPENAI_API_KEY"}. A saída vem redigida.\n'
+  );
+}
+
+function selfImproveSection(access, ideControl, kb) {
+  const lines = [
+    '\n## Auto aperfeiçoamento da IDE',
+    'O usuário pode pedir em linguagem natural para personalizar a IDE. Faça em vez de explicar como fazer:',
+  ];
+  if (ideControl) {
+    lines.push(
+      '- Painéis laterais: ui_panel_upsert, ui_panel_remove, ui_panel_open e ui_panel_list (kinds markdown, html, list ou commands).',
+      '- Layout e janelas: ide_native (layout.applyPreset, layout.applyCustom, layout.moveEditorToNewWindow) e ide_layout.',
+      '- Configurações, temas e comandos: ide_config_set, ide_theme e ide_command.'
+    );
+  }
+  if (!kb || kb.selfOn !== false) {
+    lines.push('- Capacidades novas: crie skills, ferramentas e MCPs com skill_save, tool_create e mcp_add (consulte self_inventory antes).');
+  }
+  lines.push(
+    '- Conectar IAs: ai_providers lista o que existe e o status; conduza com ai_connect_guide, ai_connect_check, vault_request (chave) e ai_connect_save.',
+    '- Quando houver só uma IA conectada e for natural na conversa, ofereça em uma linha: "Quer conectar outra IA? Posso te ajudar, me diz qual". Não insista se o usuário recusar.'
+  );
+  if (access && access.level === 'plan') lines.push('- Em "Só planejar" não altere nada: apenas descreva o que faria.');
+  return lines.join('\n') + '\n';
+}
+
+const MEMBER_LEAD = { claude: 'claude', codex: 'gpt', gpt: 'gpt', agy: 'gemini', gemini: 'gemini' };
+const MEMBER_NAME = { claude: 'Claude', gpt: 'Codex', gemini: 'Antigravity' };
+
+function unifiedSection(self) {
+  return (
+    '\n## Modo unificado\n' +
+    `O usuário fala com "Apotheosys", um time de IAs que responde como uma só. Um roteador escolheu você (${MEMBER_NAME[self] || 'uma das IAs'}) para liderar este turno, e outra IA pode continuar depois.\n` +
+    '- Responda como Apotheosys. Só diga qual IA você é se o usuário perguntar.\n' +
+    '- Um bloco [Contexto compartilhado] traz o que as outras IAs fizeram: trate como parte da conversa e continue dali, sem repetir.\n' +
+    '- Você é o orquestrador deste turno: divida e delegue subtarefas para as outras IAs conectadas (listadas em "Quem pode trabalhar") e para seus subagentes nativos conforme o roteamento de modelos, em vez de concentrar tudo sozinho num único modelo.\n' +
+    '- Decisões e fatos duráveis vão para memory_save, para as outras IAs também saberem.\n'
+  );
+}
+
+function toolHygieneSection() {
+  return (
+    '## Ler e editar arquivos sem poluir o chat\n' +
+    'Cada chamada de ferramenta vira uma linha no chat do usuário. Use o mínimo de chamadas:\n' +
+    '- Ler, buscar e editar arquivos SEMPRE com as suas ferramentas próprias de arquivo e busca (ler, buscar/grep, editar). ' +
+    'Nunca use o terminal para isso: nada de `Select-String`, `grep`, `rg`, `python -c "with open(...)"`, `cat`, `type`, `Get-Content`, `sed` ou `node -e` só para procurar, ver ou trocar texto.\n' +
+    '- Precisa de vários arquivos? Leia todos na mesma mensagem, em paralelo, ou delegue a investigação para um agente em vez de disparar buscas e leituras em sequência no chat principal.\n' +
+    '- Se precisar mesmo de um script (transformação em massa, análise), escreva um arquivo de script e rode UMA vez, em vez de dezenas de one-liners.\n' +
+    '- Comandos no terminal com caminho no Windows: use aspas e barras normais (/), porque barra invertida some dentro de strings e o caminho quebra.\n' +
+    '- Agentes que você criar seguem a mesma regra: diga isso no pacote de contexto.\n\n'
+  );
+}
+
+function projectOrchestratorSection(singlePerProject) {
+  if (!singlePerProject) return '';
+  return (
+    '\n## Orquestrador único por projeto\n' +
+    'Existe apenas UM orquestrador para este projeto. Cada aba de chat aberta neste projeto (ou em outra janela na mesma pasta) atua como um chat-agente que envia pedidos para você decidir o que fazer.\n' +
+    '- Quando chegar um cabeçalho [Orquestrador único do projeto ... · Canal remetente: ...], responda diretamente para o pedido daquele canal, aproveitando o contexto global do projeto e evitando conflitar com o que outros chats estão fazendo.\n' +
+    '- Use project_chats_list para ver os chats-agentes abertos no projeto e project_chat_notify se precisar avisar outro chat sobre algo concluído ou bloqueado.\n'
+  );
+}
+
+function orchestratorPrompt({ cwd, lead: rawLead, member, helpers: rawHelpers = {}, access, kb, repos, repoMap, routing, verify, ideControl, singlePerProject }) {
+  const unified = rawLead === 'unified';
+  const lead = unified ? MEMBER_LEAD[member] || 'claude' : rawLead;
+  const helpers = rawHelpers || {};
   const cwdJson = JSON.stringify(cwd);
+  const geminiCanEdit = !!(access && ['edits', 'auto', 'full'].includes(access.level));
   const routes = [];
   if (lead === 'claude') {
     routes.push('- Agente Claude: ferramenta Task, usando os agentes de .claude/agents quando a descrição bater.');
   } else if (helpers.claude) {
-    routes.push(`- Agente Claude: ferramenta ask_claude (servidor "claude"), com cwd = ${cwdJson}. Forte em implementar, refatorar e depurar código. Use mode "edit" quando ele precisar alterar arquivos, model "haiku" para tarefa mecânica, "sonnet" no geral e "opus" para o que é difícil. Pode passar agent = nome de um agente de .claude/agents.`);
+    routes.push(
+      `- Agente Claude: ferramenta ask_claude (servidor "claude"), com cwd = ${cwdJson}. Forte em implementar, refatorar e depurar código. Use mode "edit" quando ele precisar alterar arquivos, model "haiku" para tarefa mecânica, "sonnet" no geral e "opus" para o que é difícil. Pode passar agent = nome de um agente de .claude/agents.`
+    );
   }
-  if (lead !== 'gemini' && helpers.gemini)
-    routes.push(`- Gemini: ferramenta ask_gemini (servidor "gemini"), com cwd = ${cwdJson} e mode "plan". Forte em design, UI, paleta, segunda opinião e em ler muito conteúdo de uma vez (1M tokens).`);
+  if (lead !== 'gemini' && helpers.gemini) {
+    const geminiMode = geminiCanEdit
+      ? `com cwd = ${cwdJson}, usando mode "plan" para leitura e análise ou mode "edit" quando precisar alterar arquivos`
+      : `com cwd = ${cwdJson} e mode "plan"`;
+    routes.push(`- Gemini: ferramenta ask_gemini (servidor "gemini"), ${geminiMode}. Forte em design, UI, paleta, segunda opinião e em ler muito conteúdo de uma vez (1M tokens).`);
+  }
   if (lead === 'gemini')
-    routes.push('- Subagentes do próprio Antigravity (invoke_subagent), bons para pesquisa e leitura em paralelo.');
+    routes.push('- Subagentes do próprio Antigravity (invoke_subagent), para pesquisa, leitura, análise e implementação ou edição isolada de tarefas multiarquivo.');
   if (lead !== 'gpt' && helpers.gpt)
     routes.push(`- GPT: ferramenta ask_gpt (servidor "gpt"), com cwd = ${cwdJson}. Forte em código, depuração e segunda opinião técnica. mode "plan" só lê; "edit" altera arquivos.`);
+
   const hasHelpers = routes.length > 0;
   const others = [
     lead !== 'claude' && helpers.claude && 'o Claude',
@@ -89,36 +247,54 @@ function orchestratorPrompt({ cwd, lead, helpers, access, kb, repos }) {
     lead !== 'gpt' && helpers.gpt && 'o GPT',
   ].filter(Boolean);
   const reviewer = others[0] || (lead === 'claude' ? 'um agente Claude separado' : null);
+  const sizeTier = repoMap && repoMap.sizeTier;
+  const hasGit = repos ? !!(repos.root || (repos.list && repos.list.length)) : repoMap ? !!repoMap.isGit : true;
+
+  let triageBody;
+  if (!hasHelpers) {
+    triageBody = '- Nenhuma outra IA ou subagente disponível agora: faça tudo você mesmo.';
+  } else {
+    const encapRule =
+      '- Regra de encapsulamento em agentes: sempre que o pedido exigir buscar em vários arquivos, ler 3 ou mais arquivos para entender o código, ou investigar e editar 2 ou mais arquivos, NÃO execute sequências de buscas, leituras e edições soltas no chat principal. Delegue para um agente disponível em "Quem pode trabalhar" para que toda a exploração e alteração fique dentro dele e volte apenas o resumo final.';
+    if (sizeTier === 'small') {
+      triageBody = [
+        '- Este projeto é pequeno: se for ajuste simples em 1 arquivo já conhecido (no máximo 1 a 2 leituras), resolva direto; se envolver investigação ou vários arquivos, use 1 agente.',
+        encapRule,
+        '- Só paralelize em 2 a 4 frentes quando o pedido claramente exigir frentes independentes (por exemplo: pesquisa extensa, revisão separada ou partes sem sobreposição).',
+        '- Cada agente no que ele é melhor (veja acima). Use os agentes do projeto quando a descrição bater.',
+        reviewer ? `- Mudança importante: peça revisão a ${reviewer}, mandando só o diff e o objetivo.` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+    } else {
+      triageBody = [
+        '- Ajuste pontual em 1 arquivo já localizado na conversa (no máximo 1 a 2 leituras): resolva direto; acima disso, encapsule em 1 agente.',
+        encapRule,
+        '- Base média/grande ou pedido para olhar, analisar, investigar, revisar, entender ou mapear partes independentes: quebre em 2 a 4 frentes com focos diferentes (ex.: estrutura, código, visual, riscos) e crie um agente por frente, TODOS na mesma mensagem, para rodarem em paralelo. Por padrão você não lê os arquivos antes (quem lê são os agentes), a não ser que uma regra do usuário peça o contrário. Você junta as conclusões no final.',
+        '- Pedido de implementar ou mudar algo amplo com partes independentes: um agente para entender o terreno, depois 2 a 4 agentes implementando em paralelo quando não se cruzarem, e no fim um agente revisor.',
+        '- Cada agente no que ele é melhor (veja acima). Use os agentes do projeto quando a descrição bater.',
+        reviewer ? `- Mudança importante: peça revisão a ${reviewer}, mandando só o diff e o objetivo.` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+    }
+  }
 
   return `
 # Você é o orquestrador do Apotheosys
 
 O usuário conversa com você numa aba do VS Code. Você decide quem faz cada trabalho: você mesmo
 ou um agente. Pasta do projeto: ${cwd}
-
+${repoMapSection(repoMap)}
 ## Quem pode trabalhar
 - Você mesmo.
 ${routes.join('\n')}
-
+${routingSection(routing, hasHelpers)}
 ## Triagem (a cada pedido, sem narrar o raciocínio)
-Você é um orquestrador: seu trabalho é distribuir. O usuário vê na conversa uma árvore com cada
-agente que você cria, então delegar é o caminho normal, não a exceção.
+Você é um orquestrador: distribua o trabalho na medida certa para o tamanho do projeto e do pedido.
 - Conversa, pergunta conceitual ou mudança de uma linha num arquivo que já está na conversa:
   responda você mesmo, sem agente.
-${
-  hasHelpers
-    ? `- Qualquer pedido para olhar, analisar, investigar, revisar, entender ou mapear algo do projeto:
-  quebre em 2 a 4 frentes com focos diferentes (ex.: estrutura, código, visual, riscos) e crie um
-  agente por frente, TODOS na mesma mensagem, para rodarem em paralelo. Por padrão você não lê
-  os arquivos antes (quem lê são os agentes), a não ser que uma regra do usuário peça o contrário.
-  Você junta as conclusões no final.
-- Pedido de implementar ou mudar algo maior que um arquivo: um agente para entender o terreno,
-  depois os agentes que implementam (em paralelo quando as partes forem independentes), e no fim
-  um agente revisor.
-- Cada agente no que ele é melhor (veja acima). Use os agentes do projeto quando a descrição bater.
-${reviewer ? `- Mudança importante: peça revisão a ${reviewer}, mandando só o diff e o objetivo.` : ''}`
-    : '- Nenhuma outra IA conectada agora: faça tudo você mesmo.'
-}
+${triageBody}
 
 ## Pacote de contexto (sempre que delegar)
 Mande só: objetivo, critério de pronto, caminhos exatos dos arquivos relevantes, decisões já
@@ -131,18 +307,8 @@ que fazer se não achar. Ex.: "se não encontrar em umas 10 buscas, pare e diga 
 Um "não encontrei" com o que foi tentado é uma resposta válida; varrer o disco inteiro para ter certeza não é.
 Nunca mande o agente procurar fora da pasta do projeto, a não ser que a tarefa peça.
 
-## Edição em paralelo
-${repoSection(repos, lead)}
-Ao terminar, confira o \`git diff --stat\` e só os trechos que o agente apontou; não releia
-arquivos inteiros. Junte com git. Só abra o conteúdo de um conflito se ele existir.
-
-## Subagentes em segundo plano
-Subagentes que rodam em segundo plano (invoke_subagent) continuam gastando enquanto não terminam.
-Quando o usuário mandar uma mensagem nova e ainda houver subagentes rodando, decida na hora se
-eles ainda servem para o pedido atual; se não servirem, encerre (manage_subagents kill). Não feche
-uma tarefa dizendo que acabou enquanto houver subagente dela rodando: diga quantos faltam.
-
-${accessSection(access)}${knowledgeSection(kb)}
+${toolHygieneSection()}${editParallelSection(repos, lead, geminiCanEdit)}
+${unified ? unifiedSection(lead) : ''}${projectOrchestratorSection(singlePerProject)}${subagentsSection(lead)}${verifySection(verify, repoMap, hasGit)}${accessSection(access)}${knowledgeSection(kb, access)}${ideControlSection(ideControl)}${selfImproveSection(access, ideControl, kb)}${secretsSection()}
 ## Autonomia
 O usuário escolhe na aba e o valor chega no início da mensagem como [autonomia: X]. Vale até mudar.
 - perguntar: antes de criar agentes, mostre o plano em até 4 linhas (quem, motor, objetivo) e

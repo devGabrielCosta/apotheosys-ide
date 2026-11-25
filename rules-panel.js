@@ -1,9 +1,11 @@
 'use strict';
 const vscode = require('vscode');
 const path = require('path');
+const os = require('os');
 const crypto = require('crypto');
 const { quickAI, validateRulePrompt, rulesReviewPrompt, RULE_CATEGORIES } = require('./ai-quick');
 const { collectUsage, suggestRulesPrompt } = require('./usage-insights');
+const { normalize } = require('./knowledge');
 
 const TEMPLATES = [
   { category: 'Comunicação', text: 'Responda sempre em português do Brasil.' },
@@ -22,10 +24,19 @@ class RulesPanel {
   constructor(provider) {
     this.p = provider;
     this.panel = null;
+    this.validateSeq = new Map();
   }
 
   get cwd() {
     return this.p.cwd();
+  }
+
+  hasProject() {
+    const folders = vscode.workspace.workspaceFolders;
+    if (!folders || !folders.length) return false;
+    const first = folders[0].uri && folders[0].uri.fsPath;
+    if (!first) return false;
+    return path.resolve(first).toLowerCase() !== path.resolve(os.homedir()).toLowerCase();
   }
 
   show() {
@@ -39,7 +50,10 @@ class RulesPanel {
     this.panel.iconPath = vscode.Uri.joinPath(media, 'logo.png');
     this.panel.webview.html = this.html(this.panel.webview, media);
     this.panel.webview.onDidReceiveMessage((m) => this.onMessage(m).catch((e) => this.post({ type: 'toast', ok: false, message: e.message })));
-    this.panel.onDidDispose(() => (this.panel = null));
+    this.panel.onDidDispose(() => {
+      this.panel = null;
+      this.validateSeq.clear();
+    });
   }
 
   post(msg) {
@@ -47,11 +61,10 @@ class RulesPanel {
   }
 
   state() {
-    const folders = vscode.workspace.workspaceFolders;
-    const hasProject = !!(folders && folders.length);
+    const hasProject = this.hasProject();
     this.post({
       type: 'state',
-      rules: this.p.rules.list(this.cwd),
+      rules: this.p.rules.list(hasProject ? this.cwd : null),
       enabled: this.p.kbConfig().rulesOn,
       hasProject,
       projectName: hasProject ? path.basename(this.cwd) : '',
@@ -68,12 +81,13 @@ class RulesPanel {
 
   async validate(text, excludeId) {
     const exes = await this.p.quickAiExes();
-    const active = this.p.rules.active(this.cwd).filter((r) => r.id !== excludeId);
+    const active = this.p.rules.active(this.hasProject() ? this.cwd : null).filter((r) => r.id !== excludeId);
     return quickAI(validateRulePrompt(text, active), exes);
   }
 
   async onMessage(m) {
-    const cwd = this.cwd;
+    const hasProject = this.hasProject();
+    const cwd = hasProject ? this.cwd : null;
     const R = this.p.rules;
     const busy = (key, on) => this.post({ type: 'busy', key, on });
     switch (m.type) {
@@ -84,31 +98,54 @@ class RulesPanel {
       case 'validate': {
         const text = String(m.text || '').trim();
         if (!text) return;
+        const vKey = String(m.key || 'default');
+        const seq = (this.validateSeq.get(vKey) || 0) + 1;
+        this.validateSeq.set(vKey, seq);
         busy(m.key, true);
         try {
           const j = await this.validate(text, m.editId);
+          if (this.validateSeq.get(vKey) !== seq) return;
           this.post({ type: 'validated', key: m.key, text, result: j || { valida: false, motivo: 'sem resposta da IA' } });
         } catch (e) {
+          if (this.validateSeq.get(vKey) !== seq) return;
           this.post({ type: 'validated', key: m.key, text, result: { valida: false, motivo: `Não consegui validar agora (${e.message}).`, erro: true } });
         } finally {
-          busy(m.key, false);
+          if (this.validateSeq.get(vKey) === seq) busy(m.key, false);
         }
         return;
       }
       case 'save': {
         const text = String(m.text || '').trim();
-        if (!text) return;
+        if (!text) {
+          this.post({ type: 'toast', ok: false, message: 'Escreva o texto da regra antes de salvar.' });
+          return;
+        }
         const category = RULE_CATEGORIES.includes(m.category) ? m.category : 'Outros';
-        if (m.editId) R.update(cwd, m.editId, { text, original: m.original || text, category, updated: Date.now() });
-        else R.add(cwd, { text, scope: m.scope === 'project' ? 'project' : 'global', original: m.original || text, category });
-        this.post({ type: 'toast', ok: true, message: m.editId ? 'Regra atualizada. Vale a partir da próxima mensagem.' : 'Regra ativa. Vale a partir da próxima mensagem.' });
+        const wantedProject = m.scope === 'project';
+        const scope = wantedProject && hasProject ? 'project' : 'global';
+        if (m.editId) {
+          R.update(cwd, m.editId, { text, original: m.original || text, category, updated: Date.now() });
+        } else {
+          const added = R.add(cwd, { text, scope, original: m.original || text, category });
+          if (added && added.duplicate) {
+            this.post({ type: 'toast', ok: false, message: 'Esta regra já existe.' });
+            return this.state();
+          }
+        }
+        const msg =
+          !m.editId && wantedProject && !hasProject
+            ? 'Sem pasta de projeto aberta: regra salva como global.'
+            : m.editId
+              ? 'Regra atualizada. Vale a partir da próxima mensagem.'
+              : 'Regra ativa. Vale a partir da próxima mensagem.';
+        this.post({ type: 'toast', ok: true, message: msg });
         return this.changed();
       }
       case 'suggest': {
         busy('suggest', true);
         try {
           const exes = await this.p.quickAiExes();
-          const usage = collectUsage({ cwd, sessionStore: this.p.store });
+          const usage = collectUsage({ cwd: this.cwd, sessionStore: this.p.store });
           if (!usage.project.length && !usage.others.length) {
             this.post({ type: 'toast', ok: false, message: 'Ainda não tem histórico de pedidos para analisar.' });
             return;
@@ -139,10 +176,18 @@ class RulesPanel {
         if (!cur) return;
         const it = cur.items.find((x) => x.id === m.id);
         if (it && m.type === 'addSuggestion') {
-          const hasProject = !!(vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length);
-          const scope = m.scope || (it.scope === 'project' && hasProject ? 'project' : 'global');
-          R.add(cwd, { text: it.text, scope, original: it.text, category: it.category });
-          this.post({ type: 'toast', ok: true, message: 'Regra ativa. Vale a partir da próxima mensagem.' });
+          const requested = m.scope || it.scope;
+          const wantedProject = requested === 'project';
+          const scope = wantedProject && hasProject ? 'project' : 'global';
+          const added = R.add(cwd, { text: it.text, scope, original: it.text, category: it.category });
+          if (added && added.duplicate) {
+            this.post({ type: 'toast', ok: false, message: 'Esta regra já existe.' });
+          } else {
+            const msg = wantedProject && !hasProject
+              ? 'Sem pasta de projeto aberta: regra salva como global. Vale a partir da próxima mensagem.'
+              : 'Regra ativa. Vale a partir da próxima mensagem.';
+            this.post({ type: 'toast', ok: true, message: msg });
+          }
         }
         await this.p.context.globalState.update('ruleSuggestions', { ...cur, items: cur.items.filter((x) => x.id !== m.id) });
         return this.changed();
@@ -150,11 +195,17 @@ class RulesPanel {
       case 'toggle':
         R.update(cwd, m.id, { enabled: !!m.enabled });
         return this.changed();
-      case 'scope':
-        R.update(cwd, m.id, { scope: m.scope });
+      case 'scope': {
+        if (m.scope === 'project' && !hasProject) {
+          this.post({ type: 'toast', ok: false, message: 'Abra uma pasta de projeto para mover regras para o escopo do projeto.' });
+          return this.state();
+        }
+        const nextScope = m.scope === 'project' ? 'project' : 'global';
+        R.update(cwd, m.id, { scope: nextScope });
         return this.changed();
+      }
       case 'category':
-        R.update(cwd, m.id, { category: m.category });
+        R.update(cwd, m.id, { category: RULE_CATEGORIES.includes(m.category) ? m.category : 'Outros' });
         return this.changed();
       case 'move':
         R.move(cwd, m.id, m.dir);
@@ -171,7 +222,15 @@ class RulesPanel {
         const r = R.find(cwd, m.id);
         if (!r) return;
         const to = r.scope === 'project' ? 'global' : 'project';
-        R.add(cwd, { text: r.text, scope: to, original: r.original, category: r.category });
+        if (to === 'project' && !hasProject) {
+          this.post({ type: 'toast', ok: false, message: 'Abra uma pasta de projeto para copiar regras para o escopo do projeto.' });
+          return;
+        }
+        const added = R.add(cwd, { text: r.text, scope: to, original: r.original, category: r.category });
+        if (added && added.duplicate) {
+          this.post({ type: 'toast', ok: false, message: 'Esta regra já existe nesse escopo.' });
+          return;
+        }
         this.post({ type: 'toast', ok: true, message: `Copiada para ${to === 'project' ? 'este projeto' : 'global'}.` });
         return this.changed();
       }
@@ -200,7 +259,7 @@ class RulesPanel {
         return;
       }
       case 'export': {
-        const uri = await vscode.window.showSaveDialog({ defaultUri: vscode.Uri.file(path.join(cwd, 'apotheosys-regras.json')), filters: { JSON: ['json'] } });
+        const uri = await vscode.window.showSaveDialog({ defaultUri: vscode.Uri.file(path.join(this.cwd, 'apotheosys-regras.json')), filters: { JSON: ['json'] } });
         if (!uri) return;
         const data = { app: 'apotheosys', kind: 'rules', exported: new Date().toISOString(), rules: R.list(cwd).map(({ id, ...r }) => r) };
         await vscode.workspace.fs.writeFile(uri, Buffer.from(JSON.stringify(data, null, 2), 'utf8'));
@@ -215,24 +274,39 @@ class RulesPanel {
         } catch {
           return this.post({ type: 'toast', ok: false, message: 'Arquivo inválido.' });
         }
-        const list = Array.isArray(data) ? data : data.rules || [];
-        const existing = new Set(R.list(cwd).map((r) => `${r.scope}|${r.text.toLowerCase()}`));
+        if (!data || typeof data !== 'object' || !Array.isArray(data.rules)) {
+          return this.post({ type: 'toast', ok: false, message: 'Arquivo inválido: esperado JSON com a lista "rules".' });
+        }
+        const existing = new Set(R.list(cwd).map((r) => `${r.scope}|${normalize(r.text)}`));
         let n = 0;
-        list.forEach((r) => {
-          const text = String((r && r.text) || r || '').trim();
-          const scope = r && r.scope === 'project' ? 'project' : 'global';
-          if (!text || existing.has(`${scope}|${text.toLowerCase()}`)) return;
-          R.add(cwd, { text, scope, original: (r && r.original) || text, category: (r && r.category) || 'Outros' });
-          if (r && r.enabled === false) {
-            const added = R.list(cwd).find((x) => x.text === text && x.scope === scope);
-            if (added) R.update(cwd, added.id, { enabled: false });
+        let fallbackGlobal = 0;
+        data.rules.forEach((r) => {
+          const rawText = typeof r === 'string' ? r : r && typeof r.text === 'string' ? r.text : '';
+          const text = rawText.trim();
+          if (!text) return;
+          const wantedProject = !!(r && typeof r === 'object' && r.scope === 'project');
+          const scope = wantedProject && hasProject ? 'project' : 'global';
+          if (wantedProject && !hasProject) fallbackGlobal++;
+          const key = `${scope}|${normalize(text)}`;
+          if (existing.has(key)) return;
+          existing.add(key);
+          const category = r && typeof r === 'object' && RULE_CATEGORIES.includes(r.category) ? r.category : 'Outros';
+          const original = r && typeof r === 'object' && typeof r.original === 'string' && r.original.trim() ? r.original.trim() : text;
+          const added = R.add(cwd, { text, scope, original, category });
+          if (added && !added.duplicate) {
+            if (r && typeof r === 'object' && r.enabled === false) R.update(cwd, added.id, { enabled: false });
+            n++;
           }
-          n++;
         });
-        this.post({ type: 'toast', ok: true, message: n ? `Importadas ${n} regras (repetidas foram puladas).` : 'Nada novo para importar.' });
+        const suffix = fallbackGlobal && !hasProject ? ' Regras de projeto entraram como globais por não haver pasta aberta.' : '';
+        this.post({ type: 'toast', ok: true, message: n ? `Importadas ${n} regras (repetidas foram puladas).${suffix}` : 'Nada novo para importar.' });
         return this.changed();
       }
       case 'openFile': {
+        if (m.scope === 'project' && !hasProject) {
+          this.post({ type: 'toast', ok: false, message: 'Abra uma pasta de projeto para abrir o arquivo de regras do projeto.' });
+          return;
+        }
         const f = m.scope === 'project' ? R.file('project', cwd) : R.file('global', cwd);
         try {
           await vscode.window.showTextDocument(vscode.Uri.file(f), { preview: true });
@@ -246,6 +320,8 @@ class RulesPanel {
 
   html(webview, media) {
     const nonce = crypto.randomBytes(16).toString('base64');
+    const tokensUri = webview.asWebviewUri(vscode.Uri.joinPath(media, 'shared', 'tokens.css'));
+    const utilsUri = webview.asWebviewUri(vscode.Uri.joinPath(media, 'shared', 'utils.js'));
     const css1 = webview.asWebviewUri(vscode.Uri.joinPath(media, 'main.css'));
     const css2 = webview.asWebviewUri(vscode.Uri.joinPath(media, 'rules.css'));
     const js = webview.asWebviewUri(vscode.Uri.joinPath(media, 'rules.js'));
@@ -253,8 +329,9 @@ class RulesPanel {
 <html lang="pt-BR">
 <head>
 <meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; img-src ${webview.cspSource} data:; script-src 'nonce-${nonce}';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; font-src ${webview.cspSource}; img-src ${webview.cspSource} data:; script-src 'nonce-${nonce}';">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="${tokensUri}">
 <link href="${css1}" rel="stylesheet">
 <link href="${css2}" rel="stylesheet">
 <title>Regras</title>
@@ -262,6 +339,7 @@ class RulesPanel {
 <body class="rules-page">
 <div id="app"></div>
 <div id="toast" hidden></div>
+<script nonce="${nonce}" src="${utilsUri}"></script>
 <script nonce="${nonce}" src="${js}"></script>
 </body>
 </html>`;

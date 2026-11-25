@@ -34,18 +34,12 @@ function balancedObjects(s) {
         break;
       }
     }
-    if (out.length >= 20) break;
+    if (out.length >= 200) break;
   }
   return out;
 }
 
-function extractJson(text) {
-  const s = String(text || '');
-  const fences = [...s.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/gi)].map((m) => m[1]);
-  for (const f of fences) {
-    const j = parseCandidate(f.trim());
-    if (j && typeof j === 'object') return j;
-  }
+function extractFromBlock(s) {
   const whole = parseCandidate(s.trim());
   if (whole && typeof whole === 'object') return whole;
   const objs = balancedObjects(s).sort((x, y) => y.length - x.length);
@@ -54,6 +48,16 @@ function extractJson(text) {
     if (j && typeof j === 'object') return j;
   }
   return null;
+}
+
+function extractJson(text) {
+  const s = String(text || '');
+  const fences = [...s.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].map((m) => m[1]);
+  for (const f of fences) {
+    const j = extractFromBlock(f);
+    if (j) return j;
+  }
+  return extractFromBlock(s);
 }
 
 async function askClaude(exe, prompt) {
@@ -65,8 +69,9 @@ async function askClaude(exe, prompt) {
 }
 
 async function askGemini(exe, prompt, model) {
+  const chosen = model || process.env.APO_GEMINI_QUICK_MODEL || '';
   const args = ['-p', prompt, '--output-format', 'text', '--mode', 'plan', '--print-timeout', '100s'];
-  if (model) args.push('--model', model);
+  if (chosen && !String(chosen).startsWith('-') && !/[\r\n\0]/.test(String(chosen))) args.push('--model', String(chosen));
   const r = await run(exe, args, 130000);
   const j = extractJson(r.out);
   if (!j && r.code !== 0) throw new Error((r.err || r.out || 'sem resposta').trim().slice(-300));
@@ -98,9 +103,24 @@ const ASKERS = {
 };
 const EXE_KEY = { claude: 'claudeExe', gemini: 'agyExe', gpt: 'gptExe' };
 
+function isAvailable(id, x) {
+  if (!x[EXE_KEY[id]]) return false;
+  if (x.available !== undefined && x.available !== null) {
+    if (typeof x.available === 'function' && !x.available(id)) return false;
+    if (Array.isArray(x.available) && !x.available.includes(id)) return false;
+    if (x.available instanceof Set && !x.available.has(id)) return false;
+    if (typeof x.available === 'object' && !Array.isArray(x.available) && !(x.available instanceof Set) && !x.available[id]) return false;
+  }
+  if (x.quotaStatus !== undefined && x.quotaStatus !== null) {
+    const st = typeof x.quotaStatus === 'function' ? x.quotaStatus(id) : x.quotaStatus[id];
+    if (st && st.exhausted) return false;
+  }
+  return true;
+}
+
 async function quickAI(prompt, exes) {
   const x = exes || {};
-  const order = (x.order && x.order.length ? x.order : ['claude', 'gemini', 'gpt']).filter((id) => x[EXE_KEY[id]]);
+  const order = (x.order && x.order.length ? x.order : ['claude', 'gemini', 'gpt']).filter((id) => ASKERS[id] && isAvailable(id, x));
   const errors = [];
   for (const id of order) {
     try {

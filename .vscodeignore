@@ -1,3 +1,6 @@
 *.vsix
 docs/**
+test/**
+ide/**
+ESTUDO_E_MELHORIAS.md
 .git/**

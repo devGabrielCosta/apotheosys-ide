@@ -8,15 +8,84 @@ const crypto = require('crypto');
 const { ClaudeEngine } = require('./engines/claude');
 const { GeminiEngine } = require('./engines/gemini');
 const { orchestratorPrompt } = require('./orchestrator/prompt');
-const { PROVIDERS, run, fetchClaudeUsage, fetchGeminiUsage, groupGptModels } = require('./providers');
+const { PROVIDERS, run, fetchClaudeUsage, fetchGeminiUsage, groupGptModels, unifiedChoice } = require('./providers');
+const { UnifiedEngine } = require('./engines/unified');
+const { QUOTA_OF, ENGINE_NAME } = require('./engines/index');
 const { QUOTA_NAME, quotaOf, quotaStatus, isLimitError, pickFallback, untilText, windowsFor } = require('./limits');
 const { SessionStore } = require('./sessions');
 const { RulesPanel } = require('./rules-panel');
+const { GitGraphPanel, GitContentProvider, GIT_CONTENT_SCHEME } = require('./git-graph-panel');
+const { ProjectOrchestrator } = require('./project-orchestrator');
 const { HubView } = require('./hub-view');
-const { RulesStore, MemoryStore, SkillsStore, AgentsStore } = require('./knowledge');
+const { RulesStore, MemoryStore, SkillsStore, AgentsStore, normalize } = require('./knowledge');
 const { quickAI, validateRulePrompt, tagMemoryPrompt, draftSkillPrompt } = require('./ai-quick');
+const { buildRepoMap, clearRepoMapCache } = require('./repo-map');
+const { CheckpointStore } = require('./checkpoints');
+const { WorktreeManager } = require('./worktrees');
+const { ToolStore, McpStore } = require('./toolsmith');
+const { IdeBridge } = require('./ide-bridge');
+const { registerInlineEdit } = require('./inline-edit');
+const { UiRegistry, openPanelTab } = require('./ui-registry');
+const { registerSideViews } = require('./side-views');
+const proc = require('./lib/proc');
+
+let VaultCtor = null;
+try {
+  ({ Vault: VaultCtor } = require('./vault'));
+} catch {}
+
+const RESERVED_MCPS = new Set(['apotheosys', 'apotheosys-ide', 'claude', 'gemini', 'gpt']);
+const IDE_PLAN_TOOLS = [
+  'ide_state',
+  'ide_editor_read',
+  'ide_diagnostics',
+  'ide_symbols',
+  'ide_terminal_list',
+  'ide_config_get',
+  'ide_debug_breakpoints',
+  'ide_command',
+  'ide_theme',
+  'ide_window',
+];
+const IDE_ALL_TOOLS = [
+  'ide_state',
+  'ide_layout',
+  'ide_editor_open',
+  'ide_editor_read',
+  'ide_editor_edit',
+  'ide_editor_diff',
+  'ide_editor_close',
+  'ide_diagnostics',
+  'ide_symbols',
+  'ide_terminal_create',
+  'ide_terminal_run',
+  'ide_terminal_list',
+  'ide_terminal_kill',
+  'ide_debug_start',
+  'ide_debug_stop',
+  'ide_debug_breakpoints',
+  'ide_command',
+  'ide_config_get',
+  'ide_config_set',
+  'ide_theme',
+  'ide_notify',
+  'ide_window',
+];
+
+function splitCommand(cmd) {
+  const parts = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m;
+  while ((m = re.exec(String(cmd || '')))) {
+    parts.push(m[1] != null ? m[1] : m[2] != null ? m[2] : m[3]);
+  }
+  return parts;
+}
 
 const USAGE_FETCHERS = { claude: fetchClaudeUsage, gemini: fetchGeminiUsage };
+const ALLOWED_IMG_MIME = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const DRIVE_ROOTS_TTL_MS = 60000;
+let driveRootsCache = null;
 
 const ACCESS_LABEL = { ask: 'pedir tudo', edits: 'edita sem pedir', auto: 'quase tudo', full: 'acesso total' };
 const ACCESS_MODES = {
@@ -28,6 +97,8 @@ const ACCESS_MODES = {
 
 function driveRoots() {
   if (process.platform !== 'win32') return ['/'];
+  const now = Date.now();
+  if (driveRootsCache && now - driveRootsCache.at < DRIVE_ROOTS_TTL_MS) return driveRootsCache.roots;
   const roots = [];
   for (let c = 67; c <= 90; c++) {
     const root = String.fromCharCode(c) + ':\\';
@@ -36,6 +107,7 @@ function driveRoots() {
     } catch {
     }
   }
+  driveRootsCache = { at: now, roots };
   return roots;
 }
 
@@ -47,14 +119,23 @@ function detectElevated() {
 }
 
 const VIEW_ID = 'apotheosys.chat';
+const EDITOR_PANEL_ID = 'apotheosys.chatEditor';
 const HUB_EVENTS = new Set(['session', 'providers', 'subUsage', 'busy', 'permission', 'permissionsCancelled', 'turnEnd', 'recent', 'settings', 'kb', 'reset']);
-const DEFAULT_ORCHESTRATOR = 'claude:opus';
+const DEFAULT_ORCHESTRATOR = 'unified:auto';
 
 const AUTONOMY = [
   { value: 'perguntar', name: 'Perguntar antes', description: 'Mostra o plano antes de criar agentes e pede permissão para editar e rodar comandos.' },
   { value: 'auto', name: 'Automático', description: 'Decide e executa. Só pergunta antes de ações irreversíveis.' },
   { value: 'planejar', name: 'Só planejar', description: 'Lê e propõe, não edita nada.' },
 ];
+
+const LEARN_RULE_RE = /\b(nunca\s+(?:fa[çc]a|use|coloque|escreva|crie|rode|fale|envie|mude|altere)|jamais\s+\w+|n[ãa]o\s+use\b|sempre\s+(?:use|fa[çc]a|escreva|responda|siga|rode|prefira)|a\s+partir\s+de\s+agora|da\s+pr[óo]xima\s+vez|pare\s+de\s+\w+)/i;
+const LEARN_PREF_RE = /\b(prefiro\s+que|eu\s+prefiro|lembre(?:-se)?\s+(?:que|de)|guarde\s+(?:que|isso)|anote\s+(?:que|isso)|aqui\s+(?:usamos|a\s+gente\s+usa)|neste\s+projeto\s+(?:usamos|sempre|nunca))/i;
+const LEARN_STOP = new Set([
+  'para', 'como', 'quando', 'onde', 'isso', 'essa', 'esse', 'aqui', 'voce', 'mais', 'menos',
+  'muito', 'pode', 'deve', 'faca', 'fazer', 'sempre', 'nunca', 'agora', 'partir', 'proxima',
+  'prefiro', 'lembre', 'usamos', 'projeto', 'neste', 'sobre', 'entre', 'antes', 'depois',
+]);
 
 function detectRepos(cwd) {
   const isRepo = (d) => {
@@ -96,6 +177,14 @@ function workspaceCwd() {
   return folders && folders.length ? folders[0].uri.fsPath : os.homedir();
 }
 
+function hasProjectWorkspace() {
+  const folders = vscode.workspace.workspaceFolders;
+  if (!folders || !folders.length) return false;
+  const first = folders[0].uri && folders[0].uri.fsPath;
+  if (!first) return false;
+  return path.resolve(first).toLowerCase() !== path.resolve(os.homedir()).toLowerCase();
+}
+
 function config() {
   return vscode.workspace.getConfiguration('apotheosys');
 }
@@ -114,56 +203,195 @@ function timeAgo(iso) {
   return new Date(t).toLocaleDateString('pt-BR');
 }
 
+function extractLearnTags(text, kind) {
+  const words = normalize(text)
+    .split(/[^a-z0-9-]+/)
+    .filter((w) => w.length >= 3 && !LEARN_STOP.has(w) && !/^\d+$/.test(w));
+  const tags = [...new Set(words)].slice(0, 3);
+  const base = kind === 'regra' ? 'regra' : 'preferencia';
+  if (!tags.includes(base)) tags.unshift(base);
+  return tags.slice(0, 4);
+}
+
+function compactPrompt(transcript) {
+  const MAX = 14000;
+  const lines = [];
+  let size = 0;
+  for (let i = transcript.length - 1; i >= 0 && size < MAX; i--) {
+    const t = transcript[i];
+    const body = String(t.text || '');
+    const s = `${t.role === 'user' ? 'Usuário' : 'Orquestrador'}: ${body.length > 2500 ? body.slice(0, 2500) + '…' : body}`;
+    lines.unshift(s);
+    size += s.length;
+  }
+  return `Resuma a conversa abaixo para continuar o trabalho sem perder contexto.
+Português do Brasil, direto, sem travessão.
+
+Conversa:
+${lines.join('\n\n')}
+
+Responda SOMENTE com JSON:
+{"resumo": "objetivo e estado atual em 2 a 4 frases", "decisoes": ["decisões tomadas"], "arquivos": ["caminhos de arquivos relevantes"], "pendencias": ["o que ainda falta fazer"]}`;
+}
+
+function deterministicCompact(transcript) {
+  const users = transcript.filter((t) => t.role === 'user').map((t) => String(t.text || '').trim()).filter(Boolean);
+  const assistants = transcript.filter((t) => t.role !== 'user').map((t) => String(t.text || '').trim()).filter(Boolean);
+  const joined = transcript.map((t) => String(t.text || '')).join('\n');
+  const fileMatches = [...new Set((joined.match(/(?:[\w.-]+[\\/])+[\w.-]+\.[a-z0-9]{1,8}/gi) || []).slice(0, 15))];
+  const parts = ['Resumo da conversa compactada:'];
+  if (users.length) {
+    parts.push('Pedidos recentes do usuário:');
+    users.slice(-4).forEach((u) => parts.push(`- ${u.replace(/\s+/g, ' ').slice(0, 240)}`));
+  }
+  if (fileMatches.length) parts.push(`Arquivos citados: ${fileMatches.join(', ')}`);
+  if (assistants.length) {
+    const last = assistants[assistants.length - 1].replace(/\s+/g, ' ').slice(0, 600);
+    parts.push(`Último estado reportado: ${last}`);
+  }
+  return parts.join('\n');
+}
+
 const LOGIN_RE = /auth|login|credential|sign.?in|unauthenticated|not logged/i;
 
+const DOCK_EVENTS = new Set(['busy', 'turnEnd', 'reset', 'session', 'permissionsCancelled']);
+
+const SHARED_KEYS = [
+  'output',
+  'providers',
+  'detecting',
+  'loginPolls',
+  'forcedLimits',
+  'liveLimits',
+  'autonomy',
+  'efforts',
+  'subUsage',
+  'usageFetch',
+  'usageInitialized',
+  'isAdmin',
+  'storageDir',
+  'kbDir',
+  'store',
+  'checkpoints',
+  'worktreeManagers',
+  'rules',
+  'memory',
+  'skills',
+  'agents',
+  'tools',
+  'mcps',
+  'notifiedToolsmith',
+  'rulesPanel',
+  'hub',
+  'ideBridge',
+  'ideBridgeInfo',
+  'ideBridgeReady',
+  'uiRegistry',
+  'vault',
+  'agentLog',
+  'sideViews',
+  'projectOrchestrator',
+  'channelSeq',
+];
+
+const TURN_EVENTS = new Set(['update', 'turnEnd', 'note', 'permission', 'permissionsCancelled', 'learnSuggestion', 'undoResult', 'error', 'verifyStatus', 'contextStats', 'worktrees', 'toolsmith']);
+
 class ApotheosysProvider {
-  constructor(context) {
+  constructor(context, parent) {
     this.context = context;
-    this.output = vscode.window.createOutputChannel('Apotheosys');
+    this.parent = parent || null;
+    this.tabs = new Set();
+    this.docked = false;
+    this.dockUnseen = 0;
+    this.restoredTitle = '';
+    if (this.parent) this.bindShared(this.parent);
+    else this.initShared(context);
+    if (!this.parent) {
+      this.dockTabs = [this];
+      this.activeDock = this;
+      this.dockTimer = null;
+      this.dockRestored = false;
+      this.bgChats = new Set();
+      this.bgStatus = null;
+    }
     this.view = null;
+    this.editorPanel = null;
+    this.readyWebviews = new Set();
+    this.lastSurface = 'sidebar';
+    this._hydrateTarget = null;
+    this.webviewReady = false;
+    this.pendingUiAction = null;
+    this.pendingHubAction = null;
     this.engine = null;
     this.starting = null;
+    this.startSeq = 0;
+    this.silentDepth = 0;
+    this.lastResumeFrom = null;
     this.busy = false;
     this.permissions = new Map();
+    this.permPayloads = new Map();
+    this.remotePermPayloads = new Map();
+    this.permOwners = new Map();
     this.permSeq = 0;
     this.unseen = 0;
-    this.providers = {};
-    this.detecting = null;
-    this.loginPolls = {};
     let saved = context.globalState.get('orchestrator', DEFAULT_ORCHESTRATOR);
-    if (!/^(claude|gemini):/.test(saved)) saved = DEFAULT_ORCHESTRATOR;
+    if (!/^(claude|gemini|gpt|unified):/.test(saved)) saved = DEFAULT_ORCHESTRATOR;
     this.orchestrator = saved;
     this.preferred = saved;
     this.fallback = null;
-    this.forcedLimits = {};
-    this.liveLimits = {};
     this.transcript = [];
     this.turnText = '';
     this.handoff = null;
     this.helperNoteKey = '';
-    this.store = new SessionStore(path.join(context.globalStorageUri.fsPath, 'sessions'));
-    this.kbDir = context.globalStorageUri.fsPath;
-    this.rules = new RulesStore(this.kbDir);
-    this.memory = new MemoryStore(this.kbDir);
-    this.skills = new SkillsStore();
-    this.agents = new AgentsStore();
-    this.rulesPanel = new RulesPanel(this);
-    this.hub = new HubView(this);
     this.runningAgents = new Map();
     this.agySubs = [];
     this.subWarned = new Set();
     this.pendingKills = new Set();
+    this.pendingProviderChange = null;
+    this.pendingAccessRestart = false;
+    this.queue = [];
+    this.pendingSteer = null;
+    this.steerNote = null;
+    this.verifyCycle = 0;
+    this.pendingVerifyFix = null;
+    this.verifyAbort = null;
+    this.disposePromise = null;
     this.rulesKey = '';
+    this.saveTimer = null;
     this.session = null;
     this.pendingResume = null;
-    this.autonomy = context.globalState.get('autonomy', 'perguntar');
-    this.efforts = context.globalState.get('efforts', {});
-    this.subUsage = context.globalState.get('subUsage', {});
-    this.usageFetch = {};
+    this.resumedFrom = null;
+    this.lastSystemPromptLen = 0;
+    this.lastRepoMap = null;
+    this.lastUsageCtx = null;
+    this.turnAudit = null;
     this.lastEditor = vscode.window.activeTextEditor;
+    this._activeSink = null;
+    this._bgSink = null;
+    this._activeRequester = null;
+    this._activeChannelId = null;
+    this._activeChannelNote = '';
+    this.idleCompactTimer = null;
+    this.compacting = null;
+    this.channelSeq = (this.channelSeq || 0) + 1;
+    this.channelNumber = this.channelSeq;
+    this.channelId = `chat-${this.channelSeq}`;
+    this.channelLabel = this.parent ? `Chat #${this.channelSeq}` : 'Chat #1 (Principal)';
+    if (this.projectOrchestrator) {
+      this.projectOrchestrator.registerChannel(
+        this.channelId,
+        { label: this.channelLabel },
+        { post: (msg) => this.postLocal(msg), focus: () => this.focusChatSurface() }
+      );
+      if (!this.parent && this.singlePerProjectEnabled()) {
+        this.projectOrchestrator.ensureRole().catch((e) => {
+          this.output.appendLine(`[orquestrador-projeto] falha na eleição: ${e.message}`);
+        });
+      }
+    }
 
     this.disposables = [
-      this.output,
+      ...(this.parent ? [] : [this.output]),
       vscode.window.onDidChangeActiveTextEditor((ed) => {
         if (ed) this.lastEditor = ed;
         this.postActiveFile();
@@ -181,33 +409,850 @@ class ApotheosysProvider {
           this.postSettings();
           this.postSession();
         }
+        if (e.affectsConfiguration('apotheosys.routing') || e.affectsConfiguration('apotheosys.verify') || e.affectsConfiguration('apotheosys.checkpoints') || e.affectsConfiguration('apotheosys.compact')) {
+          this.postSettings();
+        }
+        if (e.affectsConfiguration('apotheosys.routing') || e.affectsConfiguration('apotheosys.verify')) {
+          if (this.engine && !this.busy) this.restartKeepingChat().catch((err) => this.postError(err));
+          else if (this.engine) this.pendingAccessRestart = true;
+        }
       }),
     ];
-    this.isAdmin = false;
-    detectElevated().then((v) => {
-      this.isAdmin = v;
-      this.postSettings();
+    if (typeof vscode.workspace.onDidGrantWorkspaceTrust === 'function') {
+      this.disposables.push(
+        vscode.workspace.onDidGrantWorkspaceTrust(() => {
+          this.onAccessChanged().catch((err) => this.postError(err));
+        })
+      );
+    }
+    if (!this.parent) {
+      detectElevated().then((v) => {
+        this.isAdmin = v;
+        this.postSettings();
+      });
+    }
+  }
+
+  initShared(context) {
+    this.output = vscode.window.createOutputChannel('Apotheosys');
+    this.providers = {};
+    this.detecting = null;
+    this.loginPolls = {};
+    this.forcedLimits = {};
+    this.liveLimits = {};
+    this.storageDir = context.globalStorageUri.fsPath;
+    this.store = new SessionStore(path.join(this.storageDir, 'sessions'));
+    this.checkpoints = new CheckpointStore(this.storageDir);
+    this.worktreeManagers = new Map();
+    this.kbDir = path.join(process.env.APPDATA || path.join(os.homedir(), '.config'), 'Apotheosys');
+    if (!fs.existsSync(this.kbDir)) fs.mkdirSync(this.kbDir, { recursive: true });
+    for (const f of ['memory.json', 'memory-hits.json', 'rules.json']) {
+      const oldF = path.join(this.storageDir, f);
+      const newF = path.join(this.kbDir, f);
+      if (fs.existsSync(oldF) && !fs.existsSync(newF)) try { fs.copyFileSync(oldF, newF); } catch {}
+    }
+    this.rules = new RulesStore(this.kbDir);
+    this.memory = new MemoryStore(this.kbDir);
+    this.skills = new SkillsStore();
+    this.agents = new AgentsStore();
+    this.tools = new ToolStore(this.storageDir);
+    this.mcps = new McpStore(this.storageDir);
+    this.notifiedToolsmith = new Set();
+    this.rulesPanel = new RulesPanel(this);
+    this.gitGraphPanel = new GitGraphPanel(this);
+    this.hub = new HubView(this);
+    this.channelSeq = 0;
+    this.projectOrchestrator = hasProjectWorkspace()
+      ? new ProjectOrchestrator({
+          cwd: workspaceCwd(),
+          executor: (req, sink, ctxNote) => this.executeProjectTurn(req, sink, ctxNote),
+          onCancelActive: () => this.cancelLocalEngine(),
+          onAnswerPermission: (reqId, optionId) => this.answerLocalPermission(reqId, optionId),
+          getOrchestratorLabel: () => this.orchestratorName(),
+          onStateChange: () => this.scheduleSideViews(),
+        })
+      : null;
+    this.ideBridge = new IdeBridge({
+      getAccessLevel: () => this.effectiveAccessLevel(),
+      getCwd: () => workspaceCwd(),
+      provider: this,
     });
+    this.ideBridgeInfo = null;
+    this.ideBridgeReady = null;
+    this.uiRegistry = new UiRegistry(context);
+    this.vault = null;
+    try {
+      if (VaultCtor) this.vault = new VaultCtor(context);
+    } catch (e) {
+      this.output.appendLine(`[cofre] não consegui iniciar: ${e.message}`);
+    }
+    this.ideBridge.setUiRegistry(this.uiRegistry);
+    this.ideBridge.setVault(this.vault);
+    this.agentLog = new Map();
+    this.sideViews = null;
+    this.autonomy = context.globalState.get('autonomy', 'perguntar');
+    this.efforts = context.globalState.get('efforts', {});
+    this.subUsage = context.globalState.get('subUsage', {});
+    this.usageFetch = {};
+    this.usageInitialized = false;
+    this.isAdmin = false;
+  }
+
+  bindShared(parent) {
+    SHARED_KEYS.forEach((key) => {
+      Object.defineProperty(this, key, {
+        configurable: true,
+        enumerable: true,
+        get: () => parent[key],
+        set: (v) => {
+          parent[key] = v;
+        },
+      });
+    });
+  }
+
+  clearSaveTimer() {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+  }
+
+  dockHost() {
+    return this.parent || this;
+  }
+
+  isDockActive() {
+    const host = this.dockHost();
+    return !!host.view && host.activeDock === this;
+  }
+
+  chatWebviews() {
+    const out = [];
+    const host = this.dockHost();
+    if (host.view && host.activeDock === this) out.push(host.view.webview);
+    if (this.editorPanel) out.push(this.editorPanel.webview);
+    return out;
+  }
+
+  hasVisibleChat() {
+    const host = this.dockHost();
+    return !!((host.view && host.view.visible && host.activeDock === this) || (this.editorPanel && this.editorPanel.visible));
+  }
+
+  editorTitle(title) {
+    const t = String(title || '').trim();
+    return t ? `Apotheosys: ${t.length > 42 ? t.slice(0, 42) + '…' : t}` : 'Apotheosys';
+  }
+
+  async focusChatSurface() {
+    if (this.editorPanel && (this.lastSurface === 'editor' || !this.view)) {
+      this.editorPanel.reveal(undefined, false);
+      return;
+    }
+    if (this.docked || !this.parent) this.dockHost().selectDock(this);
+    await vscode.commands.executeCommand(VIEW_ID + '.focus');
+  }
+
+  openInEditor(column) {
+    this.lastSurface = 'editor';
+    if (this.editorPanel) {
+      this.editorPanel.reveal(column || vscode.ViewColumn.Active, false);
+      this.clearBadge();
+      return;
+    }
+    const media = vscode.Uri.joinPath(this.context.extensionUri, 'media');
+    const panel = vscode.window.createWebviewPanel(
+      EDITOR_PANEL_ID,
+      this.editorTitle(this.session && this.session.title),
+      column || vscode.ViewColumn.Active,
+      { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [media] }
+    );
+    panel.iconPath = vscode.Uri.joinPath(media, 'logo.png');
+    panel.webview.html = this.html(panel.webview, media, { isEditor: true });
+    panel.webview.onDidReceiveMessage((m) => this.onMessage(m, panel.webview).catch((e) => this.postError(e)));
+    panel.onDidChangeViewState((ev) => {
+      if (ev.webviewPanel.visible) {
+        this.lastSurface = 'editor';
+        this.clearBadge();
+      }
+    });
+    panel.onDidDispose(() => {
+      this.readyWebviews.delete(panel.webview);
+      if (this.editorPanel === panel) this.editorPanel = null;
+      this.webviewReady = this.readyWebviews.size > 0;
+      if (this.parent) {
+        if (this.isWorking()) {
+          this.parent.sendToBackground(this);
+          return;
+        }
+        this.parent.tabs.delete(this);
+        this.dispose();
+        return;
+      }
+      if (!this.view && this.isWorking()) this.notifyKeepsRunning();
+    });
+    this.editorPanel = panel;
+    this.clearBadge();
+  }
+
+  activeChat() {
+    return [this, ...this.tabs].find((x) => x.editorPanel && x.editorPanel.active) || this.activeDock || this;
+  }
+
+  dockLabel() {
+    const t = (this.session && this.session.title) || this.restoredTitle || '';
+    if (t) return t;
+    return this.parent ? 'Nova conversa' : 'Principal';
+  }
+
+  tabsPayload() {
+    return {
+      type: 'tabs',
+      active: this.activeDock ? this.activeDock.channelId : this.channelId,
+      tabs: this.dockTabs.map((p) => ({
+        id: p.channelId,
+        label: p.dockLabel(),
+        pinned: p === this,
+        busy: !!p.busy,
+        unseen: p === this.activeDock ? 0 : p.dockUnseen,
+        waiting: p.permissions.size + p.remotePermPayloads.size,
+      })),
+    };
+  }
+
+  postTabs() {
+    if (this.parent) return this.parent.scheduleTabs();
+    if (this.dockTimer) {
+      clearTimeout(this.dockTimer);
+      this.dockTimer = null;
+    }
+    if (this.view) this.view.webview.postMessage(this.tabsPayload());
+    this.saveDockState();
+  }
+
+  scheduleTabs() {
+    if (this.parent) return this.parent.scheduleTabs();
+    if (this.dockTimer) return;
+    this.dockTimer = setTimeout(() => {
+      this.dockTimer = null;
+      this.postTabs();
+    }, 60);
+  }
+
+  saveDockState() {
+    if (this.parent || !this.dockRestored) return;
+    const list = this.dockTabs
+      .filter((p) => p !== this)
+      .map((p) => ({ id: (p.session && p.session.id) || (p.pendingHubAction && p.pendingHubAction.kind === 'openSession' ? p.pendingHubAction.id : null), title: p.dockLabel(), ch: p.channelId }))
+      .filter((x) => x.id);
+    const act = this.activeDock && this.activeDock !== this ? list.find((x) => x.ch === this.activeDock.channelId) : null;
+    this.context.workspaceState.update('chatDockTabs', { list: list.map(({ id, title }) => ({ id, title })), activeId: act ? act.id : null }).then(undefined, () => {});
+  }
+
+  restoreDockState() {
+    if (this.parent || this.dockRestored) return;
+    this.dockRestored = true;
+    const st = this.context.workspaceState.get('chatDockTabs');
+    if (!st || !Array.isArray(st.list)) return;
+    for (const item of st.list.slice(0, 20)) {
+      if (!item || !item.id || !fs.existsSync(this.store.file(String(item.id)))) continue;
+      const child = this.createDockChild();
+      child.pendingHubAction = { kind: 'openSession', id: String(item.id) };
+      child.restoredTitle = String(item.title || '');
+      if (st.activeId && String(item.id) === String(st.activeId)) this.activeDock = child;
+    }
+  }
+
+  createDockChild(afterIdx) {
+    const child = new ApotheosysProvider(this.context, this);
+    child.docked = true;
+    this.tabs.add(child);
+    const idx = Number.isInteger(afterIdx) ? afterIdx + 1 : this.dockTabs.length;
+    this.dockTabs.splice(Math.max(1, Math.min(idx, this.dockTabs.length)), 0, child);
+    return child;
+  }
+
+  newDockTab(opts) {
+    const o = opts || {};
+    const child = this.createDockChild(this.dockTabs.indexOf(this.activeDock));
+    if (o.conversationId) child.pendingHubAction = { kind: 'openSession', id: String(o.conversationId) };
+    this.selectDock(child);
+    vscode.commands.executeCommand(VIEW_ID + '.focus').then(undefined, () => {});
+    return child;
+  }
+
+  selectDock(p) {
+    if (this.parent) return this.parent.selectDock(p);
+    if (!p || !this.dockTabs.includes(p)) return;
+    if (this.activeDock === p) {
+      this.postTabs();
+      return;
+    }
+    this.activeDock = p;
+    p.dockUnseen = 0;
+    this.postTabs();
+    const wv = this.view && this.view.webview;
+    if (wv) {
+      wv.postMessage({ type: 'reset', keepDraft: true });
+      this.view.description = (p.session && p.session.title) || '';
+      if (p.readyWebviews.has(wv)) {
+        p.hydrateWebview(wv);
+        p.drainPendingUiAction();
+      } else {
+        p.onMessage({ type: 'ready' }, wv).catch((e) => p.postError(e));
+      }
+    }
+    p.updateBadge();
+  }
+
+  isWorking() {
+    return !!(this.busy || this.queue.length || this.pendingVerifyFix);
+  }
+
+  workingCount() {
+    if (this.parent) return this.parent.workingCount();
+    return [this, ...this.tabs].filter((p) => p.isWorking()).length;
+  }
+
+  syncWorkingGuard() {
+    if (this.parent) return this.parent.syncWorkingGuard();
+    if (this.guardTimer) return;
+    this.guardTimer = setTimeout(() => {
+      this.guardTimer = null;
+      const n = this.workingCount();
+      if (n === this.lastWorkingCount) return;
+      this.lastWorkingCount = n;
+      vscode.commands.executeCommand('setContext', 'apotheosys.working', n).then(undefined, () => {});
+      if (!isApotheosysIde()) setCloseConfirm(this.context, n > 0).catch(() => {});
+    }, 150);
+  }
+
+  notifyKeepsRunning() {
+    vscode.window
+      .showInformationMessage('Apotheosys: a conversa continua rodando mesmo com o chat fechado. Ela só para se você mandar parar.', 'Abrir chat', 'Parar agora')
+      .then((a) => {
+        if (a === 'Abrir chat') this.focusChatSurface().catch(() => {});
+        else if (a === 'Parar agora') this.cancel();
+      });
+  }
+
+  async closeDock(p, confirmed) {
+    if (this.parent) return this.parent.closeDock(p, confirmed);
+    if (!p || p === this || !this.dockTabs.includes(p)) return;
+    let keepRunning = false;
+    if (p.isWorking() && !confirmed) {
+      const keep = 'Fechar e deixar rodando';
+      const stopIt = 'Parar e fechar';
+      const ok = await vscode.window.showWarningMessage(
+        `"${p.dockLabel()}" ainda está trabalhando.`,
+        { modal: true, detail: 'Se você fechar a aba, o trabalho continua em segundo plano até terminar e você recebe um aviso. Ele só para se você escolher parar.' },
+        keep,
+        stopIt
+      );
+      if (!ok) return;
+      keepRunning = ok === keep;
+    }
+    const idx = this.dockTabs.indexOf(p);
+    if (idx < 1) return;
+    this.dockTabs.splice(idx, 1);
+    if (this.activeDock === p) this.selectDock(this.dockTabs[Math.min(idx, this.dockTabs.length - 1)] || this);
+    if (keepRunning) {
+      this.sendToBackground(p);
+      this.postTabs();
+      return;
+    }
+    p.failPermissions();
+    if (this.singlePerProjectEnabled()) this.projectOrchestrator.cancelChannel(p.channelId).catch(() => {});
+    await p.dispose();
+    this.postTabs();
+  }
+
+  sendToBackground(p) {
+    if (this.parent) return this.parent.sendToBackground(p);
+    if (!p || p === this) return;
+    const di = this.dockTabs.indexOf(p);
+    if (di > 0) this.dockTabs.splice(di, 1);
+    p.docked = false;
+    p.bgHidden = true;
+    this.bgChats.add(p);
+    this.updateBgStatus();
+    this.postTabs();
+    vscode.window
+      .showInformationMessage(`Apotheosys: "${p.dockLabel()}" continua rodando em segundo plano. Ela só para se você mandar parar.`, 'Ver', 'Parar')
+      .then((a) => {
+        if (a === 'Ver') this.reopenBackground(p);
+        else if (a === 'Parar') this.stopBackground(p);
+      });
+  }
+
+  reopenBackground(p) {
+    if (!p || !this.bgChats.has(p)) return;
+    this.bgChats.delete(p);
+    p.bgHidden = false;
+    p.docked = true;
+    this.dockTabs.push(p);
+    this.updateBgStatus();
+    this.selectDock(p);
+    vscode.commands.executeCommand(VIEW_ID + '.focus').then(undefined, () => {});
+  }
+
+  async stopBackground(p) {
+    if (!p || !this.bgChats.has(p)) return;
+    this.bgChats.delete(p);
+    this.updateBgStatus();
+    p.failPermissions();
+    await p.dispose();
+  }
+
+  backgroundDone(p) {
+    if (!p || !this.bgChats.has(p) || p.isWorking()) return;
+    this.bgChats.delete(p);
+    this.updateBgStatus();
+    p.saveSession();
+    const id = p.session && p.session.id;
+    const title = p.dockLabel();
+    p.dispose();
+    vscode.window.showInformationMessage(`Apotheosys: "${title}" terminou em segundo plano.`, ...(id ? ['Abrir'] : [])).then((a) => {
+      if (a === 'Abrir' && id) this.newDockTab({ conversationId: id });
+    });
+  }
+
+  backgroundNeedsYou(p) {
+    vscode.window.showWarningMessage(`Apotheosys: "${p.dockLabel()}" está esperando sua permissão.`, 'Abrir').then((a) => {
+      if (a === 'Abrir') this.reopenBackground(p);
+    });
+  }
+
+  updateBgStatus() {
+    if (this.parent) return this.parent.updateBgStatus();
+    const n = this.bgChats.size;
+    if (!n) {
+      if (this.bgStatus) this.bgStatus.hide();
+      return;
+    }
+    if (!this.bgStatus) {
+      this.bgStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 91);
+      this.bgStatus.command = 'apotheosys.backgroundChats';
+    }
+    this.bgStatus.text = `$(sync~spin) ${n} ${n === 1 ? 'conversa' : 'conversas'} em segundo plano`;
+    this.bgStatus.tooltip = `Apotheosys: rodando até terminar, mesmo com o chat fechado.\n${[...this.bgChats].map((p) => '• ' + p.dockLabel()).join('\n')}\nClique para ver ou parar.`;
+    this.bgStatus.show();
+  }
+
+  async pickBackground() {
+    const items = [...this.bgChats].map((p) => ({ label: `$(sync~spin) ${p.dockLabel()}`, description: p.busy ? 'trabalhando' : 'na fila', p }));
+    if (!items.length) {
+      vscode.window.showInformationMessage('Apotheosys: nenhuma conversa rodando em segundo plano.');
+      return;
+    }
+    const picked = await vscode.window.showQuickPick(items, { placeHolder: 'Conversas rodando em segundo plano' });
+    if (!picked) return;
+    const a = await vscode.window.showQuickPick(['Abrir', 'Parar'], { placeHolder: picked.p.dockLabel() });
+    if (a === 'Abrir') this.reopenBackground(picked.p);
+    else if (a === 'Parar') await this.stopBackground(picked.p);
+  }
+
+  moveDock(p, to) {
+    if (!p || p === this) return;
+    const from = this.dockTabs.indexOf(p);
+    if (from < 1) return;
+    this.dockTabs.splice(from, 1);
+    const dest = Math.max(1, Math.min(Number(to) || 1, this.dockTabs.length));
+    this.dockTabs.splice(dest, 0, p);
+    this.postTabs();
+  }
+
+  undockToEditor(p) {
+    if (!p || !this.dockTabs.includes(p)) return;
+    if (p === this) {
+      p.openInEditor(vscode.ViewColumn.Active);
+      if (this.dockTabs.length > 1) {
+        this.selectDock(this.dockTabs[1]);
+      } else {
+        vscode.commands.executeCommand('workbench.action.closeAuxiliaryBar').then(undefined, () => {});
+      }
+      return;
+    }
+    const idx = this.dockTabs.indexOf(p);
+    this.dockTabs.splice(idx, 1);
+    p.docked = false;
+    if (this.activeDock === p) this.selectDock(this.dockTabs[Math.min(idx, this.dockTabs.length - 1)] || this);
+    p.openInEditor(vscode.ViewColumn.Active);
+    this.postTabs();
+  }
+
+  async onDockMessage(m, wv) {
+    const find = (id) => this.dockTabs.find((x) => x.channelId === id);
+    const active = this.activeDock || this;
+    switch (m && m.type) {
+      case 'tabNew':
+        this.newDockTab();
+        return;
+      case 'tabSelect':
+        this.selectDock(find(m.id));
+        return;
+      case 'tabClose':
+        await this.closeDock(find(m.id));
+        return;
+      case 'tabCloseOthers': {
+        const keep = find(m.id);
+        for (const p of this.dockTabs.filter((x) => x !== this && x !== keep)) await this.closeDock(p);
+        return;
+      }
+      case 'tabMove':
+        this.moveDock(find(m.id), m.to);
+        return;
+      case 'tabToEditor':
+        this.undockToEditor(find(m.id) || active);
+        return;
+      case 'tabPointerDrag':
+        await this.handlePointerDrag(m, 'apotheosys.chat');
+        return;
+      case 'tabClear': {
+        const t = find(m.id) || active;
+        await t.newChat();
+        return;
+      }
+      case 'tabAction': {
+        if (m.action === 'accounts') return active.openOverlay('accounts');
+        if (m.action === 'settings') return active.openOverlay('settings');
+        if (m.action === 'rules') return this.openRules();
+        if (m.action === 'popOut') return this.popOutChat();
+        if (m.action === 'history') return active.pickHistory();
+        if (m.action === 'restart') return active.restart();
+        if (m.action === 'export') return active.exportSession();
+        return;
+      }
+      case 'tabsReady':
+        this.postTabs();
+        return;
+    }
+    if (m && m.type === 'ready') this.postTabs();
+    await active.onMessage(m, wv);
+  }
+
+  async handlePointerDrag(m, sourceView) {
+    if (!m || !m.phase) return;
+    try {
+      await vscode.commands.executeCommand('_apotheosys.tabDrag', {
+        phase: m.phase,
+        id: String(m.id || ''),
+        label: String(m.label || 'Apotheosys'),
+        clientX: Number(m.clientX) || 0,
+        clientY: Number(m.clientY) || 0,
+        sourceView: String(sourceView || 'apotheosys.chat'),
+      });
+      return;
+    } catch {}
+    if (m.phase === 'end') {
+      const x = Number(m.clientX) || 0;
+      const y = Number(m.clientY) || 0;
+      const w = Number(m.innerW) || 0;
+      const h = Number(m.innerH) || 0;
+      if (x < -16 || (w > 0 && x > w + 16) || (h > 0 && y > h + 16)) {
+        await vscode.commands.executeCommand('apotheosys.openInEditor', { channelId: String(m.id || '') });
+      }
+    }
+  }
+
+  openChatTab(args) {
+    const o = args && typeof args === 'object' ? args : {};
+    const child = new ApotheosysProvider(this.context, this);
+    this.tabs.add(child);
+    if (o.conversationId) child.pendingHubAction = { kind: 'openSession', id: String(o.conversationId) };
+    const column = Number.isInteger(o.viewColumn) && o.viewColumn !== 0 ? o.viewColumn : vscode.ViewColumn.Active;
+    child.openInEditor(column);
+    return child;
+  }
+
+  async popOutChat(args) {
+    const chId = args && typeof args === 'object' ? String(args.channelId || '') : '';
+    let target = chId && !chId.startsWith('session:') ? this.dockTabs.find((x) => x.channelId === chId) : null;
+    if (target) {
+      if (target.docked || target === this) this.undockToEditor(target);
+      else target.openInEditor();
+    } else if (chId.startsWith('session:')) {
+      target = this.openChatTab({ conversationId: chId.slice(8) });
+    } else {
+      target = [this, ...this.tabs].find((x) => x.editorPanel && x.editorPanel.active);
+      if (!target) {
+        if (args && args.conversationId) {
+          target = this.openChatTab(args);
+        } else if (this.activeDock && this.activeDock !== this) {
+          target = this.activeDock;
+          this.undockToEditor(target);
+        } else {
+          target = this;
+          target.openInEditor();
+        }
+      }
+    }
+    target.editorPanel.reveal(undefined, false);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await vscode.commands.executeCommand('workbench.action.moveEditorToNewWindow');
+  }
+
+  async promptInChat(text) {
+    if (!this.parent && this.activeDock && this.activeDock !== this) return this.activeDock.promptInChat(text);
+    if (!this.webviewReady) {
+      this.pendingHubAction = { kind: 'prompt', text };
+      await this.focusChatSurface();
+      return;
+    }
+    await this.focusChatSurface();
+    if (!this.busy) this.post({ type: 'userBubble', text, attachments: [], label: null });
+    await this.prompt(text, false, null, []);
+  }
+
+  connectOtherAi() {
+    return this.promptInChat('Quero conectar outra IA');
+  }
+
+  scheduleSideViews() {
+    if (this.sideViews) this.sideViews.schedule();
+  }
+
+  recordAgent(u) {
+    const ri = u.rawInput || {};
+    const prev = this.agentLog.get(u.toolCallId);
+    const done = (u.status === 'completed' && !u.asyncAgent) || u.status === 'failed';
+    const entry = prev || { id: u.toolCallId, startedAt: Date.now(), role: '', task: '', status: 'running', steps: 0, activity: '', engine: '', session: (this.session && this.session.title) || '' };
+    entry.role = ri.subagent_type || entry.role || u.kind || 'agente';
+    entry.task = ri.description || u.title || entry.task;
+    entry.engine = entry.engine || (/^(gemini|claude|gpt)$/.test(u.kind || '') ? u.kind : '');
+    if (done) {
+      entry.status = u.status === 'failed' ? 'failed' : 'done';
+      entry.endedAt = Date.now();
+    }
+    this.agentLog.set(u.toolCallId, entry);
+    this.trimAgentLog();
+  }
+
+  recordSubagents(list) {
+    list.forEach((sub) => {
+      const key = `sub:${sub.id}`;
+      const prev = this.agentLog.get(key);
+      const entry = prev || { id: key, startedAt: sub.startedAt || Date.now(), engine: 'gemini', session: (this.session && this.session.title) || '' };
+      entry.role = sub.role || sub.type || 'subagente';
+      entry.task = sub.type && sub.role ? sub.type : entry.task || '';
+      entry.steps = sub.steps || 0;
+      entry.activity = sub.activity || '';
+      if (sub.status !== 'running' && entry.status === 'running') entry.endedAt = sub.lastAt || Date.now();
+      entry.status = sub.status || 'running';
+      this.agentLog.set(key, entry);
+    });
+    this.trimAgentLog();
+  }
+
+  trimAgentLog() {
+    while (this.agentLog.size > 80) this.agentLog.delete(this.agentLog.keys().next().value);
+  }
+
+  sideState(kind) {
+    const kbCwd = hasProjectWorkspace() ? workspaceCwd() : null;
+    const k = this.kbConfig();
+    if (kind === 'agents') {
+      const all = [...this.agentLog.values()].sort((a, b) => b.startedAt - a.startedAt);
+      const hubSnap = this.projectOrchestrator
+        ? { enabled: this.singlePerProjectEnabled(), ...this.projectOrchestrator.snapshot() }
+        : { enabled: false };
+      return {
+        orchestrator: this.orchestratorName(),
+        projectHub: hubSnap,
+        active: all.filter((x) => x.status === 'running'),
+        history: all.filter((x) => x.status !== 'running').slice(0, 30),
+        defined: this.agents.list(kbCwd),
+      };
+    }
+    if (kind === 'skills') {
+      return {
+        skills: this.skills.list(kbCwd, k.disabledSkills).map((x) => ({ name: x.name, description: x.description || '', enabled: !!x.enabled })),
+        mcps: this.mcps.list(kbCwd).map((x) => ({ name: x.name, description: x.description || '', approved: !!x.approved, enabled: x.enabled !== false })),
+        tools: this.tools.list(kbCwd).map((x) => ({ name: x.name, description: x.description || '', approved: !!x.approved })),
+      };
+    }
+    return this.hubState();
+  }
+
+  async sideAction(m) {
+    switch (m.type) {
+      case 'openChat':
+        return (this.activeDock || this).focusChatSurface();
+      case 'newChatTab':
+        return this.newDockTab();
+      case 'focusChannel': {
+        const target = [this, ...this.tabs].find((x) => x.channelId === m.id);
+        if (target) return target.focusChatSurface();
+        return this.focusChatSurface();
+      }
+      case 'connectOther':
+        return this.connectOtherAi();
+      case 'accounts':
+        return this.openOverlay('accounts', m.tab);
+      case 'usage':
+        return this.openOverlay('usage', m.tab);
+      case 'settings':
+        return this.openOverlay('settings', m.tab);
+      case 'rules':
+        return this.openRules();
+      case 'vscodeSettings':
+        return vscode.commands.executeCommand('workbench.action.openSettings', '@ext:matheus-local.apotheosys');
+      case 'login':
+        return this.login(m.id);
+      case 'toggleProvider':
+        return this.setProviderEnabled(m.id, m.on === 'true');
+      case 'install':
+        return this.install(m.id);
+      case 'skillOpen': {
+        const kbCwd = hasProjectWorkspace() ? workspaceCwd() : null;
+        const s = this.skills.list(kbCwd).find((x) => x.name === m.name);
+        if (s) await vscode.window.showTextDocument(vscode.Uri.file(s.file), { preview: true });
+        return;
+      }
+    }
+  }
+
+  hydrateWebview(target) {
+    if (!target) return;
+    this._hydrateTarget = target;
+    try {
+      this.postActiveFile();
+      this.postProviders();
+      this.postSubUsage();
+      this.postSettings();
+      this.postToolsmith();
+      this.postQueue();
+      this.postContextStats();
+      this.postSession();
+      this.postRecent();
+      this.postMentions();
+      if (this.session && Array.isArray(this.session.events) && this.session.events.length) {
+        target.postMessage({ type: 'replay', events: this.session.events, live: !!this.busy });
+      }
+      if (this.engine || (this.parent && this.singlePerProjectEnabled())) target.postMessage({ type: 'status', state: 'ready' });
+      target.postMessage({ type: 'busy', busy: !!this.busy });
+      if (this.agySubs.length) target.postMessage(this.subagentsMsg());
+      this.permPayloads.forEach((payload) => target.postMessage(payload));
+      this.remotePermPayloads.forEach((payload) => target.postMessage(payload));
+    } finally {
+      this._hydrateTarget = null;
+    }
+    this.postWorktrees().catch(() => {});
   }
 
   resolveWebviewView(view) {
     this.view = view;
     const media = vscode.Uri.joinPath(this.context.extensionUri, 'media');
     view.webview.options = { enableScripts: true, localResourceRoots: [media] };
-    view.webview.html = this.html(view.webview, media);
-    view.webview.onDidReceiveMessage((m) => this.onMessage(m).catch((e) => this.postError(e)));
-    view.onDidChangeVisibility(() => view.visible && this.clearBadge());
+    this.restoreDockState();
+    if (!this.dockTabs.includes(this.activeDock)) this.activeDock = this;
+    view.webview.html = this.html(view.webview, media, { isEditor: false });
+    view.webview.onDidReceiveMessage((m) => {
+      const t = m && typeof m.type === 'string' && /^tab/.test(m.type) ? this : this.activeDock || this;
+      this.onDockMessage(m, view.webview).catch((e) => t.postError(e));
+    });
+    view.onDidChangeVisibility(() => {
+      if (view.visible) {
+        const p = this.activeDock || this;
+        p.lastSurface = 'sidebar';
+        p.clearBadge();
+      }
+    });
     view.onDidDispose(() => {
-      this.view = null;
-      this.stop();
+      for (const p of [this, ...this.dockTabs]) {
+        p.readyWebviews.delete(view.webview);
+        p.webviewReady = p.readyWebviews.size > 0;
+      }
+      if (this.view === view) this.view = null;
+      if (!this.editorPanel && this.dockTabs.some((p) => p.isWorking())) this.notifyKeepsRunning();
     });
   }
 
-  post(msg) {
+  async openOverlay(kind, tab) {
+    if (!this.parent && this.activeDock && this.activeDock !== this) return this.activeDock.openOverlay(kind, tab);
+    this.pendingUiAction = { kind, tab: tab || null };
+    await this.focusChatSurface();
+    if (this.chatWebviews().length && this.webviewReady && !this.starting) {
+      this.drainPendingUiAction();
+    }
+  }
+
+  async openSessionFromHub(id) {
+    if (!this.parent && this.activeDock && this.activeDock !== this) return this.activeDock.openSessionFromHub(id);
+    if (!this.webviewReady) {
+      this.pendingHubAction = { kind: 'openSession', id };
+      await this.focusChatSurface();
+      return;
+    }
+    await this.focusChatSurface();
+    if (this.restoreSession(id) && !this.engine && !(this.parent && this.singlePerProjectEnabled())) await this.ensureStarted(true);
+  }
+
+  async newChatFromHub() {
+    if (!this.parent && this.activeDock && this.activeDock !== this) return this.activeDock.newChatFromHub();
+    if (!this.webviewReady) {
+      this.pendingHubAction = { kind: 'newChat' };
+      await this.focusChatSurface();
+      return;
+    }
+    await this.focusChatSurface();
+    await this.newChat();
+  }
+
+  drainPendingUiAction() {
+    const act = this.pendingUiAction;
+    if (!act || !this.chatWebviews().length) return;
+    this.pendingUiAction = null;
+    if (act.kind === 'settings') {
+      this.postSettings();
+      this.postKb();
+      this.postToolsmith();
+      this.post({ type: 'showSettings', tab: act.tab || undefined });
+    } else if (act.kind === 'accounts') {
+      this.post({ type: 'showAccounts', tab: act.tab || undefined });
+      this.refreshProviders().catch(() => {});
+    } else if (act.kind === 'usage') {
+      this.postSubUsage();
+      this.post({ type: 'showUsage', tab: act.tab || undefined });
+      this.refreshUsage();
+    }
+  }
+
+  singlePerProjectEnabled() {
+    return hasProjectWorkspace() && !!this.projectOrchestrator && config().get('orchestrator.singlePerProject', true) !== false;
+  }
+
+  postLocal(msg) {
+    if (this._hydrateTarget) {
+      this._hydrateTarget.postMessage(msg);
+      return;
+    }
     if (this.session && (msg.type === 'update' || msg.type === 'turnEnd' || msg.type === 'note')) this.store.record(this.session, msg);
-    if (this.view) this.view.webview.postMessage(msg);
+    this.chatWebviews().forEach((wv) => wv.postMessage(msg));
+    if (msg.type === 'busy' || msg.type === 'turnEnd' || msg.type === 'queue') this.syncWorkingGuard();
+    if (this.bgHidden && msg.type === 'busy' && !msg.busy) setTimeout(() => this.dockHost().backgroundDone(this), 800);
+    if (msg.type === 'turnEnd') this.scheduleIdleCompact();
+    else if (msg.type === 'busy' && msg.busy) this.clearIdleCompact();
+    if (DOCK_EVENTS.has(msg.type) && (this.docked || !this.parent)) {
+      if (msg.type === 'turnEnd' && !this.isDockActive()) this.dockUnseen++;
+      this.dockHost().scheduleTabs();
+    }
     if (msg.type === 'turnEnd' || msg.type === 'reset') for (const [id, isAsync] of this.runningAgents) if (!isAsync || msg.type === 'reset') this.runningAgents.delete(id);
     if (HUB_EVENTS.has(msg.type) || (msg.type === 'update' && msg.update && /tool_call/.test(msg.update.sessionUpdate))) this.hub.schedule();
+  }
+
+  post(msg) {
+    if (!this._hydrateTarget && !this._activeSink && this._bgSink && msg.type === 'update' && msg.update && msg.update.sessionUpdate === 'subagents_status') {
+      this._bgSink.post(msg);
+    }
+    if (!this._hydrateTarget && this._activeSink && TURN_EVENTS.has(msg.type)) {
+      this._activeSink.post(msg);
+      if (msg.type === 'turnEnd' || msg.type === 'reset') for (const [id, isAsync] of this.runningAgents) if (!isAsync || msg.type === 'reset') this.runningAgents.delete(id);
+      if (HUB_EVENTS.has(msg.type) || (msg.type === 'update' && msg.update && /tool_call/.test(msg.update.sessionUpdate))) this.hub.schedule();
+      return;
+    }
+    this.postLocal(msg);
   }
 
   newSessionRecord() {
@@ -215,6 +1260,7 @@ class ApotheosysProvider {
   }
 
   saveSession() {
+    this.clearSaveTimer();
     const s = this.session;
     if (!s) return;
     s.orchestrator = this.orchestrator;
@@ -245,19 +1291,36 @@ class ApotheosysProvider {
       vscode.window.showWarningMessage('Não encontrei essa conversa salva.');
       return false;
     }
+    this.clearSaveTimer();
     if (this.busy) this.cancel();
+    this.queue = [];
+    this.pendingSteer = null;
+    this.pendingVerifyFix = null;
+    this.verifyCycle = 0;
+    this.lastResumeFrom = null;
+    this.agySubs = [];
+    this.subWarned.clear();
+    this.pendingKills.clear();
     this.saveSession();
     this.stop();
     this.session = s;
     this.transcript = s.transcript || [];
+    this.lastUsageCtx = null;
+    this.turnAudit = null;
     if (s.orchestrator && this.orchestratorChoices().some((c) => c.value === s.orchestrator)) this.orchestrator = s.orchestrator;
     this.pendingResume = { engines: s.engines || {} };
     this.handoff = null;
     this.post({ type: 'reset' });
-    this.post({ type: 'replay', events: s.events || [] });
     this.setTitle(s.title || '');
+    if (this.parent && this.singlePerProjectEnabled()) {
+      this.channelLabel = s.title ? `Chat #${this.channelNumber}: ${s.title.slice(0, 28)}` : `Chat #${this.channelNumber}`;
+      this.projectOrchestrator.updateChannelLabel(this.channelId, this.channelLabel);
+    }
     this.postSession();
+    this.post({ type: 'replay', events: s.events || [] });
     this.postRecent();
+    this.postContextStats();
+    this.postWorktrees().catch(() => {});
     return true;
   }
 
@@ -267,7 +1330,7 @@ class ApotheosysProvider {
     const kind = this.orchestrator.split(':')[0];
     const sid = p.engines && p.engines[kind];
     if (sid) {
-      this.silent = true;
+      this.silentDepth++;
       try {
         await this.start({ sessionId: sid, resumed: true }, true);
         this.resumedFrom = sid;
@@ -275,7 +1338,7 @@ class ApotheosysProvider {
       } catch (e) {
         this.output.appendLine(`[sessões] não deu para retomar a sessão da IA (${e.message}); seguindo com o resumo`);
       } finally {
-        this.silent = false;
+        this.silentDepth = Math.max(0, this.silentDepth - 1);
       }
     }
     if (this.transcript.length) this.handoff = { intro: 'esta conversa foi reaberta e você está continuando de onde ela parou' };
@@ -283,14 +1346,14 @@ class ApotheosysProvider {
   }
 
   restoreLastOnOpen() {
-    if (this.session || this.engine || config().get('sessions.restoreLast', true) === false) return;
+    if (this.parent || this.session || this.engine || this.dockTabs.length > 1 || this.activeDock !== this || config().get('sessions.restoreLast', true) === false) return;
     const cwd = normPath(workspaceCwd());
     const last = this.store.list().find((x) => normPath(x.cwd) === cwd);
     if (last) this.restoreSession(last.id);
   }
 
   bump() {
-    if (this.view && this.view.visible) return;
+    if (this.hasVisibleChat()) return;
     this.unseen++;
     this.updateBadge();
   }
@@ -301,19 +1364,21 @@ class ApotheosysProvider {
   }
 
   updateBadge() {
-    const pend = this.permissions.size;
+    const pend = this.permissions.size + this.remotePermPayloads.size;
     const total = pend + this.unseen;
     const parts = [];
     if (pend) parts.push(`${pend} ${pend === 1 ? 'permissão esperando você' : 'permissões esperando você'}`);
     if (this.unseen) parts.push(`${this.unseen} ${this.unseen === 1 ? 'resposta nova' : 'respostas novas'}`);
     const badge = total ? { value: total, tooltip: `Apotheosys: ${parts.join(' · ')}` } : undefined;
-    if (this.view) this.view.badge = badge;
-    if (this.hub.view) this.hub.view.badge = badge;
+    const host = this.dockHost();
+    if (host.view && host.activeDock === this) host.view.badge = badge;
+    if (!this.parent && this.hub.view) this.hub.view.badge = badge;
     this.hub.schedule();
   }
 
   hubState() {
     const cwd = normPath(workspaceCwd());
+    const kbCwd = hasProjectWorkspace() ? workspaceCwd() : null;
     const k = this.kbConfig();
     const a = this.access();
     const aut = AUTONOMY.find((x) => x.value === this.autonomy);
@@ -350,9 +1415,9 @@ class ApotheosysProvider {
         enabled: !this.disabledProviders().has(pv.id),
         limits: (this.providers[pv.id] || {}).status === 'connected' ? providerLimits(pv.id) : [],
       })),
-      rulesActive: k.rulesOn ? this.rules.active(workspaceCwd()).length : 0,
-      memories: this.memory.all(workspaceCwd()).length,
-      skills: this.skills.list(workspaceCwd(), k.disabledSkills).filter((x) => x.enabled).length,
+      rulesActive: k.rulesOn ? this.rules.active(kbCwd).length : 0,
+      memories: this.memory.all(kbCwd).length,
+      skills: this.skills.list(kbCwd, k.disabledSkills).filter((x) => x.enabled).length,
       recent: this.store
         .list()
         .filter((x) => normPath(x.cwd) === cwd)
@@ -362,7 +1427,10 @@ class ApotheosysProvider {
   }
 
   setTitle(title) {
-    if (this.view) this.view.description = title || '';
+    const host = this.dockHost();
+    if (host.view && host.activeDock === this) host.view.description = title || '';
+    if (this.editorPanel) this.editorPanel.title = this.editorTitle(title);
+    if (this.docked || !this.parent) this.postTabs();
   }
 
   postError(e) {
@@ -425,8 +1493,15 @@ class ApotheosysProvider {
     await this.restartKeepingChat();
   }
 
+  unifiedMembers() {
+    const dis = this.disabledProviders();
+    return ['claude', 'gpt', 'gemini'].filter((id) => !dis.has(id) && this.providers[id] && (this.providers[id].status === 'connected' || this.providers[id].loggedIn));
+  }
+
   orchestratorChoices() {
     const list = [];
+    const u = unifiedChoice(this.unifiedMembers());
+    if (u) list.push(u);
     Object.keys(PROVIDERS).forEach((id) => {
       if (this.connected(id)) list.push(...(this.providers[id].models || []));
     });
@@ -538,7 +1613,10 @@ class ApotheosysProvider {
     clearInterval(this.loginPolls[id]);
     const p = PROVIDERS[id];
     const started = Date.now();
+    let inFlight = false;
     const check = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const r = await p.detect(p.exe(config()), this.detectCtx(p));
         if (r.status === 'connected' || Date.now() - started > 5 * 60 * 1000) {
@@ -549,6 +1627,8 @@ class ApotheosysProvider {
           if (r.status === 'connected') this.onProvidersChanged();
         }
       } catch {
+      } finally {
+        inFlight = false;
       }
     };
     this.loginPolls[id] = setInterval(check, id === 'gemini' ? 6000 : 3000);
@@ -580,6 +1660,7 @@ class ApotheosysProvider {
   }
 
   refreshUsage(force) {
+    this.usageInitialized = true;
     Object.keys(USAGE_FETCHERS).forEach((id) => {
       if (!this.connected(id) || this.usageFetch[id]) return;
       const last = this.subUsage[id];
@@ -601,19 +1682,27 @@ class ApotheosysProvider {
     this.postSubUsage();
   }
 
-  onProvidersChanged() {
-    this.refreshUsage();
+  async onProvidersChanged() {
+    if (this.chatWebviews().length || (this.hub && this.hub.view)) this.refreshUsage();
     this.postMentions();
     const kind = this.orchestrator.split(':')[0];
-    const needsRestart = !this.engine || !this.connected(kind);
+    const kindOk = kind === 'unified' ? this.unifiedMembers().length > 0 : this.connected(kind);
+    const needsRestart = !this.engine || !kindOk;
     if (!this.resolveOrchestrator()) {
       this.stop();
       this.postSession();
       this.post({ type: 'status', state: 'noProviders' });
       return;
     }
-    if (needsRestart) this.restart().catch((e) => this.postError(e));
-    else this.postSession();
+    if (needsRestart) {
+      try {
+        await this.restart();
+      } catch (e) {
+        this.postError(e);
+      }
+    } else {
+      this.postSession();
+    }
   }
 
   postSession() {
@@ -664,7 +1753,233 @@ class ApotheosysProvider {
     });
   }
 
-  async onMessage(m) {
+  postQueue() {
+    this.post({
+      type: 'queue',
+      items: this.queue.map((q) => ({ text: q.text, attachments: q.attachments || [], attach: !!q.attach, label: q.label || null })),
+    });
+  }
+
+  worktreeManager() {
+    const cwd = workspaceCwd();
+    const key = normPath(cwd);
+    let wm = this.worktreeManagers.get(key);
+    if (!wm) {
+      wm = new WorktreeManager(cwd);
+      this.worktreeManagers.set(key, wm);
+    }
+    return wm;
+  }
+
+  async postWorktrees() {
+    if (!hasProjectWorkspace()) {
+      this.post({ type: 'worktrees', items: [] });
+      return;
+    }
+    try {
+      const list = await this.worktreeManager().list();
+      const items = list.map((w) => ({
+        id: w.id,
+        name: w.name,
+        branch: w.branch,
+        path: w.dir,
+        files: w.filesChanged,
+        stat: w.stat,
+      }));
+      this.post({ type: 'worktrees', items });
+    } catch {
+      this.post({ type: 'worktrees', items: [] });
+    }
+  }
+
+  async handleWorktreeAction(action, id) {
+    const wid = String(id || '').trim();
+    if (!wid) return;
+    const wm = this.worktreeManager();
+    if (action === 'diff') {
+      const r = await wm.diff(wid);
+      if (!r.ok) {
+        this.post({ type: 'note', text: `Não consegui abrir o diff do worktree: ${r.error}` });
+        return;
+      }
+      const content = [r.stat, r.patch].filter(Boolean).join('\n\n') || 'Sem alterações neste worktree.';
+      const doc = await vscode.workspace.openTextDocument({ content, language: 'diff' });
+      await vscode.window.showTextDocument(doc, { preview: true });
+      return;
+    }
+    if (action === 'apply') {
+      const r = await wm.apply(wid);
+      if (r.ok) {
+        this.post({
+          type: 'note',
+          text: r.applied ? `Alterações do worktree ${r.branch || wid} aplicadas na branch atual.` : `Worktree ${r.branch || wid} não tinha alterações e foi removido.`,
+        });
+      } else {
+        this.post({ type: 'note', text: `Não consegui aplicar o worktree: ${r.error}` });
+      }
+      await this.postWorktrees();
+      return;
+    }
+    if (action === 'discard') {
+      const r = await wm.discard(wid);
+      this.post({ type: 'note', text: r.ok ? `Worktree ${wid} descartado.` : `Não consegui descartar o worktree: ${r.error}` });
+      await this.postWorktrees();
+    }
+  }
+
+  maxContextChars() {
+    if (this.lastUsageCtx && this.lastUsageCtx.size) return Math.round(this.lastUsageCtx.size * 3.5);
+    if (this.engine && this.engine.ctxSize) return Math.round(this.engine.ctxSize * 3.5);
+    const kind = this.orchestrator.split(':')[0];
+    if (kind === 'gemini') return 1600000;
+    return 600000;
+  }
+
+  estimateContextChars() {
+    if (this.lastUsageCtx && this.lastUsageCtx.used) return Math.round(this.lastUsageCtx.used * 3.5);
+    const transcriptChars = this.transcript.reduce((sum, t) => sum + String(t.text || '').length, 0);
+    const handoffChars = this.handoff && this.handoff.summary ? this.handoff.summary.length : 0;
+    return this.lastSystemPromptLen + transcriptChars + handoffChars;
+  }
+
+  subagentsMsg() {
+    return { type: 'update', update: { sessionUpdate: 'subagents_status', list: this.agySubs } };
+  }
+
+  contextPercent() {
+    const chars = this.estimateContextChars();
+    const maxChars = this.maxContextChars();
+    return this.lastUsageCtx && this.lastUsageCtx.size
+      ? Math.min(100, Math.round((this.lastUsageCtx.used / this.lastUsageCtx.size) * 100))
+      : maxChars
+        ? Math.min(100, Math.round((chars / maxChars) * 100))
+        : 0;
+  }
+
+  autoCompactConfig() {
+    const c = config();
+    return {
+      enabled: c.get('compact.auto', true) !== false,
+      idleMinutes: Math.max(1, Math.min(240, Number(c.get('compact.idleMinutes', 10)) || 10)),
+      threshold: Math.max(10, Math.min(95, Number(c.get('compact.threshold', 50)) || 50)),
+    };
+  }
+
+  clearIdleCompact() {
+    if (this.idleCompactTimer) {
+      clearTimeout(this.idleCompactTimer);
+      this.idleCompactTimer = null;
+    }
+  }
+
+  scheduleIdleCompact() {
+    this.clearIdleCompact();
+    const cfg = this.autoCompactConfig();
+    if (!cfg.enabled || (this.parent && this.singlePerProjectEnabled())) return;
+    this.idleCompactTimer = setTimeout(() => {
+      this.idleCompactTimer = null;
+      this.tryIdleCompact().catch((e) => this.output.appendLine(`[compactar] automático falhou: ${e.message}`));
+    }, cfg.idleMinutes * 60000);
+  }
+
+  async tryIdleCompact() {
+    const cfg = this.autoCompactConfig();
+    if (!cfg.enabled || !this.engine || this.compacting) return;
+    if (this.busy || this.queue.length || this.permissions.size || this.agySubs.some((x) => x.status === 'running')) {
+      this.scheduleIdleCompact();
+      return;
+    }
+    if (this.transcript.length < 4) return;
+    const percent = this.contextPercent();
+    if (percent < cfg.threshold) return;
+    await this.compactConversation({ auto: true, percent, idleMinutes: cfg.idleMinutes });
+  }
+
+  postContextStats() {
+    const chars = this.estimateContextChars();
+    const maxChars = this.maxContextChars();
+    const percent = this.contextPercent();
+    const audit = this.turnAudit || { rules: [], memories: [], skills: [], summary: '' };
+    this.post({
+      type: 'contextStats',
+      chars,
+      maxChars,
+      percent,
+      rules: audit.rules || [],
+      memories: audit.memories || [],
+      skills: audit.skills || [],
+      turnAudit: audit,
+    });
+  }
+
+  async compactConversation(opts) {
+    if (this.compacting) return this.compacting;
+    this.compacting = this.compactInner(opts || {});
+    try {
+      return await this.compacting;
+    } finally {
+      this.compacting = null;
+    }
+  }
+
+  async compactInner(o) {
+    this.clearIdleCompact();
+    if (this.busy) {
+      this.post({ type: 'note', text: 'Aguarde o turno atual terminar para compactar a conversa.' });
+      return;
+    }
+    if (!this.transcript.length) {
+      this.post({ type: 'note', text: 'A conversa ainda está vazia; nada para compactar.' });
+      return;
+    }
+    this.post({ type: 'note', text: o.auto ? `Você ficou ${o.idleMinutes} min fora e o contexto chegou a ${o.percent}%. Compactando a conversa automaticamente…` : 'Compactando a conversa…' });
+    let summary = '';
+    try {
+      const exes = await this.quickAiExes();
+      const j = await quickAI(compactPrompt(this.transcript), exes);
+      if (j && typeof j === 'object') {
+        const lines = [];
+        if (j.resumo) lines.push(`Resumo: ${String(j.resumo).trim()}`);
+        if (Array.isArray(j.decisoes) && j.decisoes.length) lines.push(`Decisões:\n${j.decisoes.map((d) => `- ${d}`).join('\n')}`);
+        if (Array.isArray(j.arquivos) && j.arquivos.length) lines.push(`Arquivos:\n${j.arquivos.map((f) => `- ${f}`).join('\n')}`);
+        if (Array.isArray(j.pendencias) && j.pendencias.length) lines.push(`Pendências:\n${j.pendencias.map((p) => `- ${p}`).join('\n')}`);
+        summary = lines.join('\n\n').trim();
+      }
+    } catch (e) {
+      this.output.appendLine(`[compactar] IA rápida falhou, usando resumo local: ${e.message}`);
+    }
+    if (!summary) summary = deterministicCompact(this.transcript);
+    this.handoff = {
+      intro: `esta conversa foi compactada ${o.auto ? 'automaticamente enquanto o usuário estava ausente' : 'pelo usuário'}. Continue a partir do resumo estruturado abaixo sem perder decisões nem pendências`,
+      summary,
+    };
+    this.transcript = [{ role: 'assistant', text: summary }];
+    this.lastUsageCtx = null;
+    if (this.engine) await this.start(null, true);
+    this.saveSession();
+    this.postContextStats();
+    this.post({ type: 'note', text: o.auto ? 'Conversa compactada automaticamente. Ao voltar, o próximo turno segue com o resumo e contexto renovado.' : 'Conversa compactada. O próximo turno segue com o resumo estruturado e contexto renovado.' });
+  }
+
+  detectLearningCandidate(text) {
+    const clean = String(text || '').trim();
+    if (!clean || clean.startsWith('/') || clean.length < 12) return null;
+    const isRule = LEARN_RULE_RE.test(clean);
+    const isPref = LEARN_PREF_RE.test(clean);
+    if (!isRule && !isPref) return null;
+    const kind = isRule ? 'regra' : 'preferência';
+    const sentences = clean.split(/(?<=[.!?])\s+|\n+/).map((s) => s.trim()).filter(Boolean);
+    const picked = sentences.find((s) => (isRule ? LEARN_RULE_RE.test(s) : LEARN_PREF_RE.test(s))) || clean;
+    const candidate = picked.replace(/\s+/g, ' ').slice(0, 220).trim();
+    if (candidate.length < 10) return null;
+    const normCand = normalize(candidate);
+    const kbCwd = hasProjectWorkspace() ? workspaceCwd() : null;
+    if (this.rules.list(kbCwd).some((r) => normalize(r.text) === normCand)) return null;
+    if (this.memory.all(kbCwd).some((m) => normalize(m.text) === normCand)) return null;
+    return { text: candidate, kind, tags: extractLearnTags(candidate, kind) };
+  }
+
+  async onMessage(m, senderWebview) {
     switch (m.type) {
       case 'refreshUsage':
         this.refreshUsage(!!m.force);
@@ -672,7 +1987,31 @@ class ApotheosysProvider {
       case 'openSettings':
         this.postSettings();
         this.postKb();
+        this.postToolsmith();
         break;
+      case 'toolAction':
+        await this.handleToolAction(m);
+        break;
+      case 'mcpAction':
+        await this.handleMcpAction(m);
+        break;
+      case 'setSetting': {
+        const allowed = new Set(['routing.smart', 'verify.enabled', 'verify.maxCycles', 'checkpoints.enabled', 'compact.auto', 'compact.idleMinutes', 'compact.threshold']);
+        const key = String(m.key || '');
+        if (!allowed.has(key)) break;
+        const val =
+          key === 'verify.maxCycles'
+            ? Math.max(1, Math.min(5, Math.round(Number(m.value) || 2)))
+            : key === 'compact.idleMinutes'
+              ? Math.max(1, Math.min(240, Math.round(Number(m.value) || 10)))
+              : key === 'compact.threshold'
+                ? Math.max(10, Math.min(95, Math.round(Number(m.value) || 50)))
+                : !!m.value;
+        await config().update(key, val, vscode.ConfigurationTarget.Global);
+        if (key === 'verify.enabled') clearRepoMapCache(workspaceCwd());
+        this.postSettings();
+        break;
+      }
       case 'kb':
         await this.kbAction(m);
         break;
@@ -694,25 +2033,215 @@ class ApotheosysProvider {
       case 'removeFolder':
         await this.setAccess({ folders: this.access().folders.filter((f) => f !== m.folder) });
         break;
-      case 'ready':
+      case 'ready': {
+        const hadOtherReady = this.readyWebviews.size > 0 && (!!this.engine || !!this.session);
+        if (senderWebview) this.readyWebviews.add(senderWebview);
+        this.webviewReady = true;
+        if (hadOtherReady && senderWebview) {
+          this.hydrateWebview(senderWebview);
+          this.drainPendingUiAction();
+          break;
+        }
         this.postActiveFile();
         this.postProviders();
         this.postSubUsage();
         this.postSettings();
-        if (this.engine) {
+        this.postToolsmith();
+        this.postQueue();
+        this.postContextStats();
+        this.postWorktrees().catch(() => {});
+        const hubAct = this.pendingHubAction;
+        this.pendingHubAction = null;
+        if (hubAct) {
+          await this.ensureProviders();
+          if (hubAct.kind === 'openSession') {
+            if (this.restoreSession(hubAct.id)) {
+              if (!(this.parent && this.singlePerProjectEnabled())) await this.ensureStarted(true);
+            } else {
+              await this.onProvidersChanged();
+            }
+          } else if (hubAct.kind === 'newChat') {
+            await this.newChat();
+          } else if (hubAct.kind === 'prompt') {
+            await this.onProvidersChanged();
+            this.post({ type: 'userBubble', text: hubAct.text, attachments: [], label: null });
+            await this.prompt(hubAct.text, false, null, []);
+          }
+          if (!this.usageInitialized) this.refreshUsage();
+        } else if (this.parent && this.singlePerProjectEnabled()) {
+          await this.ensureProviders();
+          if (this.session && Array.isArray(this.session.events) && this.session.events.length && senderWebview) {
+            this.hydrateWebview(senderWebview);
+          } else {
+            this.postSession();
+            this.postLocal({ type: 'status', state: 'ready' });
+            this.postLocal({ type: 'busy', busy: !!this.busy });
+            this.postLocal({
+              type: 'note',
+              text: `${this.channelLabel} conectado ao orquestrador único do projeto "${path.basename(workspaceCwd())}".`,
+            });
+          }
+          if (!this.usageInitialized) this.refreshUsage();
+        } else if (this.engine) {
           this.postSession();
+          if (this.session && Array.isArray(this.session.events) && this.session.events.length && senderWebview) {
+            senderWebview.postMessage({ type: 'replay', events: this.session.events, live: !!this.busy });
+          }
+          if (this.agySubs.length && senderWebview) senderWebview.postMessage(this.subagentsMsg());
           this.post({ type: 'status', state: 'ready' });
+          if (this.busy) this.post({ type: 'busy', busy: true });
+          if (!this.usageInitialized) this.refreshUsage();
         } else {
-          await this.refreshProviders();
+          await this.ensureProviders();
           this.restoreLastOnOpen();
-          this.onProvidersChanged();
+          await this.onProvidersChanged();
         }
         this.postRecent();
         this.postMentions();
+        this.drainPendingUiAction();
         break;
-      case 'send':
+      }
+      case 'send': {
+        const others = this.chatWebviews().filter((wv) => wv !== senderWebview);
+        if (others.length && !this.busy) {
+          const text = String(m.text || '').trim();
+          if (text) others.forEach((wv) => wv.postMessage({ type: 'userBubble', text, attachments: m.images || [], label: m.label || null }));
+        }
         await this.prompt(m.text, m.attach, m.label, m.images);
         break;
+      }
+      case 'enqueue': {
+        const text = String(m.text || '').trim();
+        const atts = Array.isArray(m.attachments) ? m.attachments : [];
+        if (!text && !atts.length) break;
+        const item = {
+          text: text || 'Veja a imagem.',
+          attachments: atts,
+          attach: !!m.attach,
+          label: m.label || null,
+        };
+        if (this.busy) {
+          this.queue.push(item);
+          this.postQueue();
+        } else {
+          this.postQueue();
+          this.post({ type: 'userBubble', text: item.text, attachments: item.attachments, label: item.label });
+          await this.prompt(item.text, item.attach, item.label, item.attachments);
+        }
+        break;
+      }
+      case 'queueRemove': {
+        const idx = Number(m.index);
+        if (Number.isInteger(idx) && idx >= 0 && idx < this.queue.length) {
+          this.queue.splice(idx, 1);
+          this.postQueue();
+        }
+        break;
+      }
+      case 'steer': {
+        const idx = m.index;
+        let matchIdx = -1;
+        if (Number.isInteger(idx) && idx >= 0 && idx < this.queue.length) {
+          matchIdx = idx;
+        } else {
+          const fallbackText = String(m.text || '').trim();
+          if (fallbackText) matchIdx = this.queue.findIndex((q) => q.text === fallbackText);
+        }
+        let item = null;
+        if (matchIdx >= 0) {
+          item = this.queue.splice(matchIdx, 1)[0];
+          this.postQueue();
+        } else {
+          const text = String(m.text || '').trim();
+          if (!text) break;
+          item = {
+            text,
+            attachments: Array.isArray(m.attachments) ? m.attachments : [],
+            attach: !!m.attach,
+            label: m.label || null,
+          };
+        }
+        if (this.busy) {
+          this.pendingSteer = item;
+          this.post({ type: 'note', text: 'Redirecionando o turno atual com a nova instrução…' });
+          this.cancel();
+        } else {
+          this.post({ type: 'userBubble', text: item.text, attachments: item.attachments || [], label: item.label || null });
+          await this.prompt(item.text, !!item.attach, item.label || null, item.attachments || []);
+        }
+        break;
+      }
+      case 'undoTurn': {
+        const id = String(m.id || '').trim();
+        if (!id) break;
+        if (this.busy) {
+          this.post({ type: 'undoResult', id, ok: false, message: 'Aguarde o turno atual terminar antes de desfazer.' });
+          break;
+        }
+        try {
+          const r = await this.checkpoints.undo(id, workspaceCwd());
+          const parts = [];
+          if (r.restored && r.restored.length) parts.push(`${r.restored.length} restaurado(s)`);
+          if (r.removed && r.removed.length) parts.push(`${r.removed.length} removido(s)`);
+          const message = r.ok
+            ? parts.length
+              ? `Turno desfeito: ${parts.join(', ')}.`
+              : 'Turno desfeito.'
+            : `Não foi possível desfazer tudo: ${(r.errors || []).join('; ') || 'erro desconhecido'}`;
+          this.post({ type: 'undoResult', id, ok: !!r.ok, message });
+        } catch (e) {
+          this.post({ type: 'undoResult', id, ok: false, message: e.message });
+        }
+        break;
+      }
+      case 'worktreeAction':
+        await this.handleWorktreeAction(m.action, m.id);
+        break;
+      case 'compact':
+        await this.compactConversation();
+        break;
+      case 'acceptLearning': {
+        const id = m.id;
+        const text = String(m.text || '').trim();
+        if (!text) {
+          this.post({ type: 'learningResult', id, ok: false, message: 'Texto vazio.' });
+          break;
+        }
+        const hasProj = hasProjectWorkspace();
+        const kbCwd = hasProj ? workspaceCwd() : null;
+        const scope = hasProj ? 'project' : 'global';
+        const tags = Array.isArray(m.tags) ? m.tags : [];
+        try {
+          if (m.mode === 'rule') {
+            const r = this.rules.add(kbCwd, { text, scope, original: text, source: 'usuario' });
+            this.post({
+              type: 'learningResult',
+              id,
+              ok: true,
+              message: r.duplicate ? `Essa regra já existe: ${r.text}` : `Regra salva (${scope === 'project' ? 'deste projeto' : 'global'}): ${r.text}`,
+            });
+          } else {
+            const saved = this.memory.save(kbCwd, {
+              text,
+              tags,
+              context: 'Aprendido a partir de correção ou preferência do usuário',
+              scope,
+              source: 'usuario',
+              type: 'preferencia',
+            });
+            this.post({
+              type: 'learningResult',
+              id,
+              ok: true,
+              message: saved.merged ? 'Memória atualizada com essa preferência.' : `Salvo na memória (${scope === 'project' ? 'deste projeto' : 'global'}): ${text}`,
+            });
+          }
+          this.postKb();
+        } catch (e) {
+          this.post({ type: 'learningResult', id, ok: false, message: e.message || 'Não foi possível salvar.' });
+        }
+        break;
+      }
       case 'command':
         await this.runCommand(m.name, m.arg);
         break;
@@ -720,9 +2249,12 @@ class ApotheosysProvider {
         await this.exportSession();
         break;
       case 'openSession':
-        if (this.restoreSession(m.id) && !this.engine) await this.ensureStarted();
+        if (this.restoreSession(m.id) && !this.engine && !(this.parent && this.singlePerProjectEnabled())) await this.ensureStarted();
         break;
       case 'cancel':
+        this.pendingSteer = null;
+        this.pendingVerifyFix = null;
+        this.verifyCycle = 0;
         this.cancel();
         break;
       case 'permission':
@@ -752,7 +2284,7 @@ class ApotheosysProvider {
         break;
       case 'refreshProviders':
         await this.refreshProviders();
-        this.onProvidersChanged();
+        await this.onProvidersChanged();
         break;
       case 'history':
         await this.pickHistory();
@@ -768,7 +2300,12 @@ class ApotheosysProvider {
 
   ensureStarted(keepUi) {
     if (this.engine) return Promise.resolve();
-    if (!this.starting) this.starting = (this.pendingResume ? this.startFromPending() : this.start(null, !!keepUi)).finally(() => (this.starting = null));
+    if (!this.starting) {
+      const p = (this.pendingResume ? this.startFromPending() : this.start(null, !!keepUi)).finally(() => {
+        if (this.starting === p) this.starting = null;
+      });
+      this.starting = p;
+    }
     return this.starting;
   }
 
@@ -788,13 +2325,212 @@ class ApotheosysProvider {
     };
   }
 
+  effectiveBridgeAccess() {
+    const a = this.access();
+    if (vscode.workspace.isTrusted === false || this.autonomy === 'planejar') {
+      return { level: 'plan', dirs: [] };
+    }
+    return { level: a.level, dirs: a.dirs };
+  }
+
+  effectiveAccessLevel() {
+    return this.effectiveBridgeAccess().level;
+  }
+
+  async ensureIdeBridge() {
+    if (this.ideBridgeInfo) return this.ideBridgeInfo;
+    if (!this.ideBridgeReady) {
+      this.ideBridgeReady = this.ideBridge
+        .start()
+        .then((info) => {
+          this.ideBridgeInfo = info;
+          return info;
+        })
+        .catch((err) => {
+          this.ideBridgeReady = null;
+          throw err;
+        });
+    }
+    return this.ideBridgeReady;
+  }
+
   permissionModeFor(kind) {
     if (this.autonomy === 'planejar' || vscode.workspace.isTrusted === false) return 'plan';
     return ACCESS_MODES[this.access().level][kind];
   }
 
+  automationConfig() {
+    const c = config();
+    return {
+      routingSmart: c.get('routing.smart', true) !== false,
+      verifyEnabled: c.get('verify.enabled', true) !== false,
+      verifyMaxCycles: Math.max(1, Math.min(5, Number(c.get('verify.maxCycles', 2)) || 2)),
+      checkpointsEnabled: c.get('checkpoints.enabled', true) !== false,
+      compactAuto: c.get('compact.auto', true) !== false,
+      compactIdleMinutes: Math.max(1, Math.min(240, Number(c.get('compact.idleMinutes', 10)) || 10)),
+      compactThreshold: Math.max(10, Math.min(95, Number(c.get('compact.threshold', 50)) || 50)),
+    };
+  }
+
   postSettings() {
-    this.post({ type: 'settings', access: this.access(), limits: { ...this.limitsConfig(), ...this.subLimits() } });
+    this.post({
+      type: 'settings',
+      access: this.access(),
+      limits: { ...this.limitsConfig(), ...this.subLimits() },
+      automation: this.automationConfig(),
+    });
+  }
+
+  postToolsmith() {
+    const kbCwd = hasProjectWorkspace() ? workspaceCwd() : null;
+    this.post({
+      type: 'toolsmith',
+      tools: this.tools.list(kbCwd),
+      mcps: this.mcps.list(kbCwd),
+    });
+  }
+
+  async handleToolAction(m) {
+    const kbCwd = hasProjectWorkspace() ? workspaceCwd() : null;
+    const name = String(m.name || '').trim();
+    if (!name) return;
+    try {
+      if (m.action === 'approve') {
+        this.tools.approve(kbCwd, name);
+        this.post({ type: 'note', text: `Ferramenta "${name}" aprovada.` });
+      } else if (m.action === 'remove') {
+        this.tools.remove(kbCwd, name);
+        this.post({ type: 'note', text: `Ferramenta "${name}" removida.` });
+      } else if (m.action === 'open') {
+        const t = this.tools.find(kbCwd, name);
+        if (t && t.file) {
+          const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(t.file));
+          await vscode.window.showTextDocument(doc, { preview: true });
+        }
+        return;
+      }
+    } catch (e) {
+      this.postError(e);
+    }
+    this.postToolsmith();
+  }
+
+  async handleMcpAction(m) {
+    const kbCwd = hasProjectWorkspace() ? workspaceCwd() : null;
+    const name = String(m.name || '').trim();
+    if (!name) return;
+    const activeKey = () =>
+      JSON.stringify(
+        this.mcps
+          .list(kbCwd)
+          .filter((s) => s.approved && s.enabled !== false && !RESERVED_MCPS.has(s.name))
+          .map((s) => `${s.name}:${s.hash}`)
+      );
+    const before = activeKey();
+    try {
+      if (m.action === 'approve') {
+        this.mcps.approve(kbCwd, name);
+        this.post({ type: 'note', text: `Servidor MCP "${name}" aprovado.` });
+      } else if (m.action === 'toggle') {
+        this.mcps.setEnabled(kbCwd, name, !!m.enabled);
+      } else if (m.action === 'remove') {
+        this.mcps.remove(kbCwd, name);
+        this.post({ type: 'note', text: `Servidor MCP "${name}" removido.` });
+      }
+    } catch (e) {
+      this.postError(e);
+    }
+    const after = activeKey();
+    this.postToolsmith();
+    if (before !== after && this.engine) {
+      if (this.busy) {
+        this.pendingAccessRestart = true;
+        this.post({ type: 'note', text: 'Servidores MCP atualizados. O motor será reiniciado ao fim deste turno.' });
+      } else {
+        this.post({ type: 'note', text: 'Servidores MCP atualizados. Aplicando sem perder a conversa.' });
+        await this.restartKeepingChat();
+      }
+    }
+  }
+
+  notifyPendingToolsmith() {
+    const kbCwd = hasProjectWorkspace() ? workspaceCwd() : null;
+    const pendingTools = this.tools.list(kbCwd).filter((t) => !t.approved);
+    const pendingMcps = this.mcps.list(kbCwd).filter((s) => !s.approved && s.enabled !== false);
+    const fresh = [];
+    pendingTools.forEach((t) => {
+      const k = `tool:${t.name}:${t.hash}`;
+      if (!this.notifiedToolsmith.has(k)) {
+        this.notifiedToolsmith.add(k);
+        fresh.push(`ferramenta "${t.name}"`);
+      }
+    });
+    pendingMcps.forEach((s) => {
+      const k = `mcp:${s.name}:${s.hash}`;
+      if (!this.notifiedToolsmith.has(k)) {
+        this.notifiedToolsmith.add(k);
+        fresh.push(`MCP "${s.name}"`);
+      }
+    });
+    if (!fresh.length) return;
+    const msg =
+      fresh.length === 1
+        ? `Apotheosys: ${fresh[0]} aguarda sua aprovação para ser usada.`
+        : `Apotheosys: ${fresh.length} itens aguardam sua aprovação (${fresh.slice(0, 3).join(', ')}).`;
+    vscode.window.showInformationMessage(msg, 'Abrir Ferramentas').then((pick) => {
+      if (pick === 'Abrir Ferramentas') this.openOverlay('settings', 'ferramentas').catch((e) => this.postError(e));
+    });
+  }
+
+  async runDeterministicVerify(cwd) {
+    const repoMap = buildRepoMap(cwd);
+    this.lastRepoMap = repoMap;
+    const scripts = (repoMap && repoMap.scripts) || {};
+    const commands = [];
+    for (const key of ['typecheck', 'test', 'lint', 'build']) {
+      const cmd = scripts[key];
+      if (!cmd || /\b(dev|serve|watch|start)\b/i.test(cmd)) continue;
+      if (!commands.includes(cmd)) commands.push(cmd);
+      if (commands.length >= 2) break;
+    }
+    if (!commands.length) return { ran: false };
+    this.post({ type: 'verifyStatus', status: 'running', commands, output: '' });
+    const ac = new AbortController();
+    this.verifyAbort = ac;
+    const logs = [];
+    let failedCmd = null;
+    let cancelled = false;
+    try {
+      for (const cmd of commands) {
+        const parts = splitCommand(cmd);
+        if (!parts.length) continue;
+        const [exe, ...args] = parts;
+        const r = await proc.run(exe, args, { cwd, timeoutMs: 60000, signal: ac.signal });
+        const combined = [r.out, r.err].filter(Boolean).join('\n').trim();
+        logs.push(`$ ${cmd}\n${combined || (r.code === 0 ? 'OK' : `exit ${r.code}`)}`);
+        if (r.cancelled) {
+          cancelled = true;
+          break;
+        }
+        if (r.code !== 0) {
+          failedCmd = cmd;
+          break;
+        }
+      }
+    } finally {
+      if (this.verifyAbort === ac) this.verifyAbort = null;
+    }
+    const output = logs.join('\n\n').trim();
+    if (cancelled) {
+      this.post({ type: 'verifyStatus', status: 'failed', commands, output: output || 'Verificação cancelada.' });
+      return { ran: true, ok: false, cancelled: true, commands, output };
+    }
+    if (!failedCmd) {
+      this.post({ type: 'verifyStatus', status: 'passed', commands, output });
+      return { ran: true, ok: true, commands, output };
+    }
+    this.post({ type: 'verifyStatus', status: 'failed', commands, output });
+    return { ran: true, ok: false, failedCmd, commands, output };
   }
 
   async setAccess(patch) {
@@ -853,78 +2589,214 @@ class ApotheosysProvider {
 
   async onAccessChanged() {
     this.postSettings();
-    const key = JSON.stringify(this.access());
+    const key = JSON.stringify({ access: this.access(), trusted: vscode.workspace.isTrusted !== false, autonomy: this.autonomy });
     if (key === this.lastAccessKey) return;
     this.lastAccessKey = key;
     if (!this.engine) return;
+    if (this.busy) {
+      this.pendingAccessRestart = true;
+      this.post({ type: 'note', text: `Acesso dos agentes: ${ACCESS_LABEL[this.access().level]}. Será aplicado ao fim deste turno.` });
+      return;
+    }
     this.post({ type: 'note', text: `Acesso dos agentes: ${ACCESS_LABEL[this.access().level]}. Aplicado sem perder a conversa.` });
     await this.restartKeepingChat();
   }
 
-  createEngine(resumeFrom) {
+  async createEngine(resumeFrom) {
+    let bridgeInfo = null;
+    try {
+      bridgeInfo = await this.ensureIdeBridge();
+    } catch (e) {
+      this.output.appendLine(`[ide] falha ao iniciar ponte da IDE: ${e.message}`);
+    }
     const cwd = workspaceCwd();
+    const hasProj = hasProjectWorkspace();
+    const kbCwd = hasProj ? cwd : null;
     const kind = this.orchestrator.split(':')[0];
     const model = this.engineModelId();
     const helpers = { claude: this.helperAvailable('claude'), gemini: this.helperAvailable('gemini'), gpt: this.helperAvailable('gpt') };
     const access = this.access();
+    const bridgeAccess = this.effectiveBridgeAccess();
+    const promptAccess =
+      bridgeAccess.level === 'plan'
+        ? { ...access, level: 'ask', wholeComputer: false, dirs: [] }
+        : { ...access, dirs: bridgeAccess.dirs };
     const kbc = this.kbConfig();
-    const activeRules = kbc.rulesOn ? this.rules.active(cwd) : [];
-    this.rulesKey = JSON.stringify(activeRules.map((r) => r.text));
+    const activeRules = kbc.rulesOn ? this.rules.active(kbCwd) : [];
+    this.rulesKey = kbc.rulesOn ? JSON.stringify(activeRules.map((r) => `${r.scope}:${r.text}`)) : '__disabled__';
+    const activeSkills = kbc.skillsOn ? this.skills.list(kbCwd, kbc.disabledSkills).filter((s) => s.enabled) : [];
+    const selfAllowed = this.autonomy !== 'planejar' && vscode.workspace.isTrusted !== false;
     const kb = {
       rules: activeRules,
       memoryOn: kbc.memoryOn,
       autoSave: kbc.autoSave,
-      skills: kbc.skillsOn ? this.skills.list(cwd, kbc.disabledSkills).filter((s) => s.enabled) : [],
+      skills: activeSkills,
+      selfOn: selfAllowed,
     };
-    const systemPrompt = orchestratorPrompt({ cwd, lead: kind, helpers, access, kb, repos: detectRepos(cwd) });
+    const c = config();
+    const routing = c.get('routing.smart', true) !== false;
+    const verify = {
+      enabled: c.get('verify.enabled', true) !== false,
+      maxCycles: Math.max(1, Math.min(5, Number(c.get('verify.maxCycles', 2)) || 2)),
+    };
+    const repoMap = hasProj ? buildRepoMap(cwd) : null;
+    this.lastRepoMap = repoMap;
+    const systemPrompt = orchestratorPrompt({
+      cwd,
+      lead: kind,
+      helpers,
+      access: promptAccess,
+      kb,
+      repos: detectRepos(cwd),
+      repoMap,
+      routing,
+      verify,
+      ideControl: true,
+      singlePerProject: this.singlePerProjectEnabled(),
+    });
+    this.lastSystemPromptLen = systemPrompt.length;
+    const addDirsEnv = bridgeAccess.dirs.join('|');
+    const apoServerEnv = {
+      APO_CWD: cwd,
+      APO_STORAGE: this.kbDir,
+      APO_HAS_PROJECT: hasProj ? '1' : '0',
+      APO_ACCESS: bridgeAccess.level,
+      APO_MEMORY: kbc.memoryOn ? '1' : '0',
+      APO_MEMORY_AUTOSAVE: kbc.autoSave ? '1' : '0',
+      APO_SKILLS: kbc.skillsOn ? '1' : '0',
+      APO_DISABLED_SKILLS: kbc.disabledSkills.join('|'),
+      APO_SELF: selfAllowed ? '1' : '0',
+    };
+    if (bridgeInfo && bridgeInfo.url && bridgeInfo.token) {
+      apoServerEnv.APO_IDE_URL = bridgeInfo.url;
+      apoServerEnv.APO_IDE_TOKEN = bridgeInfo.token;
+    }
     const apoServer = {
       file: 'apotheosys-server.mjs',
-      env: {
-        APO_CWD: cwd,
-        APO_STORAGE: this.kbDir,
-        APO_MEMORY: kbc.memoryOn ? '1' : '0',
-        APO_MEMORY_AUTOSAVE: kbc.autoSave ? '1' : '0',
-        APO_SKILLS: kbc.skillsOn ? '1' : '0',
-        APO_DISABLED_SKILLS: kbc.disabledSkills.join('|'),
-      },
+      env: apoServerEnv,
     };
-    const apoTools = ['memory_search', 'memory_topics', 'memory_save', 'skill_load'].map((t) => `mcp__apotheosys__${t}`);
+    const ideEnv = {
+      APO_ACCESS: bridgeAccess.level,
+      APO_CWD: cwd,
+    };
+    if (bridgeInfo && bridgeInfo.url && bridgeInfo.token) {
+      ideEnv.APO_IDE_URL = bridgeInfo.url;
+      ideEnv.APO_IDE_TOKEN = bridgeInfo.token;
+    }
+    if (process.env.APO_IDE_NATIVE_URL) ideEnv.APO_IDE_NATIVE_URL = process.env.APO_IDE_NATIVE_URL;
+    if (process.env.APO_IDE_NATIVE_TOKEN) ideEnv.APO_IDE_NATIVE_TOKEN = process.env.APO_IDE_NATIVE_TOKEN;
+    const ideServer = {
+      file: 'ide-control-server.mjs',
+      env: ideEnv,
+    };
+    const ideTools = (bridgeAccess.level === 'plan' ? IDE_PLAN_TOOLS : IDE_ALL_TOOLS).map((t) => `mcp__apotheosys-ide__${t}`);
+    const apoTools = [
+      'memory_search',
+      'memory_topics',
+      'memory_save',
+      'skill_load',
+      'skill_save',
+      'rule_add',
+      'tool_create',
+      'tool_list',
+      'tool_run',
+      'mcp_add',
+      'self_inventory',
+      'worktree_create',
+      'worktree_list',
+      'worktree_diff',
+      'project_chats_list',
+      'project_chat_notify',
+    ].map((t) => `mcp__apotheosys__${t}`);
+    const customMcps = this.mcps.list(kbCwd).filter((s) => s.approved && s.enabled !== false && !RESERVED_MCPS.has(s.name));
     let engine;
     const bridges = {
       claude: {
         file: 'claude-bridge.mjs',
-        env: { CLAUDE_PATH: PROVIDERS.claude.exe(config()), APO_ACCESS: access.level, APO_ADD_DIRS: access.dirs.join('|') },
+        env: { CLAUDE_PATH: PROVIDERS.claude.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv },
       },
-      gemini: { file: 'gemini-agy.mjs', env: { AGY_PATH: PROVIDERS.gemini.exe(config()) } },
+      gemini: {
+        file: 'gemini-agy.mjs',
+        env: { AGY_PATH: PROVIDERS.gemini.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv },
+      },
       gpt: {
         file: 'codex-bridge.mjs',
-        env: { CODEX_PATH: PROVIDERS.gpt.exe(config()), APO_ACCESS: access.level, APO_ADD_DIRS: access.dirs.join('|') },
+        env: { CODEX_PATH: PROVIDERS.gpt.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv },
       },
     };
-    const bridgeIds = Object.keys(bridges).filter((id) => id !== kind && helpers[id] && !(kind === 'claude' && id === 'claude'));
+    const bridgeIdsFor = (leadKind) => Object.keys(bridges).filter((id) => id !== leadKind && helpers[id] && !(leadKind === 'claude' && id === 'claude'));
+    const bridgeIds = bridgeIdsFor(kind);
     const mcpPath = (f) => path.join(this.context.extensionPath, 'mcp', f);
     const rt = nodeRuntime();
-    const acpServers = [...bridgeIds.map((id) => [id, bridges[id]]), ['apotheosys', apoServer]].map(([name, b]) => ({
-      name,
-      command: rt.command,
-      args: [mcpPath(b.file)],
-      env: Object.entries({ ...rt.env, ...b.env }).map(([k, value]) => ({ name: k, value: String(value) })),
-    }));
+    const toAcpList = (leadKind) => [
+      ...[...bridgeIdsFor(leadKind).map((id) => [id, bridges[id]]), ['apotheosys', apoServer], ['apotheosys-ide', ideServer]].map(([name, b]) => ({
+        name,
+        command: rt.command,
+        args: [mcpPath(b.file)],
+        env: Object.entries({ ...rt.env, ...b.env }).map(([k, value]) => ({ name: k, value: String(value) })),
+      })),
+      ...customMcps.map((s) => ({
+        name: s.name,
+        command: s.command,
+        args: Array.isArray(s.args) ? s.args.map(String) : [],
+        env: Object.entries(s.env && typeof s.env === 'object' ? s.env : {}).map(([k, value]) => ({ name: k, value: String(value) })),
+      })),
+    ];
+    const toPlainList = (leadKind) =>
+      [...bridgeIdsFor(leadKind).map((id) => [id, bridges[id]]), ['apotheosys', apoServer], ['apotheosys-ide', ideServer]]
+        .map(([name, b]) => ({ name, command: rt.command, args: [mcpPath(b.file)], env: { ...rt.env, ...b.env } }))
+        .concat(customMcps.map((s) => ({ name: s.name, command: s.command, args: Array.isArray(s.args) ? s.args.map(String) : [], env: s.env && typeof s.env === 'object' ? { ...s.env } : {} })));
+    const acpServers = toAcpList(kind);
     const common = {
       cwd,
       autonomy: this.autonomy,
       model,
       systemPrompt,
-      addDirs: access.dirs,
+      addDirs: bridgeAccess.dirs,
       log: (s) => this.output.append(s),
       onUpdate: (u) => this.onUpdate(engine, u),
       onPermission: (toolCall, options) => this.askPermission(engine, toolCall, options),
       onExit: (info) => this.onEngineExit(engine, info),
     };
+    if (kind === 'unified') {
+      const providerOf = { claude: 'claude', codex: 'gpt', agy: 'gemini' };
+      const leadOf = { claude: 'claude', codex: 'gpt', agy: 'gemini' };
+      engine = new UnifiedEngine({
+        ...common,
+        model: this.orchestrator.split(':').slice(1).join(':') || 'auto',
+        systemPrompt: (id) =>
+          orchestratorPrompt({
+            cwd,
+            lead: 'unified',
+            member: id,
+            helpers,
+            access: promptAccess,
+            kb,
+            repos: detectRepos(cwd),
+            repoMap,
+            routing,
+            verify,
+            ideControl: true,
+            singlePerProject: this.singlePerProjectEnabled(),
+          }),
+        resume: resumeFrom && resumeFrom.sessionId,
+        mcpServers: (id) => toPlainList(leadOf[id] || id),
+        allowedTools: (id) => (id === 'claude' ? [...bridgeIdsFor('claude').map((b) => `mcp__${b}__ask_${b}`), ...apoTools, ...ideTools, ...customMcps.map((s) => `mcp__${s.name}`)] : undefined),
+        available: () => this.unifiedMembers(),
+        statusOf: (id) => this.quota(QUOTA_OF[id]),
+        onLimit: (id, quotaKey) => this.forceExhausted(quotaKey, 'deu erro de limite', this.quota(quotaKey).until || null),
+        modeFor: (id) => this.permissionModeFor(providerOf[id]),
+        choices: () => this.orchestratorChoices(),
+        web: access.web,
+        exe: { claude: c.get('claudePath'), codex: PROVIDERS.gpt.exe(c), agy: c.get('path') },
+        onModels: (id, list) => (id === 'codex' ? this.onGptModels(list) : null),
+      });
+      return engine;
+    }
     if (kind === 'gemini') {
       engine = new GeminiEngine({
         ...common,
-        exe: config().get('path'),
+        exe: c.get('path'),
         mcpServers: acpServers,
         mode: this.permissionModeFor('gemini'),
         resume: resumeFrom && resumeFrom.sessionId,
@@ -933,7 +2805,7 @@ class ApotheosysProvider {
       engine = new GeminiEngine({
         ...common,
         kind: 'gpt',
-        exe: PROVIDERS.gpt.acpExe(config()),
+        exe: PROVIDERS.gpt.acpExe(c),
         args: [],
         mcpServers: acpServers,
         mode: this.permissionModeFor('gpt'),
@@ -946,6 +2818,16 @@ class ApotheosysProvider {
         mcpServers[id] = { type: 'stdio', command: rt.command, args: [mcpPath(bridges[id].file)], env: { ...rt.env, ...bridges[id].env } };
       });
       mcpServers.apotheosys = { type: 'stdio', command: rt.command, args: [mcpPath(apoServer.file)], env: { ...rt.env, ...apoServer.env } };
+      mcpServers['apotheosys-ide'] = { type: 'stdio', command: rt.command, args: [mcpPath(ideServer.file)], env: { ...rt.env, ...ideServer.env } };
+      customMcps.forEach((s) => {
+        if (mcpServers[s.name]) return;
+        mcpServers[s.name] = {
+          type: 'stdio',
+          command: s.command,
+          args: Array.isArray(s.args) ? s.args.map(String) : [],
+          env: s.env && typeof s.env === 'object' ? { ...s.env } : {},
+        };
+      });
       const tools = ['Task', 'Bash', 'PowerShell', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'TodoWrite', 'NotebookEdit'];
       if (access.web) tools.push('WebSearch', 'WebFetch');
       engine = new ClaudeEngine({
@@ -954,9 +2836,9 @@ class ApotheosysProvider {
         effort: this.currentEffort(),
         resume: resumeFrom && resumeFrom.sessionId,
         baseTotals: resumeFrom && resumeFrom.totals,
-        exe: config().get('claudePath'),
+        exe: c.get('claudePath'),
         mcpConfig: { mcpServers },
-        allowedTools: [...bridgeIds.map((id) => `mcp__${id}__ask_${id}`), ...apoTools],
+        allowedTools: [...bridgeIds.map((id) => `mcp__${id}__ask_${id}`), ...apoTools, ...ideTools],
         tools,
       });
     }
@@ -964,63 +2846,100 @@ class ApotheosysProvider {
   }
 
   async start(resumeFrom, keepUi) {
+    this.clearSaveTimer();
+    if (!resumeFrom && !keepUi && this.session) this.saveSession();
     this.stop();
+    const gen = ++this.startSeq;
+    if (this.detecting) await this.detecting;
+    if (gen !== this.startSeq) return;
     if (!Object.keys(this.providers).length) await this.refreshProviders();
+    if (gen !== this.startSeq) return;
     if (!this.resolveOrchestrator()) {
       this.postSession();
       this.post({ type: 'status', state: 'noProviders' });
       return;
     }
     if (!resumeFrom) this.post({ type: 'status', state: 'starting', text: `Iniciando ${this.orchestratorName()}…` });
-    const engine = this.createEngine(resumeFrom);
+    const engine = await this.createEngine(resumeFrom);
+    if (gen !== this.startSeq) {
+      try {
+        engine.dispose();
+      } catch {}
+      return;
+    }
     this.engine = engine;
-    this.lastAccessKey = JSON.stringify(this.access());
+    this.lastAccessKey = JSON.stringify({ access: this.access(), trusted: vscode.workspace.isTrusted !== false, autonomy: this.autonomy });
     try {
       await engine.start();
     } catch (e) {
-      if (this.engine === engine) this.stop();
+      if (gen !== this.startSeq || this.engine !== engine) {
+        try {
+          engine.dispose();
+        } catch {}
+        return;
+      }
+      this.stop();
       throw e;
     }
-    if (this.engine !== engine) return;
+    if (gen !== this.startSeq || this.engine !== engine) {
+      try {
+        engine.dispose();
+      } catch {}
+      return;
+    }
+    this.lastResumeFrom = null;
     this.helperNoteKey = this.helperKey();
     if (!resumeFrom && !keepUi) {
-      this.saveSession();
       this.post({ type: 'reset' });
       this.setTitle('');
       this.transcript = [];
+      this.lastUsageCtx = null;
+      this.turnAudit = null;
       this.newSessionRecord();
+      this.postWorktrees().catch(() => {});
     }
     if (!this.session) this.newSessionRecord();
     if (engine.resumeFailed && this.transcript.length) this.handoff = { intro: 'esta conversa foi reaberta e você está continuando de onde ela parou' };
     this.postSession();
     this.post({ type: 'status', state: 'ready' });
+    this.postContextStats();
+    if (this.chatWebviews().length && this.webviewReady && this.pendingUiAction) this.drainPendingUiAction();
   }
 
   async restartKeepingChat() {
     const old = this.engine;
-    if (!old || !old.sessionId) return this.restart();
+    const resumeFrom = old && old.sessionId ? { sessionId: old.sessionId, totals: old.totals } : this.lastResumeFrom;
+    if (!resumeFrom) return this.restart();
     if (this.busy) this.cancel();
-    const resumeFrom = { sessionId: old.sessionId, totals: old.totals };
-    this.stop();
-    this.silent = true;
+    this.lastResumeFrom = resumeFrom;
+    this.silentDepth++;
     try {
-      await this.start(resumeFrom);
+      await this.start(resumeFrom, true);
     } finally {
-      this.silent = false;
+      this.silentDepth = Math.max(0, this.silentDepth - 1);
     }
   }
 
   onUpdate(engine, u) {
-    if (engine !== this.engine || this.silent) return;
+    if (engine !== this.engine || this.silentDepth > 0) return;
+    const owner = this._activeRequester || this;
     if (u.sessionUpdate === 'session_info_update' && u.title) {
-      this.setTitle(u.title);
-      if (this.session) this.session.title = u.title;
+      owner.setTitle(u.title);
+      if (owner.session) owner.session.title = u.title;
+      if (owner !== this) {
+        owner.channelLabel = `Chat #${owner.channelNumber}: ${u.title.slice(0, 28)}`;
+        if (this.projectOrchestrator) this.projectOrchestrator.updateChannelLabel(owner.channelId, owner.channelLabel);
+      }
     }
     if (!this.busy && this.session) {
-      clearTimeout(this.saveTimer);
+      this.clearSaveTimer();
       this.saveTimer = setTimeout(() => this.saveSession(), 4000);
     }
     if (u.sessionUpdate === 'agent_message_chunk' && u.content && u.content.type === 'text') this.turnText += u.content.text;
+    if (u.sessionUpdate === 'usage_update' && u.size) {
+      this.lastUsageCtx = { used: u.used || 0, size: u.size };
+      this.postContextStats();
+    }
     if (/^tool_call/.test(u.sessionUpdate) && u.toolCallId) {
       const isAgent = /^(agent|gemini|claude|gpt)$/.test(u.kind || '') || this.runningAgents.has(u.toolCallId);
       if (isAgent) {
@@ -1029,13 +2948,22 @@ class ApotheosysProvider {
         else if (!this.runningAgents.has(u.toolCallId)) this.runningAgents.set(u.toolCallId, !!u.asyncAgent);
       }
     }
-    if (u.sessionUpdate === 'subagents_status') this.onSubagents(u.list || []);
+    if (/^tool_call/.test(u.sessionUpdate) && u.toolCallId && (/^(agent|gemini|claude|gpt)$/.test(u.kind || '') || this.agentLog.has(u.toolCallId))) this.recordAgent(u);
+    if (u.sessionUpdate === 'subagents_status') {
+      this.recordSubagents(u.list || []);
+      this.onSubagents(u.list || []);
+    }
     if (u.sessionUpdate === 'rate_limits') {
       this.liveLimits = { ...this.liveLimits, ...(u.windows || {}) };
       if (u.status === 'rejected') {
         const until = Math.max(0, ...Object.values(u.windows || {}).map((w) => (w && w.resetsAt) || 0)) || Date.now() / 1000 + 3600;
         this.forceExhausted('claude', 'o Claude recusou por limite', until);
       }
+    }
+    if (u.sessionUpdate === 'engine_selected') {
+      this.turnEngine = u.engine;
+      if (u.failoverFrom)
+        this.post({ type: 'note', text: `${ENGINE_NAME[u.failoverFrom]} ${u.failoverReason === 'limite de uso' ? 'atingiu o limite' : 'falhou'}; ${u.name} seguiu daqui, com o mesmo contexto.` });
     }
     this.post({ type: 'update', update: u });
   }
@@ -1051,7 +2979,22 @@ class ApotheosysProvider {
   }
 
   stop() {
+    this.startSeq++;
+    this.clearSaveTimer();
+    if (this.verifyAbort) {
+      this.verifyAbort.abort();
+      this.verifyAbort = null;
+    }
+    this.pendingVerifyFix = null;
+    this.verifyCycle = 0;
     this.failPermissions();
+    this.clearIdleCompact();
+    const hadRunning = this.agySubs.some((x) => x.status === 'running');
+    this.agySubs = [];
+    if (hadRunning) this.post(this.subagentsMsg());
+    this.subWarned.clear();
+    this.pendingKills.clear();
+    this.runningAgents.clear();
     const engine = this.engine;
     this.engine = null;
     this.busy = false;
@@ -1065,14 +3008,40 @@ class ApotheosysProvider {
 
   async newChat() {
     if (this.busy) this.cancel();
+    this.queue = [];
+    this.pendingSteer = null;
+    this.pendingVerifyFix = null;
+    this.verifyCycle = 0;
+    this.lastResumeFrom = null;
+    this.agySubs = [];
+    this.subWarned.clear();
+    this.pendingKills.clear();
+    this.postQueue();
     this.pendingResume = null;
     this.resumedFrom = null;
+    this.lastUsageCtx = null;
+    this.turnAudit = null;
     if (this.orchestrator !== this.preferred && !this.quota(quotaOf(this.preferred)).exhausted) {
       this.orchestrator = this.preferred;
       this.fallback = null;
     }
     this.handoff = null;
+    if (this.parent && this.singlePerProjectEnabled()) {
+      this.transcript = [];
+      this.session = null;
+      this.channelLabel = `Chat #${this.channelNumber}`;
+      this.projectOrchestrator.updateChannelLabel(this.channelId, this.channelLabel);
+      this.setTitle('');
+      this.postLocal({ type: 'reset' });
+      this.postSession();
+      this.postRecent();
+      this.postContextStats();
+      this.postLocal({ type: 'status', state: 'ready' });
+      this.postLocal({ type: 'note', text: `Nova thread em ${this.channelLabel} ligada ao orquestrador único do projeto.` });
+      return;
+    }
     await this.restart();
+    this.postWorktrees().catch(() => {});
   }
 
   kbConfig() {
@@ -1088,29 +3057,42 @@ class ApotheosysProvider {
   }
 
   rulesNote() {
-    if (!this.kbConfig().rulesOn) return null;
-    const active = this.rules.active(workspaceCwd());
-    const key = JSON.stringify(active.map((r) => r.text));
-    if (key === this.rulesKey) return null;
-    this.rulesKey = key;
+    const kbc = this.kbConfig();
     const running = this.agySubs.filter((x) => x.status === 'running');
     const relay = running.length
       ? `\nAinda há ${running.length} subagente(s) rodando (${running.map((x) => `"${x.role}"`).join(', ')}): repasse as regras novas para eles agora (send_message).`
       : '';
+    if (!kbc.rulesOn) {
+      if (this.rulesKey === '__disabled__') return null;
+      this.rulesKey = '__disabled__';
+      return `[Apotheosys: o usuário desligou as regras. Ignore as regras anteriores a partir de agora.${relay}]`;
+    }
+    const active = this.rules.active(hasProjectWorkspace() ? workspaceCwd() : null);
+    const key = JSON.stringify(active.map((r) => `${r.scope}:${r.text}`));
+    if (key === this.rulesKey) return null;
+    this.rulesKey = key;
     return active.length
-      ? `[Apotheosys: as regras do usuário mudaram. Valem a partir de agora, no lugar das anteriores:\n${active.map((r) => '- ' + r.text).join('\n')}${relay}]`
+      ? `[Apotheosys: as regras do usuário mudaram. Valem a partir de agora, no lugar das anteriores:\n${active
+          .map((r) => `- ${r.text}${r.scope === 'project' ? ' (deste projeto)' : ''}`)
+          .join('\n')}${relay}]`
       : `[Apotheosys: o usuário desativou todas as regras. Ignore as regras anteriores.${relay}]`;
   }
 
-  memoryNote(text) {
+  memoryMatches(text) {
     const k = this.kbConfig();
-    if (!k.memoryOn || !k.perMessage) return null;
-    const found = this.memory.search(workspaceCwd(), { query: text, limit: k.perMessage, minScore: 2, touch: true });
+    if (!k.memoryOn || !k.perMessage) return [];
+    const kbCwd = hasProjectWorkspace() ? workspaceCwd() : null;
+    return this.memory.search(kbCwd, { query: text, limit: k.perMessage, minScore: 2, touch: true });
+  }
+
+  memoryNote(text, prefetched) {
+    const found = prefetched || this.memoryMatches(text);
     if (!found.length) return null;
     return `[Apotheosys, memórias que podem ajudar nesta mensagem:\n${found.map((m) => `- ${m.text}${m.context ? ` (útil quando: ${m.context})` : ''}`).join('\n')}]`;
   }
 
   async ensureProviders() {
+    if (this.detecting) return this.detecting;
     const known = Object.values(this.providers);
     if (known.length && known.every((x) => x.status !== 'checking')) return;
     await this.refreshProviders();
@@ -1118,28 +3100,39 @@ class ApotheosysProvider {
 
   async quickAiExes() {
     await this.ensureProviders();
-    const exes = {
-      claudeExe: this.connected('claude') ? PROVIDERS.claude.exe(config()) : null,
-      agyExe: this.connected('gemini') ? PROVIDERS.gemini.exe(config()) : null,
+    const build = () => {
+      const c = config();
+      const order = ['claude', 'gemini', 'gpt'].sort((a, b) => Number(this.quota(a).exhausted) - Number(this.quota(b).exhausted));
+      return {
+        claudeExe: this.connected('claude') ? PROVIDERS.claude.exe(c) : null,
+        agyExe: this.connected('gemini') ? PROVIDERS.gemini.exe(c) : null,
+        gptExe: this.connected('gpt') ? PROVIDERS.gpt.exe(c) : null,
+        order,
+      };
     };
-    if (!exes.claudeExe && !exes.agyExe) {
+    let exes = build();
+    if (!exes.claudeExe && !exes.agyExe && !exes.gptExe) {
       await this.refreshProviders();
-      exes.claudeExe = this.connected('claude') ? PROVIDERS.claude.exe(config()) : null;
-      exes.agyExe = this.connected('gemini') ? PROVIDERS.gemini.exe(config()) : null;
+      exes = build();
     }
-    if (!exes.claudeExe && !exes.agyExe) throw new Error('nenhuma IA conectada. Conecte o Claude ou o Gemini no painel IAs');
+    if (!exes.claudeExe && !exes.agyExe && !exes.gptExe) {
+      throw new Error('nenhuma IA conectada. Conecte o Claude, o Gemini ou o GPT no painel IAs');
+    }
     return exes;
   }
 
   mentionables() {
     const cwd = workspaceCwd();
+    const kbCwd = hasProjectWorkspace() ? cwd : null;
     const k = this.kbConfig();
     const list = [];
-    this.agents.list(cwd).forEach((a) => list.push({ kind: 'agent', name: a.name, description: a.description }));
+    if (this.helperAvailable('claude')) {
+      this.agents.list(cwd).forEach((a) => list.push({ kind: 'agent', name: a.name, description: a.description }));
+    }
     ['claude', 'gemini', 'gpt'].forEach((id) => {
-      if (this.connected(id)) list.push({ kind: 'ia', name: id, description: `Usar o ${PROVIDERS[id].name} como agente` });
+      if (this.helperAvailable(id)) list.push({ kind: 'ia', name: id, description: `Usar o ${PROVIDERS[id].name} como agente` });
     });
-    if (k.skillsOn) this.skills.list(cwd, k.disabledSkills).filter((s) => s.enabled).forEach((s) => list.push({ kind: 'skill', name: s.name, description: s.description }));
+    if (k.skillsOn) this.skills.list(kbCwd, k.disabledSkills).filter((s) => s.enabled).forEach((s) => list.push({ kind: 'skill', name: s.name, description: s.description }));
     return list;
   }
 
@@ -1157,9 +3150,11 @@ class ApotheosysProvider {
       const it = all.find((x) => x.name.toLowerCase() === n.toLowerCase());
       if (!it) return;
       if (it.kind === 'agent') {
+        if (!this.helperAvailable('claude')) return;
         const how = lead === 'claude' ? ' (ferramenta Task, subagent_type)' : ' (ask_claude com agent)';
         lines.push(`- @${it.name}: o usuário chamou este agente pelo nome. Delegue a parte que cabe a ele para o agente "${it.name}"${how}.`);
       } else if (it.kind === 'ia') {
+        if (!this.helperAvailable(it.name)) return;
         const self = lead === it.name;
         lines.push(`- @${it.name}: o usuário quer o ${PROVIDERS[it.name].name} trabalhando nisso. ${self ? 'Você é ele: faça você mesmo ou com seus próprios agentes.' : `Delegue com ask_${it.name}.`}`);
       } else lines.push(`- @${it.name}: use a skill "${it.name}" (carregue com skill_load e siga).`);
@@ -1168,9 +3163,9 @@ class ApotheosysProvider {
   }
 
   async runCommand(name, arg) {
-    const cwd = workspaceCwd();
-    const hasProject = !!(vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length);
-    const scope = hasProject ? 'project' : 'global';
+    const hasProj = hasProjectWorkspace();
+    const kbCwd = hasProj ? workspaceCwd() : null;
+    const scope = hasProj ? 'project' : 'global';
     arg = String(arg || '').trim();
     const note = (text) => this.post({ type: 'note', text });
     switch (name) {
@@ -1190,19 +3185,18 @@ class ApotheosysProvider {
         const sc = name.endsWith('-global') || name === 'skill' ? 'global' : scope;
         const key = { addRule: 'rule', addMemory: 'memory', createSkill: 'skill' }[action];
         note({ rule: 'Validando a regra…', memory: 'Guardando na memória…', skill: 'Escrevendo a skill…' }[key]);
-        this.chatResult = null;
-        await this.kbAction({ action, text: arg, scope: sc });
-        const r = this.chatResult || { ok: false, message: 'sem resposta' };
-        this.chatResult = null;
+        const r = (await this.kbAction({ action, text: arg, scope: sc })) || { ok: false, message: 'sem resposta' };
         return note(`${r.ok ? '' : 'Não deu: '}${r.message}${r.ok ? ` (${sc === 'project' ? 'deste projeto' : 'global'})` : ''}`);
       }
       case 'memoria': {
-        const found = arg ? this.memory.search(cwd, { query: arg, limit: 8, minScore: 0.5 }) : this.memory.all(cwd).slice(-8);
+        const found = arg ? this.memory.search(kbCwd, { query: arg, limit: 8, minScore: 0.5 }) : this.memory.all(kbCwd).slice(-8);
         if (!found.length) return note(arg ? `Nada na memória sobre "${arg}".` : 'A memória está vazia.');
         return note(`Memória${arg ? ` sobre "${arg}"` : ''}:\n${found.map((m) => `• ${m.text} [${(m.tags || []).join(', ')}]`).join('\n')}`);
       }
       case 'regras':
         return this.openRules();
+      case 'editor':
+        return this.parent && this.docked ? this.parent.undockToEditor(this) : this.openInEditor();
     }
   }
 
@@ -1256,71 +3250,83 @@ class ApotheosysProvider {
   postKb() {
     this.postMentions();
     if (this.rulesPanel.panel) this.rulesPanel.state();
-    const cwd = workspaceCwd();
+    const hasProj = hasProjectWorkspace();
+    const kbCwd = hasProj ? workspaceCwd() : null;
     const k = this.kbConfig();
     this.post({
       type: 'kb',
       config: k,
-      rules: this.rules.list(cwd),
+      rules: this.rules.list(kbCwd),
       memories: this.memory
-        .all(cwd)
+        .all(kbCwd)
         .sort((a, b) => (b.updated || b.created) - (a.updated || a.created))
         .slice(0, 500),
-      topics: this.memory.topics(cwd).slice(0, 40),
-      skills: this.skills.list(cwd, k.disabledSkills),
-      hasProject: !!(vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length),
+      topics: this.memory.topics(kbCwd).slice(0, 40),
+      skills: this.skills.list(kbCwd, k.disabledSkills),
+      hasProject: hasProj,
     });
   }
 
   async kbAction(m) {
-    const cwd = workspaceCwd();
+    const hasProj = hasProjectWorkspace();
+    const kbCwd = hasProj ? workspaceCwd() : null;
     const c = config();
     const busy = (key, on) => this.post({ type: 'kbBusy', key, on });
-    const origPost = this.post.bind(this);
-    this.post = (msg) => {
-      if (msg.type === 'kbResult') this.chatResult = { ok: msg.ok, message: msg.message };
-      return origPost(msg);
-    };
-    try {
-      return await this.kbActionInner(m, cwd, c, busy);
-    } finally {
-      this.post = origPost;
-    }
+    const res = await this.kbActionInner(m, kbCwd, hasProj, c, busy);
+    this.postKb();
+    return res || { ok: true, message: '' };
   }
 
-  async kbActionInner(m, cwd, c, busy) {
+  async kbActionInner(m, cwd, hasProject, c, busy) {
+    const wantedProject = m.scope === 'project';
+    const effectiveScope = wantedProject && hasProject ? 'project' : 'global';
+    const forcedGlobal = wantedProject && !hasProject;
+    const emit = (key, ok, message) => {
+      this.post({ type: 'kbResult', key, ok, message });
+      return { ok, message };
+    };
     switch (m.action) {
       case 'addRule': {
         const text = String(m.text || '').trim();
-        if (!text) return;
+        if (!text) return { ok: false, message: 'Regra vazia.' };
         busy('rule', true);
         try {
           const j = await quickAI(validateRulePrompt(text, this.rules.active(cwd)), await this.quickAiExes());
           if (!j || !j.valida) {
-            this.post({ type: 'kbResult', key: 'rule', ok: false, message: (j && j.motivo) || 'A IA não aprovou a regra.' });
-            return;
+            return emit('rule', false, (j && j.motivo) || 'A IA não aprovou a regra.');
           }
-          const rule = this.rules.add(cwd, { text: String(j.regra || text).trim(), scope: m.scope, original: text });
-          this.post({ type: 'kbResult', key: 'rule', ok: true, message: `Regra ativa: ${rule.text}` });
+          const rule = this.rules.add(cwd, {
+            text: String(j.regra || text).trim(),
+            scope: effectiveScope,
+            original: text,
+            category: j.categoria,
+          });
+          if (rule.duplicate) {
+            return emit('rule', false, `Essa regra já existe: ${rule.text}`);
+          }
+          const msg = forcedGlobal ? `Sem pasta de projeto aberta: regra salva como global (${rule.text}).` : `Regra ativa: ${rule.text}`;
+          return emit('rule', true, msg);
         } catch (e) {
-          this.post({ type: 'kbResult', key: 'rule', ok: false, message: `Não consegui validar agora (${e.message}).` });
+          return emit('rule', false, `Não consegui validar agora (${e.message}).`);
         } finally {
           busy('rule', false);
         }
-        break;
       }
       case 'ruleToggle':
         this.rules.update(cwd, m.id, { enabled: !!m.enabled });
-        break;
+        return { ok: true, message: '' };
       case 'ruleScope':
-        this.rules.update(cwd, m.id, { scope: m.scope });
-        break;
+        if (wantedProject && !hasProject) {
+          return emit('rule', false, 'Abra uma pasta de projeto para usar o escopo deste projeto.');
+        }
+        this.rules.update(cwd, m.id, { scope: effectiveScope });
+        return { ok: true, message: '' };
       case 'ruleRemove':
         this.rules.remove(cwd, m.id);
-        break;
+        return { ok: true, message: '' };
       case 'addMemory': {
         const text = String(m.text || '').trim();
-        if (!text) return;
+        if (!text) return { ok: false, message: 'Memória vazia.' };
         busy('memory', true);
         try {
           let tags = [];
@@ -1332,60 +3338,62 @@ class ApotheosysProvider {
           } catch (e) {
             this.output.appendLine(`[memória] etiquetas pela IA falharam: ${e.message}`);
           }
-          const saved = this.memory.save(cwd, { text, tags, context, scope: m.scope, source: 'usuario' });
-          this.post({ type: 'kbResult', key: 'memory', ok: true, message: saved.merged ? 'Já existia uma parecida; atualizei.' : 'Memória guardada.' });
+          const saved = this.memory.save(cwd, { text, tags, context, scope: effectiveScope, source: 'usuario' });
+          const baseMsg = saved.merged ? 'Já existia uma parecida; atualizei.' : 'Memória guardada.';
+          const msg = forcedGlobal ? `Sem pasta de projeto aberta: salva como global. ${baseMsg}` : baseMsg;
+          return emit('memory', true, msg);
         } catch (e) {
-          this.post({ type: 'kbResult', key: 'memory', ok: false, message: e.message });
+          return emit('memory', false, e.message);
         } finally {
           busy('memory', false);
         }
-        break;
       }
       case 'memoryRemove':
         this.memory.remove(cwd, m.id);
-        break;
+        return { ok: true, message: '' };
       case 'skillToggle': {
         const off = new Set(c.get('skills.disabled', []) || []);
         if (m.enabled) off.delete(m.name);
         else off.add(m.name);
         await c.update('skills.disabled', [...off], vscode.ConfigurationTarget.Global);
-        break;
+        return { ok: true, message: '' };
       }
+      case 'addSkill':
       case 'createSkill': {
         const text = String(m.text || '').trim();
-        if (!text) return;
+        if (!text) return { ok: false, message: 'Descrição da skill vazia.' };
         busy('skill', true);
         try {
           const j = await quickAI(draftSkillPrompt(text), await this.quickAiExes());
           if (!j || !j.nome || !j.instrucoes) throw new Error('a IA não conseguiu montar a skill');
-          const name = this.skills.create(cwd, { name: j.nome, description: j.descricao, body: j.instrucoes, scope: m.scope });
-          this.post({ type: 'kbResult', key: 'skill', ok: true, message: `Skill "${name}" criada.` });
+          const name = this.skills.create(cwd, { name: j.nome, description: j.descricao, body: j.instrucoes, scope: effectiveScope });
+          const msg = forcedGlobal ? `Sem pasta de projeto aberta: skill "${name}" criada como global.` : `Skill "${name}" criada.`;
+          return emit('skill', true, msg);
         } catch (e) {
-          this.post({ type: 'kbResult', key: 'skill', ok: false, message: e.message });
+          return emit('skill', false, e.message);
         } finally {
           busy('skill', false);
         }
-        break;
       }
       case 'skillRemove':
         try {
           this.skills.remove(cwd, m.name);
+          return { ok: true, message: '' };
         } catch (e) {
-          this.post({ type: 'kbResult', key: 'skill', ok: false, message: e.message });
+          return emit('skill', false, e.message);
         }
-        break;
       case 'skillOpen': {
         const s = this.skills.list(cwd).find((x) => x.name === m.name);
         if (s) await vscode.window.showTextDocument(vscode.Uri.file(s.file), { preview: true });
-        break;
+        return { ok: true, message: '' };
       }
       case 'config': {
         const KEYS = { rulesOn: 'rules.enabled', memoryOn: 'memory.enabled', autoSave: 'memory.autoSave', perMessage: 'memory.perMessage', skillsOn: 'skills.enabled' };
         for (const [k, v] of Object.entries(m.patch || {})) if (KEYS[k]) await c.update(KEYS[k], v, vscode.ConfigurationTarget.Global);
-        break;
+        return { ok: true, message: '' };
       }
     }
-    this.postKb();
+    return { ok: true, message: '' };
   }
 
   subLimits() {
@@ -1444,11 +3452,15 @@ class ApotheosysProvider {
     if (!this.busy) this.flushKills();
   }
 
-  async killSubagent(id, confirmed) {
+  async killSubagent(id, confirmed, drainOpts) {
     const sub = this.agySubs.find((x) => x.id === id);
-    if (!sub || sub.status !== 'running') return;
+    if (!sub || sub.status !== 'running') {
+      if (drainOpts) this.drainNext(drainOpts);
+      return;
+    }
     if (!this.engine || !this.engine.killSubagent) {
       vscode.window.showInformationMessage('Só dá para encerrar subagentes do Gemini com o Gemini como orquestrador.');
+      if (drainOpts) this.drainNext(drainOpts);
       return;
     }
     if (!confirmed) {
@@ -1466,7 +3478,7 @@ class ApotheosysProvider {
     try {
       this.turnText = '';
       const res = await this.engine.killSubagent(sub);
-      this.post({ type: 'turnEnd', stopReason: res && res.stopReason, usage: res && res.usage, model: this.orchestratorName(), engine: this.engine && this.engine.kind });
+      this.post({ type: 'turnEnd', stopReason: res && res.stopReason, usage: res && res.usage, model: this.orchestratorName(), engine: (res && res.engine) || (this.engine && this.engine.kind) });
     } catch (e) {
       this.post({ type: 'turnEnd', stopReason: 'error' });
       throw e;
@@ -1474,22 +3486,32 @@ class ApotheosysProvider {
       this.busy = false;
       this.post({ type: 'busy', busy: false });
       this.saveSession();
+      this.drainNext(drainOpts);
     }
   }
 
-  async flushKills() {
+  async flushKills(drainOpts) {
     const ids = [...this.pendingKills];
     this.pendingKills.clear();
     const subs = ids.map((id) => this.agySubs.find((x) => x.id === id && x.status === 'running')).filter(Boolean);
-    if (!subs.length) return;
-    if (subs.length === 1) return this.killSubagent(subs[0].id, true).catch((e) => this.postError(e));
-    if (!this.engine || !this.engine.killSubagent) return;
+    if (!subs.length || !this.engine || !this.engine.killSubagent) {
+      this.drainNext(drainOpts);
+      return;
+    }
+    if (subs.length === 1) {
+      try {
+        await this.killSubagent(subs[0].id, true, drainOpts);
+      } catch (e) {
+        this.postError(e);
+      }
+      return;
+    }
     this.post({ type: 'note', text: `Encerrando ${subs.length} subagentes: ${subs.map((x) => x.role).join(', ')}…` });
     this.busy = true;
     this.post({ type: 'busy', busy: true });
     try {
       const res = await this.engine.killSubagent(subs);
-      this.post({ type: 'turnEnd', stopReason: res && res.stopReason, usage: res && res.usage, model: this.orchestratorName(), engine: this.engine && this.engine.kind });
+      this.post({ type: 'turnEnd', stopReason: res && res.stopReason, usage: res && res.usage, model: this.orchestratorName(), engine: (res && res.engine) || (this.engine && this.engine.kind) });
     } catch (e) {
       this.post({ type: 'turnEnd', stopReason: 'error' });
       this.postError(e);
@@ -1497,6 +3519,7 @@ class ApotheosysProvider {
       this.busy = false;
       this.post({ type: 'busy', busy: false });
       this.saveSession();
+      this.drainNext(drainOpts);
     }
   }
 
@@ -1510,7 +3533,9 @@ class ApotheosysProvider {
   }
 
   helperAvailable(id) {
-    return this.connected(id) && !this.quota(id).exhausted;
+    if (this.disabledProviders().has(id) || this.quota(id).exhausted) return false;
+    if (this.connected(id)) return true;
+    return id === 'gpt' && !!(this.providers.gpt && this.providers.gpt.loggedIn);
   }
 
   helperKey() {
@@ -1522,28 +3547,47 @@ class ApotheosysProvider {
     this.output.appendLine(`[limite] ${QUOTA_NAME[key]} travado até ${new Date(this.forcedLimits[key].until * 1000).toLocaleString('pt-BR')}: ${reason}`);
   }
 
-  async failover(reason) {
+  async failover(reason, tried) {
     const from = this.orchestrator;
     const fromName = this.orchestratorName();
     const st = this.quota(quotaOf(from));
-    const fb = pickFallback(from, this.orchestratorChoices(), (k) => this.quota(k));
+    const skip = tried ? [...tried] : [];
+    const fb = pickFallback(from, this.orchestratorChoices(), (k) => this.quota(k), skip);
     if (!fb) {
       this.post({ type: 'note', text: `${fromName} atingiu o limite (${reason}) e nenhuma outra IA conectada tem limite sobrando agora.${st.until ? ' Volta ' + untilText(st.until) + '.' : ''}` });
       return false;
     }
+    const prevFallback = this.fallback;
+    const prevHandoff = this.handoff;
+    if (tried) {
+      tried.add(quotaOf(from));
+      tried.add(quotaOf(fb));
+    }
     this.orchestrator = fb;
     this.fallback = { from: fromName, reason, until: st.until };
-    this.handoff = { intro: `você está assumindo esta conversa porque ${fromName} atingiu o limite de uso` };
-    await this.start(null, true);
+    if (this.transcript.length) this.handoff = { intro: `você está assumindo esta conversa porque ${fromName} atingiu o limite de uso` };
+    try {
+      await this.start(null, true);
+    } catch (e) {
+      this.orchestrator = from;
+      this.fallback = prevFallback;
+      this.handoff = prevHandoff;
+      throw e;
+    }
     this.post({
       type: 'note',
-      text: `${fromName} atingiu o limite (${reason}${st.until ? ', volta ' + untilText(st.until) : ''}). Segui com ${this.orchestratorName()} a partir daqui, com o resumo da conversa.`,
+      text: `${fromName} atingiu o limite (${reason}${st.until ? ', volta ' + untilText(st.until) : ''}). Segui com ${this.orchestratorName()} a partir daqui${this.transcript.length ? ', com o resumo da conversa' : ''}.`,
     });
     this.postSession();
     return true;
   }
 
   handoffText() {
+    if (!this.handoff) return '';
+    if (this.handoff.summary) {
+      return `[Apotheosys: ${this.handoff.intro}.]\n\n${this.handoff.summary}\n\n[Mensagem atual do usuário:]`;
+    }
+    if (!this.transcript.length) return '';
     const MAX = 12000;
     const lines = [];
     let size = 0;
@@ -1572,15 +3616,28 @@ class ApotheosysProvider {
     return `[Apotheosys, limites de uso agora: ${parts.join('; ')}.]`;
   }
 
-  cancel() {
+  cancelLocalEngine() {
+    if (this.verifyAbort) {
+      this.verifyAbort.abort();
+      this.verifyAbort = null;
+    }
     if (this.engine) this.engine.cancel();
     this.failPermissions();
+  }
+
+  cancel() {
+    if (this.singlePerProjectEnabled()) {
+      this.projectOrchestrator.cancelChannel(this.channelId).catch(() => {});
+      return;
+    }
+    this.cancelLocalEngine();
   }
 
   buildPrompt(text, attach, images) {
     const blocks = [{ type: 'text', text }];
     (images || []).forEach((img) => {
-      if (img && img.data && /^image\//.test(img.mimeType || '')) blocks.push({ type: 'image', mimeType: img.mimeType, data: img.data });
+      const mime = String((img && img.mimeType) || '').toLowerCase();
+      if (img && img.data && ALLOWED_IMG_MIME.has(mime)) blocks.push({ type: 'image', mimeType: mime, data: img.data });
     });
     const ed = attach ? this.validEditor() : null;
     if (!ed) return blocks;
@@ -1599,46 +3656,244 @@ class ApotheosysProvider {
     return blocks;
   }
 
-  async prompt(text, attach, label, images) {
-    text = String(text || '').trim();
-    if (!text) return;
-    if (!this.session) this.newSessionRecord();
-    this.store.record(this.session, { type: 'user', text, label: label || null, images: (images || []).length || 0 });
-    if (!this.session.title) this.session.title = text.replace(/\s+/g, ' ').slice(0, 70);
-    await this.ensureStarted(true);
-    if (!this.engine) {
-      this.post({ type: 'turnEnd', stopReason: 'error' });
-      this.post({ type: 'busy', busy: false });
-      this.post({ type: 'status', state: 'noProviders' });
+  drainNext(opts) {
+    if (this.busy) return;
+    const wasCancelled = !!(opts && opts.wasCancelled);
+    const hadError = !!(opts && opts.hadError);
+    if (this.pendingKills.size) {
+      this.flushKills(opts).catch((e) => this.postError(e));
       return;
     }
-    const auto = this.limitsConfig().autoSwitch;
-    this.busy = true;
-    this.post({ type: 'busy', busy: true });
+    if (this.pendingProviderChange) {
+      const ch = this.pendingProviderChange;
+      this.pendingProviderChange = null;
+      this.applyProviderChange(ch.id, ch.on)
+        .catch((e) => this.postError(e))
+        .finally(() => this.drainNext(opts));
+      return;
+    }
+    if (this.pendingAccessRestart) {
+      this.pendingAccessRestart = false;
+      this.restartKeepingChat()
+        .catch((e) => this.postError(e))
+        .finally(() => this.drainNext(opts));
+      return;
+    }
+    if (this.pendingSteer) {
+      const steer = this.pendingSteer;
+      this.pendingSteer = null;
+      this.pendingVerifyFix = null;
+      this.steerNote = 'O usuário interrompeu o turno anterior para redirecionar o trabalho. Ajuste imediatamente conforme a nova instrução abaixo, mantendo o contexto anterior.';
+      this.post({ type: 'userBubble', text: steer.text, attachments: steer.attachments || [], label: steer.label || null });
+      setImmediate(() => this.prompt(steer.text, !!steer.attach, steer.label || null, steer.attachments || []).catch((e) => this.postError(e)));
+      return;
+    }
+    if (wasCancelled || hadError) {
+      this.pendingVerifyFix = null;
+      return;
+    }
+    if (this.pendingVerifyFix) {
+      const fix = this.pendingVerifyFix;
+      this.pendingVerifyFix = null;
+      this.post({ type: 'note', text: `Verificação falhou. Iniciando correção automática (ciclo ${fix.cycle}/${fix.maxCycles})…` });
+      setImmediate(() => this.prompt(fix.text, false, null, [], { isVerifyFix: true }).catch((e) => this.postError(e)));
+      return;
+    }
+    if (this.queue.length) {
+      const next = this.queue.shift();
+      this.postQueue();
+      this.post({ type: 'userBubble', text: next.text, attachments: next.attachments || [], label: next.label || null });
+      setImmediate(() => this.prompt(next.text, !!next.attach, next.label || null, next.attachments || []).catch((e) => this.postError(e)));
+    }
+  }
+
+  async executeProjectTurn(req, sink, contextNote) {
+    const isSelf = req.channelId === this.channelId;
+    const requester = isSelf ? this : [this, ...this.tabs].find((x) => x.channelId === req.channelId) || null;
+    this._activeSink = isSelf ? null : sink;
+    this._bgSink = isSelf ? null : sink;
+    this._activeRequester = requester;
+    this._activeChannelId = req.channelId;
+    this._activeChannelNote = contextNote || '';
     try {
+      await this.prompt(req.text, req.attach, req.labelTag, req.images, {
+        ...(req.opts || {}),
+        _fromOrchestrator: true,
+      });
+      return { ok: true, text: this.turnText.trim() };
+    } finally {
+      this._activeSink = null;
+      this._activeRequester = null;
+      this._activeChannelId = null;
+      this._activeChannelNote = '';
+    }
+  }
+
+  async prompt(text, attach, label, images, opts) {
+    text = String(text || '').trim();
+    if (!text) return;
+    this.clearIdleCompact();
+    if (this.compacting) await this.compacting.catch(() => {});
+    const isVerifyFix = !!(opts && opts.isVerifyFix);
+    const fromOrchestrator = !!(opts && opts._fromOrchestrator);
+
+    if (!fromOrchestrator && this.singlePerProjectEnabled()) {
+      if (this.busy) {
+        this.queue.push({ text, attach: !!attach, label: label || null, attachments: images || [] });
+        this.postQueue();
+        return;
+      }
+      if (!isVerifyFix) {
+        this.verifyCycle = 0;
+        this.pendingVerifyFix = null;
+      }
+      this.busy = true;
+      this.postLocal({ type: 'busy', busy: true });
+      let wasCancelled = false;
+      let hadError = false;
+      try {
+        if (!this.session) this.newSessionRecord();
+        this.store.record(this.session, { type: 'user', text, label: label || null, images: (images || []).length || 0 });
+        if (!this.session.title) {
+          this.session.title = text.replace(/\s+/g, ' ').slice(0, 70);
+          if (this.parent) {
+            this.channelLabel = `${this.channelLabel.split(':')[0]}: ${this.session.title.slice(0, 28)}`;
+            this.setTitle(this.session.title);
+          }
+          this.projectOrchestrator.updateChannelLabel(this.channelId, this.channelLabel);
+        }
+        const res = await this.projectOrchestrator.dispatch(
+          {
+            channelId: this.channelId,
+            label: this.channelLabel,
+            text,
+            attach: !!attach,
+            labelTag: label || null,
+            images: images || [],
+            opts: opts || {},
+          },
+          { post: (msg) => this.postLocal(msg) }
+        );
+        wasCancelled = !!(res && res.stopReason === 'cancelled');
+        if (!wasCancelled) {
+          this.transcript.push({ role: 'user', text }, { role: 'assistant', text: (res && res.text) || '' });
+          if (this.transcript.length > 60) this.transcript = this.transcript.slice(-60);
+        }
+      } catch (e) {
+        hadError = true;
+        throw e;
+      } finally {
+        this.busy = false;
+        this.postLocal({ type: 'busy', busy: false });
+        this.saveSession();
+        this.drainNext({ wasCancelled, hadError });
+      }
+      return;
+    }
+
+    if (!fromOrchestrator && this.busy) {
+      this.queue.push({ text, attach: !!attach, label: label || null, attachments: images || [] });
+      this.postQueue();
+      return;
+    }
+    if (!isVerifyFix && !fromOrchestrator) {
+      this.verifyCycle = 0;
+      this.pendingVerifyFix = null;
+    }
+    if (!fromOrchestrator) {
+      this.busy = true;
+      this.post({ type: 'busy', busy: true });
+    }
+    let wasCancelled = false;
+    let hadError = false;
+    let cpId = null;
+    const cwd = workspaceCwd();
+    try {
+      if (!fromOrchestrator) {
+        if (!this.session) this.newSessionRecord();
+        this.store.record(this.session, { type: 'user', text, label: label || null, images: (images || []).length || 0 });
+        if (!this.session.title) this.session.title = text.replace(/\s+/g, ' ').slice(0, 70);
+      }
+      await this.ensureStarted(true);
+      if (!this.engine) {
+        this.post({ type: 'turnEnd', stopReason: 'error' });
+        this.post({ type: 'status', state: 'noProviders' });
+        hadError = true;
+        return;
+      }
+      const auto = this.limitsConfig().autoSwitch;
+      const triedQuotas = new Set();
       if (auto) {
         const st = this.quota(quotaOf(this.orchestrator));
-        if (st.exhausted) await this.failover(st.reason);
-        this.busy = true;
+        if (st.exhausted) {
+          triedQuotas.add(quotaOf(this.orchestrator));
+          try {
+            await this.failover(st.reason, triedQuotas);
+          } catch (e) {
+            this.output.appendLine(`[limite] falha no failover preventivo: ${e.message}`);
+          }
+          this.busy = true;
+        }
       }
+      const canCheckpoint =
+        hasProjectWorkspace() &&
+        config().get('checkpoints.enabled', true) !== false &&
+        this.autonomy !== 'planejar' &&
+        vscode.workspace.isTrusted !== false;
+      if (canCheckpoint) {
+        try {
+          const cpRes = await this.checkpoints.capture(cwd, { text: text.slice(0, 120) });
+          cpId = cpRes && cpRes.id;
+        } catch (e) {
+          this.output.appendLine(`[checkpoint] falha ao capturar: ${e.message}`);
+        }
+      }
+
+      const kbc = this.kbConfig();
+      const kbCwd = hasProjectWorkspace() ? cwd : null;
+      const activeRules = kbc.rulesOn ? this.rules.active(kbCwd) : [];
+      const activeSkills = kbc.skillsOn ? this.skills.list(kbCwd, kbc.disabledSkills).filter((s) => s.enabled) : [];
+      const matchedMemories = this.memoryMatches(text);
+      const repoMapSummary = this.lastRepoMap ? `${this.lastRepoMap.name} (${this.lastRepoMap.sizeTier}, ~${this.lastRepoMap.approxFiles} arquivos)` : '';
+      this.turnAudit = {
+        rules: activeRules.map((r) => r.text),
+        memories: matchedMemories.map((m) => m.text),
+        skills: activeSkills.map((s) => s.name),
+        repoMap: repoMapSummary,
+        summary: repoMapSummary ? `Mapa do projeto: ${repoMapSummary}` : '',
+      };
+      this.postContextStats();
+
       let res;
+      let resumedOnce = false;
+      let failovers = 0;
       const resumeGone = async () => {
         this.output.appendLine('[sessões] a IA não achou a sessão antiga; seguindo com o resumo');
         this.resumedFrom = null;
-        this.handoff = { intro: 'esta conversa foi reaberta e você está continuando de onde ela parou' };
+        if (this.transcript.length) this.handoff = { intro: 'esta conversa foi reaberta e você está continuando de onde ela parou' };
         await this.start(null, true);
         this.busy = true;
       };
       for (let attempt = 0; ; attempt++) {
         let engine = this.engine;
-        if (!engine && attempt === 0 && this.resumedFrom) {
+        if (!engine && !resumedOnce && this.resumedFrom) {
+          resumedOnce = true;
           await resumeGone();
           engine = this.engine;
         }
         if (!engine) throw new Error('Nenhuma IA disponível agora.');
         const blocks = this.buildPrompt(text, attach, images);
         const notes = [];
-        if (this.handoff) notes.push(this.handoffText());
+        if (this._activeChannelNote) {
+          notes.push(this._activeChannelNote);
+        }
+        if (this.steerNote) {
+          notes.push(`[Apotheosys: ${this.steerNote}]`);
+        }
+        if (this.handoff) {
+          const ht = this.handoffText();
+          if (ht) notes.push(ht);
+        }
         const hn = this.helperNote();
         if (hn) notes.push(hn);
         const rn = this.rulesNote();
@@ -1647,10 +3902,10 @@ class ApotheosysProvider {
         if (bn) notes.push(bn);
         const xn = this.mentionsNote(text);
         if (xn) notes.push(xn);
-        const mn = this.memoryNote(text);
+        const mn = this.memoryNote(text, matchedMemories);
         if (mn) notes.push(mn);
         if (notes.length) blocks.unshift({ type: 'text', text: notes.join('\n\n') });
-        if (engine.kind === 'gemini') {
+        if (engine.kind === 'gemini' || engine.kind === 'gpt' || engine.kind === 'unified') {
           blocks.forEach((b) => {
             if (b.type === 'resource' && !/^[a-z]+:/i.test(b.resource.uri)) b.resource.uri = vscode.Uri.file(path.join(workspaceCwd(), b.resource.uri)).toString();
           });
@@ -1660,40 +3915,129 @@ class ApotheosysProvider {
           res = await engine.prompt(blocks);
           this.handoff = null;
           this.resumedFrom = null;
+          this.steerNote = null;
           break;
         } catch (e) {
-          if (attempt === 0 && this.resumedFrom && /(conversation|session).*(not found|no longer|invalid|exist)|no conversation found|encerrou/i.test(e.message)) {
+          if (!resumedOnce && this.resumedFrom && /(conversation|session).*(not found|no longer|invalid|exist)|no conversation found|encerrou/i.test(e.message)) {
+            resumedOnce = true;
             await resumeGone();
             continue;
           }
-          if (!auto || attempt > 0 || !isLimitError(e.message)) throw e;
+          if (!auto || failovers >= 2 || !isLimitError(e.message)) throw e;
           const key = quotaOf(this.orchestrator);
+          triedQuotas.add(key);
           const resets = windowsFor(key, this.subUsage, this.liveLimits)
             .map((w) => w.resetsAt)
             .filter((t) => t && t > Date.now() / 1000);
           this.forceExhausted(key, 'deu erro de limite', this.quota(key).until || (resets.length ? Math.min(...resets) : null));
           this.output.appendLine(`[limite] ${e.message}`);
-          if (!(await this.failover('deu erro de limite'))) throw e;
+          failovers++;
+          let switched = false;
+          try {
+            switched = await this.failover('deu erro de limite', triedQuotas);
+          } catch (fbErr) {
+            this.output.appendLine(`[limite] falha ao iniciar reserva: ${fbErr.message}`);
+            if (failovers < 2) switched = await this.failover('deu erro de limite', triedQuotas).catch(() => false);
+          }
+          if (!switched) throw e;
           this.busy = true;
         }
       }
+      wasCancelled = !!(res && res.stopReason === 'cancelled');
       this.transcript.push({ role: 'user', text }, { role: 'assistant', text: this.turnText.trim() });
       if (this.transcript.length > 60) this.transcript = this.transcript.slice(-60);
-      this.post({ type: 'turnEnd', stopReason: res && res.stopReason, usage: res && res.usage, model: this.orchestratorName(), engine: this.engine && this.engine.kind });
-      this.bump('O Apotheosys respondeu');
+      let fin = null;
+      let checkpoint = null;
+      if (cpId) {
+        try {
+          fin = await this.checkpoints.finalize(cpId, cwd);
+          cpId = null;
+          if (fin && fin.ok && fin.changedCount > 0) {
+            checkpoint = { id: fin.id, files: (fin.changes || []).map((c) => c.path) };
+          }
+        } catch (e) {
+          this.output.appendLine(`[checkpoint] falha ao finalizar: ${e.message}`);
+        }
+      }
+      this.post({
+        type: 'turnEnd',
+        stopReason: res && res.stopReason,
+        usage: res && res.usage,
+        model: this.orchestratorName(),
+        engine: (res && res.engine) || (this.engine && this.engine.kind),
+        ...(checkpoint ? { checkpoint } : {}),
+      });
+      const automation = this.automationConfig();
+      if (
+        !wasCancelled &&
+        this.autonomy !== 'planejar' &&
+        vscode.workspace.isTrusted !== false &&
+        hasProjectWorkspace() &&
+        fin &&
+        fin.ok &&
+        fin.changedCount > 0 &&
+        automation.verifyEnabled
+      ) {
+        const vRes = await this.runDeterministicVerify(cwd);
+        if (vRes.ran) {
+          if (vRes.cancelled) {
+            wasCancelled = true;
+          } else if (vRes.ok) {
+            this.verifyCycle = 0;
+          } else if (this.verifyCycle < automation.verifyMaxCycles) {
+            this.verifyCycle++;
+            const errSnippet =
+              vRes.output.length > 3000
+                ? `${vRes.output.slice(0, 1200)}\n...\n${vRes.output.slice(-1700)}`
+                : vRes.output;
+            this.pendingVerifyFix = {
+              text:
+                `A verificação automática após suas edições falhou (ciclo ${this.verifyCycle}/${automation.verifyMaxCycles}, comando: ${vRes.failedCmd}). ` +
+                `Corrija os erros abaixo e garanta que passe:\n\n${errSnippet}`,
+              cycle: this.verifyCycle,
+              maxCycles: automation.verifyMaxCycles,
+            };
+          }
+        }
+      }
+      if (!wasCancelled && !isVerifyFix) {
+        const cand = this.detectLearningCandidate(text);
+        if (cand) this.post({ type: 'learnSuggestion', text: cand.text, kind: cand.kind, tags: cand.tags });
+      }
+      this.postContextStats();
+      this.postWorktrees().catch(() => {});
+      this.postToolsmith();
+      this.notifyPendingToolsmith();
+      (this._activeRequester || this).bump('O Apotheosys respondeu');
       this.refreshUsage(true);
     } catch (e) {
-      this.post({ type: 'turnEnd', stopReason: 'error' });
+      hadError = true;
+      let errCheckpoint = null;
+      if (cpId) {
+        try {
+          const finErr = await this.checkpoints.finalize(cpId, cwd);
+          cpId = null;
+          if (finErr && finErr.ok && finErr.changedCount > 0) {
+            errCheckpoint = { id: finErr.id, files: (finErr.changes || []).map((c) => c.path) };
+          }
+        } catch (ce) {
+          this.output.appendLine(`[checkpoint] falha ao finalizar após erro: ${ce.message}`);
+        }
+      }
+      this.post({
+        type: 'turnEnd',
+        stopReason: 'error',
+        ...(errCheckpoint ? { checkpoint: errCheckpoint } : {}),
+      });
+      this.postToolsmith();
+      this.notifyPendingToolsmith();
       throw e;
     } finally {
-      this.busy = false;
-      this.post({ type: 'busy', busy: false });
-      this.saveSession();
-      if (this.pendingKills.size) this.flushKills();
-      if (this.pendingProviderChange) {
-        const ch = this.pendingProviderChange;
-        this.pendingProviderChange = null;
-        this.applyProviderChange(ch.id, ch.on).catch((e) => this.postError(e));
+      if (!fromOrchestrator) {
+        this.busy = false;
+        this.post({ type: 'busy', busy: false });
+        this.saveSession();
+        this.drainNext({ wasCancelled, hadError });
       }
     }
   }
@@ -1710,30 +4054,83 @@ class ApotheosysProvider {
     return new Promise((resolve) => {
       const reqId = ++this.permSeq;
       this.permissions.set(reqId, resolve);
-      this.post({ type: 'permission', reqId, toolCall, options });
-      this.updateBadge();
+      const payload = { type: 'permission', reqId, toolCall, options };
+      const owner = this._activeRequester || this;
+      if (owner !== this) {
+        owner.remotePermPayloads.set(reqId, payload);
+        this.permOwners.set(reqId, owner);
+        owner.updateBadge();
+      } else {
+        this.permPayloads.set(reqId, payload);
+        this.updateBadge();
+      }
+      this.post(payload);
+      if (owner.bgHidden) this.dockHost().backgroundNeedsYou(owner);
+      this.postTabs();
     });
   }
 
-  answerPermission(reqId, optionId) {
+  answerLocalPermission(reqId, optionId) {
     const resolve = this.permissions.get(reqId);
-    if (!resolve) return;
+    if (!resolve) return false;
     this.permissions.delete(reqId);
+    this.permPayloads.delete(reqId);
+    const owner = this.permOwners.get(reqId);
+    if (owner) {
+      this.permOwners.delete(reqId);
+      owner.remotePermPayloads.delete(reqId);
+      owner.updateBadge();
+    }
     resolve(optionId || null);
     this.updateBadge();
+    this.postTabs();
+    return true;
+  }
+
+  answerPermission(reqId, optionId) {
+    if (this.answerLocalPermission(reqId, optionId)) return;
+    if (this.singlePerProjectEnabled()) {
+      this.projectOrchestrator.answerRemotePermission(reqId, optionId).catch(() => {});
+    }
   }
 
   failPermissions() {
     if (!this.permissions.size) return;
     this.permissions.forEach((resolve) => resolve(null));
     this.permissions.clear();
+    this.permPayloads.clear();
+    for (const owner of this.permOwners.values()) {
+      owner.remotePermPayloads.clear();
+      owner.updateBadge();
+    }
+    this.permOwners.clear();
     this.post({ type: 'permissionsCancelled' });
     this.updateBadge();
+    this.postTabs();
+  }
+
+  syncChildSessions() {
+    if (this.parent) return;
+    this.tabs.forEach((t) => {
+      t.orchestrator = this.orchestrator;
+      t.preferred = this.preferred;
+      t.fallback = this.fallback;
+      t.postSession();
+    });
   }
 
   async setConfig(configId, value) {
+    if (this.parent && this.singlePerProjectEnabled()) {
+      await this.parent.setConfig(configId, value);
+      this.orchestrator = this.parent.orchestrator;
+      this.preferred = this.parent.preferred;
+      this.fallback = this.parent.fallback;
+      this.postSession();
+      return;
+    }
     if (configId === 'orchestrator' || configId === 'effort') {
       const prevKind = this.orchestrator.split(':')[0];
+      const prevName = this.orchestratorName();
       if (configId === 'orchestrator') {
         if (value === this.orchestrator) return;
         this.orchestrator = value;
@@ -1761,25 +4158,46 @@ class ApotheosysProvider {
         }
         this.post({ type: 'note', text: label });
         this.postSession();
+        this.syncChildSessions();
         return;
       }
       if (this.busy) this.cancel();
+      if (configId === 'orchestrator' && kind !== prevKind && this.transcript.length) {
+        this.handoff = { intro: `você está assumindo esta conversa porque o usuário trocou o orquestrador de ${prevName} para ${this.orchestratorName()}` };
+        await this.start(null, true);
+        this.post({ type: 'note', text: `Orquestrador agora é ${this.orchestratorName()}, seguindo com o resumo da conversa.` });
+        this.postSession();
+        this.syncChildSessions();
+        return;
+      }
       await this.restart();
+      this.syncChildSessions();
       return;
     }
     if (configId === 'autonomy') {
+      const prevAutonomy = this.autonomy;
       this.autonomy = value;
       await this.context.globalState.update('autonomy', value);
-      if (this.engine) await this.engine.setAutonomy(value, this.permissionModeFor(this.engine.kind));
+      const crossedPlan = (prevAutonomy === 'planejar') !== (value === 'planejar');
+      if (this.engine) {
+        if (crossedPlan && !this.busy) {
+          await this.restartKeepingChat();
+        } else {
+          await this.engine.setAutonomy(value, this.permissionModeFor(this.engine.kind));
+          if (crossedPlan) this.pendingAccessRestart = true;
+        }
+      }
       this.postSession();
+      this.syncChildSessions();
       return;
     }
     if (this.engine) await this.engine.setConfig(configId, value);
     this.postSession();
+    this.syncChildSessions();
   }
 
   async pickHistory() {
-    await vscode.commands.executeCommand(VIEW_ID + '.focus');
+    await this.focusChatSurface();
     this.saveSession();
     const cwd = normPath(workspaceCwd());
     const trash = { iconPath: new vscode.ThemeIcon('trash'), tooltip: 'Apagar esta conversa' };
@@ -1820,7 +4238,7 @@ class ApotheosysProvider {
     qp.onDidAccept(() => {
       const pick = qp.selectedItems[0];
       qp.hide();
-      if (pick && pick.id && this.restoreSession(pick.id)) this.ensureStarted().catch((err) => this.postError(err));
+      if (pick && pick.id && this.restoreSession(pick.id) && !(this.parent && this.singlePerProjectEnabled())) this.ensureStarted().catch((err) => this.postError(err));
     });
     qp.onDidHide(() => qp.dispose());
     qp.show();
@@ -1838,7 +4256,7 @@ class ApotheosysProvider {
     uri = uri.with({ fragment: '' });
     try {
       const doc = await vscode.workspace.openTextDocument(uri);
-      const opts = { preview: true, viewColumn: vscode.ViewColumn.One };
+      const opts = { preview: true, viewColumn: this.editorPanel && this.editorPanel.active ? vscode.ViewColumn.Beside : vscode.ViewColumn.One };
       if (line) {
         const pos = new vscode.Position(Math.max(0, line - 1), 0);
         opts.selection = new vscode.Range(pos, pos);
@@ -1849,9 +4267,14 @@ class ApotheosysProvider {
     }
   }
 
-  html(webview, media) {
+  html(webview, media, opts) {
     const nonce = crypto.randomBytes(16).toString('base64');
+    const isEditor = !!(opts && opts.isEditor);
+    const tokensCss = webview.asWebviewUri(vscode.Uri.joinPath(media, 'shared', 'tokens.css'));
     const css = webview.asWebviewUri(vscode.Uri.joinPath(media, 'main.css'));
+    const utilsJs = webview.asWebviewUri(vscode.Uri.joinPath(media, 'shared', 'utils.js'));
+    const mdJs = webview.asWebviewUri(vscode.Uri.joinPath(media, 'chat', 'markdown.js'));
+    const flowJs = webview.asWebviewUri(vscode.Uri.joinPath(media, 'chat', 'flow-graph.js'));
     const js = webview.asWebviewUri(vscode.Uri.joinPath(media, 'main.js'));
     const logo = webview.asWebviewUri(vscode.Uri.joinPath(media, 'logo.svg'));
     return `<!DOCTYPE html>
@@ -1860,11 +4283,13 @@ class ApotheosysProvider {
 <meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; img-src ${webview.cspSource} https: data:; font-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link href="${tokensCss}" rel="stylesheet">
 <link href="${css}" rel="stylesheet">
 <title>Apotheosys</title>
 </head>
-<body>
-<div id="messages">
+<body${isEditor ? ' class="editor-tab"' : ''}>
+${isEditor ? '' : '<div id="tabstrip" class="tabstrip" role="tablist" aria-label="Conversas abertas" hidden></div>'}
+<div id="messages" aria-live="polite">
   <div id="empty">
     <img class="logo" src="${logo}" alt="">
     <div class="empty-title">Apotheosys</div>
@@ -1876,8 +4301,8 @@ class ApotheosysProvider {
 </div>
 <div id="settings" hidden></div>
 <div id="composer">
-  <div id="banner" hidden></div>
-  <div id="working" hidden><span class="spin"></span><span class="w-label">Trabalhando</span><span class="dots"></span><button id="stopLink" class="linkbtn">parar (Esc)</button></div>
+  <div id="banner" role="status" hidden></div>
+  <div id="working" aria-live="polite" hidden><span class="spin"></span><span class="w-label">Trabalhando</span><span class="dots"></span><button id="stopLink" type="button" class="linkbtn">parar (Esc)</button></div>
   <div id="slash" hidden></div>
   <div id="accountsPop" class="accounts pop" hidden></div>
   <div id="picker" class="pop" hidden></div>
@@ -1886,64 +4311,198 @@ class ApotheosysProvider {
     <div id="atts" class="atts" hidden></div>
     <textarea id="input" rows="1" placeholder="O que vamos fazer?  @ chama agente · / comandos · Ctrl+V cola imagem"></textarea>
     <div class="bar">
-      <button id="accts" class="chip" title="Suas IAs"></button>
-      <button id="cfgBtn" class="chip" title="Configurações: o que os agentes podem fazer"><svg viewBox="0 0 16 16" class="ic"><path fill="currentColor" d="M9.1 1.5 9.4 3a5.2 5.2 0 0 1 1.3.75l1.45-.5 1.1 1.9-1.15 1a5.3 5.3 0 0 1 0 1.5l1.15 1-1.1 1.9-1.45-.5a5.2 5.2 0 0 1-1.3.75l-.3 1.5H6.9l-.3-1.5a5.2 5.2 0 0 1-1.3-.75l-1.45.5-1.1-1.9 1.15-1a5.3 5.3 0 0 1 0-1.5l-1.15-1 1.1-1.9 1.45.5A5.2 5.2 0 0 1 6.6 3l.3-1.5h2.2zM8 5.6A2.4 2.4 0 1 0 8 10.4 2.4 2.4 0 0 0 8 5.6z"/></svg><span>Config</span></button>
-      <button id="modelBtn" class="modelbtn" hidden title="Escolher o orquestrador"></button>
-      <button id="fbChip" class="chip warn" hidden></button>
+      <button id="modelBtn" type="button" class="modelbtn" hidden title="Escolher o orquestrador"></button>
+      <button id="fbChip" type="button" class="chip warn" hidden></button>
       <div id="opts"></div>
-      <button id="accessChip" class="chip danger" hidden title="Os agentes estão com acesso total. Clique para mudar.">Acesso total</button>
-      <button id="ctx" class="chip" hidden title="Anexar o arquivo aberto (clique para ligar/desligar)"></button>
+      <button id="accessChip" type="button" class="chip danger" hidden title="Os agentes estão com acesso total. Clique para mudar.">Acesso total</button>
+      <button id="ctx" type="button" class="chip" hidden title="Anexar o arquivo aberto (clique para ligar/desligar)"></button>
       <span class="grow"></span>
-      <button id="usage" class="usagebtn" hidden title="Uso"></button>
-      <button id="send" class="send" title="Enviar (Enter)"></button>
+      <button id="usage" type="button" class="usagebtn" hidden title="Uso"></button>
+      <button id="send" type="button" class="send" title="Enviar (Enter)" aria-label="Enviar mensagem"></button>
     </div>
   </div>
 </div>
+<script nonce="${nonce}" src="${utilsJs}"></script>
+<script nonce="${nonce}" src="${mdJs}"></script>
+<script nonce="${nonce}" src="${flowJs}"></script>
 <script nonce="${nonce}" src="${js}"></script>
 </body>
 </html>`;
   }
 
   dispose() {
+    if (this.disposePromise) return this.disposePromise;
+    this.clearSaveTimer();
     this.saveSession();
+    if (this.parent) {
+      const ep = this.editorPanel;
+      this.editorPanel = null;
+      this.parent.tabs.delete(this);
+      const di = this.parent.dockTabs.indexOf(this);
+      if (di > 0) {
+        this.parent.dockTabs.splice(di, 1);
+        if (this.parent.activeDock === this) {
+          this.parent.selectDock(this.parent.dockTabs[Math.min(di, this.parent.dockTabs.length - 1)] || this.parent);
+        } else {
+          this.parent.postTabs();
+        }
+      }
+      if (this.projectOrchestrator) this.projectOrchestrator.unregisterChannel(this.channelId);
+      if (ep) {
+        try {
+          ep.dispose();
+        } catch {}
+      }
+      this.stop();
+      this.disposables.forEach((d) => d.dispose());
+      this.disposePromise = Promise.resolve();
+      return this.disposePromise;
+    }
+    if (this.dockTimer) clearTimeout(this.dockTimer);
+    this.dockTimer = null;
+    if (this.guardTimer) clearTimeout(this.guardTimer);
+    this.guardTimer = null;
+    if (this.bgStatus) this.bgStatus.dispose();
+    this.bgStatus = null;
+    this.saveDockState();
+    this.dockRestored = false;
+    for (const t of [...this.tabs]) t.dispose();
+    this.tabs.clear();
+    if (this.sideViews) this.sideViews.dispose();
+    if (this.uiRegistry) this.uiRegistry.dispose();
+    if (this.editorPanel) {
+      const ep = this.editorPanel;
+      this.editorPanel = null;
+      try {
+        ep.dispose();
+      } catch {}
+    }
     this.stop();
+    this.ideBridgeInfo = null;
+    this.ideBridgeReady = null;
+    if (this.ideBridge && typeof this.ideBridge.dispose === 'function') this.ideBridge.dispose();
+    if (this.projectOrchestrator) {
+      if (this.parent) this.projectOrchestrator.unregisterChannel(this.channelId);
+      else if (typeof this.projectOrchestrator.dispose === 'function') this.projectOrchestrator.dispose();
+    }
+    if (this.gitGraphPanel && typeof this.gitGraphPanel.dispose === 'function') this.gitGraphPanel.dispose();
+    if (this.hub && typeof this.hub.dispose === 'function') this.hub.dispose();
     Object.values(this.loginPolls).forEach((t) => clearInterval(t));
+    this.loginPolls = {};
+    const managers = [...this.worktreeManagers.values()];
+    this.worktreeManagers.clear();
     this.disposables.forEach((d) => d.dispose());
+    this.disposePromise = (async () => {
+      try {
+        if (this.memory && typeof this.memory.flushHits === 'function') await this.memory.flushHits();
+      } catch {}
+      await Promise.all(managers.map((wm) => wm.cleanupAll().catch(() => {})));
+    })();
+    return this.disposePromise;
   }
+}
+
+let activeProvider = null;
+
+function isApotheosysIde() {
+  return /apotheosys/i.test(String(vscode.env.appName || ''));
+}
+
+async function setCloseConfirm(context, on) {
+  const cfg = vscode.workspace.getConfiguration('window');
+  const saved = context.globalState.get('apoCloseConfirmSaved');
+  if (on) {
+    if (saved) return;
+    const info = cfg.inspect('confirmBeforeClose') || {};
+    await context.globalState.update('apoCloseConfirmSaved', { had: info.globalValue !== undefined, value: info.globalValue });
+    await cfg.update('confirmBeforeClose', 'always', vscode.ConfigurationTarget.Global);
+    return;
+  }
+  if (!saved) return;
+  await cfg.update('confirmBeforeClose', saved.had ? saved.value : undefined, vscode.ConfigurationTarget.Global);
+  await context.globalState.update('apoCloseConfirmSaved', undefined);
 }
 
 function activate(context) {
   const provider = new ApotheosysProvider(context);
+  activeProvider = provider;
+  vscode.commands.executeCommand('setContext', 'apotheosys.working', 0).then(undefined, () => {});
+  if (!isApotheosysIde()) setCloseConfirm(context, false).catch(() => {});
+  provider.ensureIdeBridge().catch((e) => {
+    provider.output.appendLine(`[ide] falha ao iniciar ponte da IDE: ${e.message}`);
+  });
+  registerInlineEdit(context, provider);
   provider
     .refreshProviders()
     .then(() => {
-      provider.refreshUsage();
       provider.updateBadge();
     })
     .catch(() => {});
   const safe = (fn) => () => fn().catch((e) => provider.postError(e));
+  const onActive = (fn) => () => {
+    const target = provider.activeChat();
+    return fn(target).catch((e) => target.postError(e));
+  };
+  provider.sideViews = registerSideViews(provider, context);
+  const gitContent = new GitContentProvider();
+  const gitStatusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 90);
+  gitStatusBar.text = '$(git-merge) Git Graph';
+  gitStatusBar.tooltip = 'Abrir Git Graph nativo do Apotheosys';
+  gitStatusBar.command = 'apotheosys.gitGraph';
+  gitStatusBar.show();
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(VIEW_ID, provider, { webviewOptions: { retainContextWhenHidden: true } }),
     vscode.window.registerWebviewViewProvider('apotheosys.hub', provider.hub),
+    vscode.workspace.registerTextDocumentContentProvider(GIT_CONTENT_SCHEME, gitContent),
+    gitContent,
+    gitStatusBar,
     vscode.commands.registerCommand('apotheosys.focus', () => vscode.commands.executeCommand(VIEW_ID + '.focus')),
-    vscode.commands.registerCommand('apotheosys.newChat', safe(() => provider.newChat())),
-    vscode.commands.registerCommand('apotheosys.history', safe(() => provider.pickHistory())),
-    vscode.commands.registerCommand('apotheosys.restart', safe(() => provider.restart())),
-    vscode.commands.registerCommand('apotheosys.settings', async () => {
-      await vscode.commands.executeCommand(VIEW_ID + '.focus');
-      provider.postSettings();
-      provider.post({ type: 'showSettings' });
+    vscode.commands.registerCommand('apotheosys.gitGraph', () => provider.gitGraphPanel.show()),
+    vscode.commands.registerCommand('apotheosys.openInEditor', (args) => {
+      const chId = args && typeof args === 'object' ? String(args.channelId || '') : '';
+      if (chId.startsWith('session:')) {
+        provider.openChatTab({ conversationId: chId.slice(8) });
+        return;
+      }
+      const target = (chId && provider.dockTabs.find((x) => x.channelId === chId)) || provider.activeDock || provider;
+      if (target.docked || target === provider) provider.undockToEditor(target);
+      else target.openInEditor(vscode.ViewColumn.Active);
     }),
+    vscode.commands.registerCommand('apotheosys.openChatTab', (args) => {
+      provider.openChatTab(args);
+    }),
+    vscode.commands.registerCommand('apotheosys.backgroundChats', () => provider.pickBackground().catch((e) => provider.postError(e))),
+    vscode.commands.registerCommand('apotheosys.popOutChat', (args) => provider.popOutChat(args).catch((e) => provider.postError(e))),
+    vscode.commands.registerCommand('apotheosys.openPanelTab', (id) => {
+      openPanelTab(context, provider.uiRegistry, String(id || ''));
+    }),
+    vscode.commands.registerCommand('apotheosys.openSideViewTab', (kind, popOut) => {
+      if (provider.sideViews) return provider.sideViews.openTab(String(kind || 'agents'), !!popOut);
+    }),
+    vscode.commands.registerCommand('apotheosys.newChat', () => {
+      const target = provider.activeChat();
+      if (target.editorPanel && target.editorPanel.active) {
+        provider.openChatTab();
+        return;
+      }
+      provider.newDockTab();
+    }),
+    vscode.commands.registerCommand('apotheosys.history', onActive((p) => p.pickHistory())),
+    vscode.commands.registerCommand('apotheosys.restart', onActive((p) => p.restart())),
+    vscode.commands.registerCommand('apotheosys.settings', onActive((p) => p.openOverlay('settings'))),
     vscode.commands.registerCommand('apotheosys.rules', () => provider.openRules()),
-    vscode.commands.registerCommand('apotheosys.export', safe(() => provider.exportSession())),
-    vscode.commands.registerCommand('apotheosys.accounts', () => {
-      provider.post({ type: 'showAccounts' });
-      return provider.refreshProviders();
-    }),
+    vscode.commands.registerCommand('apotheosys.export', onActive((p) => p.exportSession())),
+    vscode.commands.registerCommand('apotheosys.accounts', onActive((p) => p.openOverlay('accounts'))),
+    vscode.commands.registerCommand('apotheosys.usage', onActive((p) => p.openOverlay('usage'))),
     provider
   );
 }
 
-function deactivate() {}
+function deactivate() {
+  const p = activeProvider;
+  activeProvider = null;
+  if (p && typeof p.dispose === 'function') return p.dispose();
+  return undefined;
+}
 
 module.exports = { activate, deactivate };

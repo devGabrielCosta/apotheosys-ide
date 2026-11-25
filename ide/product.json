@@ -1,0 +1,33 @@
+{
+	"nameShort": "Apotheosys",
+	"nameLong": "Apotheosys IDE",
+	"applicationName": "apotheosys",
+	"dataFolderName": ".apotheosys-ide",
+	"win32MutexName": "apotheosyside",
+	"win32DirName": "Apotheosys IDE",
+	"win32NameVersion": "Apotheosys IDE",
+	"win32RegValueName": "ApotheosysIDE",
+	"win32AppUserModelId": "Apotheosys.IDE",
+	"win32ShellNameShort": "Apotheosys",
+	"darwinBundleIdentifier": "local.apotheosys.ide",
+	"linuxIconName": "apotheosys",
+	"urlProtocol": "apotheosys",
+	"extensionAllowedProposedApi": [
+		"matheus-local.apotheosys"
+	],
+	"extensionsGallery": {
+		"serviceUrl": "https://open-vsx.org/vscode/gallery",
+		"itemUrl": "https://open-vsx.org/vscode/item"
+	},
+	"apotheosysIde": {
+		"nativeControl": true,
+		"version": "1.0.0"
+	},
+	"win32x64AppId": "{{151CE980-1875-4469-8ED9-E8F693532287}",
+	"win32arm64AppId": "{{70234CE1-FB41-4077-8969-801E171E4FE1}",
+	"win32x64UserAppId": "{{EFFB5888-39E0-4673-9461-775D7BBBAD56}",
+	"win32arm64UserAppId": "{{0290706B-16E3-475A-B59F-B3EEE391AFF7}",
+	"win32TunnelMutex": "apotheosyside-tunnel",
+	"win32TunnelServiceMutex": "apotheosyside-tunnelservice",
+	"tunnelApplicationName": "apotheosys-tunnel"
+}

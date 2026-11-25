@@ -1,0 +1,653 @@
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const proc = require('./lib/proc');
+
+const MAX_CHECKPOINTS = 15;
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_BEFORE_FILES = 40;
+const NON_GIT_MAX_DEPTH = 3;
+const NON_GIT_MAX_FILES = 600;
+const NON_GIT_BUDGET_BYTES = 16 * 1024 * 1024;
+
+const IGNORED_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'build',
+  'out',
+  '.next',
+  'coverage',
+  'vendor',
+  '__pycache__',
+  '.venv',
+  'venv',
+]);
+
+function newId() {
+  return `cp_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function sha256(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function canonicalCwd(cwd) {
+  const resolved = path.resolve(String(cwd));
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function wsHash(cwd) {
+  const norm = canonicalCwd(cwd).replace(/[\\/]+$/, '').toLowerCase();
+  return sha256(Buffer.from(norm, 'utf8')).slice(0, 12);
+}
+
+function readFileBuffer(file) {
+  let st;
+  try {
+    st = fs.statSync(file);
+  } catch {
+    return { existed: false, buf: null, skipped: false };
+  }
+  if (!st.isFile()) return { existed: false, buf: null, skipped: true };
+  if (st.size > MAX_FILE_BYTES) return { existed: true, buf: null, skipped: true };
+  try {
+    const buf = fs.readFileSync(file);
+    return { existed: true, buf, skipped: false, size: st.size, mtimeMs: st.mtimeMs };
+  } catch {
+    return { existed: true, buf: null, skipped: true };
+  }
+}
+
+function readGitBlob(cwd, rel) {
+  return new Promise((resolve) => {
+    let child;
+    let done = false;
+    const chunks = [];
+    let total = 0;
+    let tooBig = false;
+    const finish = (res) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+    try {
+      child = proc.guardStreams(proc.spawnSafe('git', ['show', `HEAD:${rel}`], { cwd, group: true }));
+    } catch {
+      return resolve({ ok: false, buf: null, tooBig: false });
+    }
+    const timer = setTimeout(() => {
+      proc.killTree(child);
+      finish({ ok: false, buf: null, tooBig: false });
+    }, 5000);
+    child.stdout.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > MAX_FILE_BYTES) {
+        tooBig = true;
+        proc.killTree(child);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    child.on('error', () => finish({ ok: false, buf: null, tooBig: false }));
+    child.on('close', (code) => {
+      if (tooBig) return finish({ ok: false, buf: null, tooBig: true });
+      if (code !== 0) return finish({ ok: false, buf: null, tooBig: false });
+      finish({ ok: true, buf: Buffer.concat(chunks), tooBig: false });
+    });
+    child.stdin.end();
+  });
+}
+
+function isInsideRoot(root, rel) {
+  const base = path.resolve(root);
+  const full = path.resolve(base, rel);
+  const diff = path.relative(base, full);
+  return !!diff && !diff.startsWith('..') && !path.isAbsolute(diff);
+}
+
+function parsePorcelainZ(out) {
+  const entries = [];
+  if (!out) return entries;
+  const parts = out.split('\0');
+  for (let i = 0; i < parts.length; i++) {
+    const item = parts[i];
+    if (!item || item.length < 4) continue;
+    const status = item.slice(0, 2);
+    const file = item.slice(3).replace(/\\/g, '/');
+    let orig = null;
+    if ((status[0] === 'R' || status[0] === 'C' || status[1] === 'R' || status[1] === 'C') && i + 1 < parts.length) {
+      orig = parts[++i].replace(/\\/g, '/');
+    }
+    entries.push({ status, path: file, orig });
+  }
+  return entries;
+}
+
+function scanPlainFiles(root) {
+  const files = [];
+  let truncated = false;
+  const walk = (dir, depth) => {
+    if (truncated) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (truncated) return;
+      if (e.isDirectory()) {
+        if (IGNORED_DIRS.has(e.name) || e.name.startsWith('.')) continue;
+        if (depth < NON_GIT_MAX_DEPTH) walk(path.join(dir, e.name), depth + 1);
+      } else if (e.isFile()) {
+        if (files.length >= NON_GIT_MAX_FILES) {
+          truncated = true;
+          return;
+        }
+        const full = path.join(dir, e.name);
+        const rel = path.relative(root, full).replace(/\\/g, '/');
+        files.push({ rel, full });
+      }
+    }
+  };
+  walk(root, 0);
+  return { files, truncated };
+}
+
+function writeAtomicJson(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+  fs.renameSync(tmp, file);
+}
+
+function readJsonSafe(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+class CheckpointStore {
+  constructor(storageDir) {
+    this.dir = path.join(storageDir, 'checkpoints');
+    this.pending = new Map();
+  }
+
+  wsDir(cwd) {
+    return path.join(this.dir, wsHash(cwd));
+  }
+
+  cpDir(id, cwd) {
+    return cwd ? path.join(this.wsDir(cwd), id) : path.join(this.dir, id);
+  }
+
+  findCpDir(id, cwd) {
+    const pend = this.pending.get(id);
+    if (pend && pend.dir && fs.existsSync(pend.dir)) return pend.dir;
+    if (cwd) {
+      const scoped = this.cpDir(id, cwd);
+      if (fs.existsSync(path.join(scoped, 'meta.json')) || fs.existsSync(scoped)) return scoped;
+    }
+    const legacy = path.join(this.dir, id);
+    if (fs.existsSync(path.join(legacy, 'meta.json'))) return legacy;
+    let subs = [];
+    try {
+      subs = fs.readdirSync(this.dir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+    } catch {}
+    for (const sub of subs) {
+      const cand = path.join(this.dir, sub, id);
+      if (fs.existsSync(path.join(cand, 'meta.json'))) return cand;
+    }
+    return this.cpDir(id, cwd);
+  }
+
+  writeBlob(cpDirPath, buf) {
+    const blobsDir = path.join(cpDirPath, 'blobs');
+    fs.mkdirSync(blobsDir, { recursive: true });
+    const name = `${sha256(buf).slice(0, 16)}_${crypto.randomBytes(3).toString('hex')}`;
+    fs.writeFileSync(path.join(blobsDir, name), buf);
+    return name;
+  }
+
+  async isGitRepo(cwd) {
+    const r = await proc.run('git', ['rev-parse', '--is-inside-work-tree'], { cwd, timeoutMs: 3000 });
+    return r.code === 0 && r.out.trim() === 'true';
+  }
+
+  async gitStatus(cwd) {
+    const r = await proc.run('git', ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall', '-z'], { cwd, timeoutMs: 5000 });
+    if (r.code !== 0) return [];
+    return parsePorcelainZ(r.out);
+  }
+
+  async capture(cwd, meta) {
+    const root = path.resolve(String(cwd));
+    const id = newId();
+    const created = Date.now();
+    const isGit = await this.isGitRepo(root);
+    const cpDirPath = this.cpDir(id, root);
+    fs.mkdirSync(cpDirPath, { recursive: true });
+
+    const beforeHash = {};
+    const dirtyBefore = {};
+    const untrackedBefore = [];
+    let truncated = false;
+
+    if (isGit) {
+      const entries = await this.gitStatus(root);
+      let capturedCount = 0;
+      for (const e of entries) {
+        if (e.status === '??') untrackedBefore.push(e.path);
+        if (!isInsideRoot(root, e.path)) continue;
+        const abs = path.join(root, e.path);
+        const info = readFileBuffer(abs);
+        if (info.skipped) {
+          dirtyBefore[e.path] = { existed: info.existed, skipped: true };
+          continue;
+        }
+        if (!info.existed) {
+          dirtyBefore[e.path] = { existed: false, hash: null, blob: null };
+        } else {
+          const hash = sha256(info.buf);
+          let blob = null;
+          if (capturedCount < MAX_BEFORE_FILES) {
+            blob = this.writeBlob(cpDirPath, info.buf);
+            capturedCount++;
+          }
+          beforeHash[e.path] = hash;
+          dirtyBefore[e.path] = { existed: true, hash, blob, overLimit: !blob };
+        }
+      }
+    } else {
+      const scan = scanPlainFiles(root);
+      truncated = scan.truncated;
+      let usedBytes = 0;
+      for (const f of scan.files) {
+        const info = readFileBuffer(f.full);
+        if (info.skipped || !info.existed) {
+          dirtyBefore[f.rel] = { existed: info.existed, skipped: true };
+          continue;
+        }
+        const hash = sha256(info.buf);
+        let blob = null;
+        if (usedBytes + info.buf.length <= NON_GIT_BUDGET_BYTES) {
+          blob = this.writeBlob(cpDirPath, info.buf);
+          usedBytes += info.buf.length;
+        }
+        beforeHash[f.rel] = hash;
+        dirtyBefore[f.rel] = { existed: true, hash, blob, size: info.size, mtimeMs: info.mtimeMs };
+      }
+    }
+
+    const record = {
+      id,
+      cwd: root,
+      isGit,
+      created,
+      truncated,
+      meta: meta || {},
+      finalized: false,
+      beforeHash,
+      dirtyBefore,
+      untrackedBefore,
+      changes: [],
+    };
+    this.pending.set(id, { ...record, dir: cpDirPath });
+    writeAtomicJson(path.join(cpDirPath, 'meta.json'), record);
+    this.prune(root);
+    return { id, cwd: root, isGit, created, meta: record.meta };
+  }
+
+  discardPending(id, cwd) {
+    const pend = this.pending.get(id);
+    const cpDirPath = (pend && pend.dir) || this.findCpDir(id, cwd);
+    this.pending.delete(id);
+    const meta = readJsonSafe(path.join(cpDirPath, 'meta.json'));
+    if (meta && meta.finalized) return false;
+    try {
+      fs.rmSync(cpDirPath, { recursive: true, force: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async finalize(checkpointId, cwd) {
+    try {
+      const pend = this.pending.get(checkpointId);
+      const cpDirPath = (pend && pend.dir) || this.findCpDir(checkpointId, cwd);
+      const rec = pend || readJsonSafe(path.join(cpDirPath, 'meta.json'));
+      if (!rec) return { ok: false, error: 'checkpoint não encontrado' };
+      const root = path.resolve(String(cwd || rec.cwd));
+      const changes = [];
+      const keepBlobs = new Set();
+
+      if (rec.isGit) {
+        const afterEntries = await this.gitStatus(root);
+        const afterMap = new Map();
+        const renamedFrom = new Map();
+        for (const e of afterEntries) {
+          afterMap.set(e.path, e);
+          if (e.orig && (e.status[0] === 'R' || e.status[1] === 'R')) {
+            renamedFrom.set(e.orig, e);
+          }
+        }
+        const untrackedBeforeSet = new Set(rec.untrackedBefore || []);
+        const allPaths = new Set([...Object.keys(rec.dirtyBefore || {}), ...afterMap.keys(), ...renamedFrom.keys()]);
+
+        for (const rel of allPaths) {
+          if (!isInsideRoot(root, rel)) continue;
+          const abs = path.join(root, rel);
+          const nowInfo = readFileBuffer(abs);
+          if (nowInfo.skipped) continue;
+          const nowHash = nowInfo.existed ? sha256(nowInfo.buf) : null;
+          const before = rec.dirtyBefore && rec.dirtyBefore[rel];
+
+          if (before) {
+            if (before.skipped) continue;
+            const changed = before.existed !== nowInfo.existed || before.hash !== nowHash;
+            if (!changed) continue;
+            if (before.existed && !before.blob) continue;
+            if (before.blob) keepBlobs.add(before.blob);
+            changes.push({
+              path: rel,
+              existed: !!before.existed,
+              blob: before.blob || null,
+              action: !nowInfo.existed ? 'deleted' : before.existed ? 'modified' : 'created',
+            });
+            continue;
+          }
+
+          if (untrackedBeforeSet.has(rel)) continue;
+          const entry = afterMap.get(rel);
+          const fromRename = renamedFrom.get(rel);
+          if (!entry && !fromRename) continue;
+          if (entry && entry.status === '??') {
+            if (nowInfo.existed) changes.push({ path: rel, existed: false, blob: null, action: 'created' });
+            continue;
+          }
+
+          const headRes = await readGitBlob(root, rel);
+          if (headRes.tooBig) continue;
+          if (!headRes.ok) {
+            if (nowInfo.existed) changes.push({ path: rel, existed: false, blob: null, action: 'created' });
+            continue;
+          }
+          if (nowInfo.existed && sha256(headRes.buf) === nowHash) continue;
+          const blob = this.writeBlob(cpDirPath, headRes.buf);
+          keepBlobs.add(blob);
+          changes.push({
+            path: rel,
+            existed: true,
+            blob,
+            action: !nowInfo.existed ? 'deleted' : 'modified',
+          });
+        }
+      } else {
+        const afterScan = scanPlainFiles(root);
+        const afterSet = new Set(afterScan.files.map((f) => f.rel));
+        const allPaths = new Set([...Object.keys(rec.dirtyBefore || {}), ...afterSet]);
+
+        for (const rel of allPaths) {
+          if (!isInsideRoot(root, rel)) continue;
+          const abs = path.join(root, rel);
+          const nowInfo = readFileBuffer(abs);
+          if (nowInfo.skipped) continue;
+          const nowHash = nowInfo.existed ? sha256(nowInfo.buf) : null;
+          const before = rec.dirtyBefore && rec.dirtyBefore[rel];
+
+          if (!before) {
+            if (!nowInfo.existed) continue;
+            if (rec.truncated && nowInfo.mtimeMs < rec.created - 1000) continue;
+            changes.push({ path: rel, existed: false, blob: null, action: 'created' });
+            continue;
+          }
+          if (before.skipped) continue;
+          if (before.existed === nowInfo.existed && before.hash === nowHash) continue;
+          if (before.existed && !before.blob) continue;
+          if (before.blob) keepBlobs.add(before.blob);
+          changes.push({
+            path: rel,
+            existed: !!before.existed,
+            blob: before.blob || null,
+            action: !nowInfo.existed ? 'deleted' : before.existed ? 'modified' : 'created',
+          });
+        }
+      }
+
+      const blobsDir = path.join(cpDirPath, 'blobs');
+      try {
+        for (const f of fs.readdirSync(blobsDir)) {
+          if (!keepBlobs.has(f)) {
+            try {
+              fs.unlinkSync(path.join(blobsDir, f));
+            } catch {}
+          }
+        }
+      } catch {}
+
+      const finalRecord = {
+        id: rec.id,
+        cwd: root,
+        isGit: rec.isGit,
+        created: rec.created,
+        finalized: true,
+        finalizedAt: Date.now(),
+        meta: rec.meta || {},
+        changes,
+      };
+      writeAtomicJson(path.join(cpDirPath, 'meta.json'), finalRecord);
+      this.prune(root);
+      return {
+        ok: true,
+        id: rec.id,
+        changedCount: changes.length,
+        changes: changes.map((c) => ({ path: c.path, action: c.action })),
+      };
+    } finally {
+      this.pending.delete(checkpointId);
+    }
+  }
+
+  async undo(checkpointId, cwd) {
+    const cpDirPath = this.findCpDir(checkpointId, cwd);
+    const rec = readJsonSafe(path.join(cpDirPath, 'meta.json'));
+    if (!rec) return { ok: false, restored: [], removed: [], errors: ['checkpoint não encontrado'] };
+    const root = path.resolve(String(cwd || rec.cwd));
+    const blobsDir = path.join(cpDirPath, 'blobs');
+    const restored = [];
+    const removed = [];
+    const errors = [];
+
+    for (const item of rec.changes || []) {
+      if (!item || !item.path || !isInsideRoot(root, item.path)) {
+        errors.push(`caminho inválido: ${item && item.path}`);
+        continue;
+      }
+      const abs = path.join(root, item.path);
+      try {
+        if (!item.existed) {
+          if (fs.existsSync(abs)) {
+            fs.unlinkSync(abs);
+            removed.push(item.path);
+          }
+          let parent = path.dirname(abs);
+          while (parent !== root && parent.startsWith(root)) {
+            try {
+              if (fs.readdirSync(parent).length === 0) fs.rmdirSync(parent);
+              else break;
+            } catch {
+              break;
+            }
+            parent = path.dirname(parent);
+          }
+        } else {
+          const blobFile = item.blob ? path.join(blobsDir, item.blob) : null;
+          if (!blobFile || !fs.existsSync(blobFile)) {
+            errors.push(`${item.path}: conteúdo original indisponível`);
+            continue;
+          }
+          const buf = fs.readFileSync(blobFile);
+          fs.mkdirSync(path.dirname(abs), { recursive: true });
+          fs.writeFileSync(abs, buf);
+          restored.push(item.path);
+        }
+      } catch (e) {
+        errors.push(`${item.path}: ${e.message}`);
+      }
+    }
+
+    if (!errors.length) {
+      rec.undoneAt = Date.now();
+      try {
+        writeAtomicJson(path.join(cpDirPath, 'meta.json'), rec);
+      } catch {}
+    }
+
+    return { ok: errors.length === 0, restored, removed, errors };
+  }
+
+  list(cwd) {
+    const want = cwd ? canonicalCwd(cwd).toLowerCase() : null;
+    const seen = new Set();
+    const items = [];
+    const collectDir = (baseDir) => {
+      let dirs = [];
+      try {
+        dirs = fs.readdirSync(baseDir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+      } catch {
+        return;
+      }
+      for (const id of dirs) {
+        const rec = readJsonSafe(path.join(baseDir, id, 'meta.json'));
+        if (!rec || !rec.id || seen.has(rec.id)) continue;
+        if (want && canonicalCwd(rec.cwd || '').toLowerCase() !== want) continue;
+        seen.add(rec.id);
+        items.push({
+          id: rec.id,
+          cwd: rec.cwd,
+          created: rec.created,
+          finalized: !!rec.finalized,
+          undoneAt: rec.undoneAt || null,
+          meta: rec.meta || {},
+          changedCount: Array.isArray(rec.changes) ? rec.changes.length : 0,
+        });
+      }
+    };
+
+    if (cwd) {
+      collectDir(this.wsDir(cwd));
+      collectDir(this.dir);
+    } else {
+      let top = [];
+      try {
+        top = fs.readdirSync(this.dir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+      } catch {
+        return [];
+      }
+      for (const name of top) {
+        const full = path.join(this.dir, name);
+        if (fs.existsSync(path.join(full, 'meta.json'))) {
+          const rec = readJsonSafe(path.join(full, 'meta.json'));
+          if (rec && rec.id && !seen.has(rec.id)) {
+            seen.add(rec.id);
+            items.push({
+              id: rec.id,
+              cwd: rec.cwd,
+              created: rec.created,
+              finalized: !!rec.finalized,
+              undoneAt: rec.undoneAt || null,
+              meta: rec.meta || {},
+              changedCount: Array.isArray(rec.changes) ? rec.changes.length : 0,
+            });
+          }
+        } else {
+          collectDir(full);
+        }
+      }
+    }
+    return items.sort((a, b) => (b.created || 0) - (a.created || 0));
+  }
+
+  pruneDir(baseDir) {
+    let dirs = [];
+    try {
+      dirs = fs.readdirSync(baseDir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+    } catch {
+      return;
+    }
+    if (dirs.length <= MAX_CHECKPOINTS) return;
+    const scored = dirs
+      .map((id) => {
+        const rec = readJsonSafe(path.join(baseDir, id, 'meta.json'));
+        let ts = rec && rec.created;
+        if (!ts) {
+          try {
+            ts = fs.statSync(path.join(baseDir, id)).mtimeMs;
+          } catch {
+            ts = 0;
+          }
+        }
+        return { id, ts };
+      })
+      .sort((a, b) => b.ts - a.ts);
+    for (const old of scored.slice(MAX_CHECKPOINTS)) {
+      this.pending.delete(old.id);
+      try {
+        fs.rmSync(path.join(baseDir, old.id), { recursive: true, force: true });
+      } catch {}
+    }
+  }
+
+  prune(cwd) {
+    if (cwd) {
+      this.pruneDir(this.wsDir(cwd));
+      return;
+    }
+    let subs = [];
+    try {
+      subs = fs.readdirSync(this.dir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+    } catch {
+      return;
+    }
+    const legacy = [];
+    for (const name of subs) {
+      const full = path.join(this.dir, name);
+      if (fs.existsSync(path.join(full, 'meta.json'))) legacy.push(name);
+      else this.pruneDir(full);
+    }
+    if (legacy.length > MAX_CHECKPOINTS) {
+      const scored = legacy
+        .map((id) => {
+          const rec = readJsonSafe(path.join(this.dir, id, 'meta.json'));
+          let ts = rec && rec.created;
+          if (!ts) {
+            try {
+              ts = fs.statSync(path.join(this.dir, id)).mtimeMs;
+            } catch {
+              ts = 0;
+            }
+          }
+          return { id, ts };
+        })
+        .sort((a, b) => b.ts - a.ts);
+      for (const old of scored.slice(MAX_CHECKPOINTS)) {
+        this.pending.delete(old.id);
+        try {
+          fs.rmSync(path.join(this.dir, old.id), { recursive: true, force: true });
+        } catch {}
+      }
+    }
+  }
+}
+
+module.exports = { CheckpointStore };

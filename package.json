@@ -3,7 +3,7 @@
   "displayName": "Apotheosys",
   "description": "Central de IAs no VS Code: Claude, Gemini e GPT orquestrando agentes juntos, com regras, memória, skills e limites de uso.",
   "publisher": "matheus-local",
-  "version": "1.2.0",
+  "version": "2.3.0",
   "icon": "media/logo.png",
   "license": "UNLICENSED",
   "private": true,
@@ -17,10 +17,24 @@
     "Other"
   ],
   "main": "./extension.js",
+  "scripts": {
+    "test": "node test/run.js"
+  },
   "activationEvents": [
     "onStartupFinished"
   ],
   "contributes": {
+    "configurationDefaults": {
+      "git.autoRepositoryDetection": true,
+      "git.repositoryScanMaxDepth": 4,
+      "git.repositoryScanIgnoredFolders": ["node_modules", "dist", "build", "out", "coverage", "vendor", "target"],
+      "git.openRepositoryInParentFolders": "always",
+      "git.detectSubmodules": true,
+      "git.detectSubmodulesLimit": 30,
+      "scm.alwaysShowRepositories": true,
+      "scm.repositories.visible": 20,
+      "scm.repositories.selectionMode": "multiple"
+    },
     "viewsContainers": {
       "secondarySidebar": [
         {
@@ -50,17 +64,63 @@
           "type": "webview",
           "id": "apotheosys.hub",
           "name": "Central"
+        },
+        {
+          "type": "webview",
+          "id": "apotheosys.agents",
+          "name": "Agentes",
+          "visibility": "collapsed"
+        },
+        {
+          "type": "webview",
+          "id": "apotheosys.ais",
+          "name": "IAs",
+          "visibility": "collapsed"
+        },
+        {
+          "type": "webview",
+          "id": "apotheosys.config",
+          "name": "Configuração",
+          "visibility": "collapsed"
+        },
+        {
+          "type": "webview",
+          "id": "apotheosys.skills",
+          "name": "Skills e MCP",
+          "visibility": "collapsed"
+        },
+        {
+          "type": "webview",
+          "id": "apotheosys.vault",
+          "name": "Cofre",
+          "visibility": "collapsed"
+        },
+        {
+          "type": "webview",
+          "id": "apotheosys.panels",
+          "name": "Painéis",
+          "visibility": "collapsed"
         }
       ]
     },
     "commands": [
       {
         "command": "apotheosys.focus",
-        "title": "Apotheosys: Abrir chat"
+        "title": "Apotheosys: Abrir na barra lateral",
+        "icon": "$(layout-sidebar-right)"
+      },
+      {
+        "command": "apotheosys.openInEditor",
+        "title": "Apotheosys: Abrir no editor (aba)",
+        "icon": "$(open-preview)"
+      },
+      {
+        "command": "apotheosys.backgroundChats",
+        "title": "Apotheosys: Conversas em segundo plano"
       },
       {
         "command": "apotheosys.newChat",
-        "title": "Apotheosys: Nova conversa",
+        "title": "Apotheosys: Nova aba de conversa",
         "icon": "$(add)"
       },
       {
@@ -92,44 +152,163 @@
         "command": "apotheosys.rules",
         "title": "Apotheosys: Gerenciar regras",
         "icon": "$(law)"
+      },
+      {
+        "command": "apotheosys.inlineEdit",
+        "title": "Apotheosys: Editar código inline (Ctrl+Alt+K)",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "apotheosys.explainSelection",
+        "title": "Apotheosys: Explicar seleção",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "apotheosys.refactorSelection",
+        "title": "Apotheosys: Refatorar seleção",
+        "icon": "$(wand)"
+      },
+      {
+        "command": "apotheosys.fixDiagnostic",
+        "title": "Apotheosys: Corrigir erro no cursor",
+        "icon": "$(wrench)"
+      },
+      {
+        "command": "apotheosys.openChatTab",
+        "title": "Apotheosys: Nova aba de chat",
+        "icon": "$(split-horizontal)"
+      },
+      {
+        "command": "apotheosys.popOutChat",
+        "title": "Apotheosys: Destacar chat em janela",
+        "icon": "$(multiple-windows)"
+      },
+      {
+        "command": "apotheosys.openPanelTab",
+        "title": "Apotheosys: Abrir painel em aba"
+      },
+      {
+        "command": "apotheosys.gitGraph",
+        "title": "Apotheosys: Abrir Git Graph",
+        "icon": "$(git-merge)"
       }
     ],
     "menus": {
+      "scm/title": [
+        {
+          "command": "apotheosys.gitGraph",
+          "group": "navigation@1"
+        }
+      ],
       "view/title": [
         {
           "command": "apotheosys.newChat",
           "when": "view == apotheosys.chat",
-          "group": "navigation@1"
+          "group": "more@1"
         },
         {
           "command": "apotheosys.history",
           "when": "view == apotheosys.chat",
-          "group": "navigation@2"
+          "group": "more@2"
         },
         {
-          "command": "apotheosys.rules",
+          "command": "apotheosys.openInEditor",
           "when": "view == apotheosys.chat",
-          "group": "navigation@3"
+          "group": "more@3"
+        },
+        {
+          "command": "apotheosys.popOutChat",
+          "when": "view == apotheosys.chat",
+          "group": "more@4"
         },
         {
           "command": "apotheosys.accounts",
           "when": "view == apotheosys.chat",
-          "group": "navigation@3"
+          "group": "more@5"
         },
         {
           "command": "apotheosys.settings",
           "when": "view == apotheosys.chat",
-          "group": "navigation@4"
+          "group": "more@6"
+        },
+        {
+          "command": "apotheosys.rules",
+          "when": "view == apotheosys.chat",
+          "group": "more@7"
         },
         {
           "command": "apotheosys.restart",
           "when": "view == apotheosys.chat",
-          "group": "more@1"
+          "group": "more@8"
         },
         {
           "command": "apotheosys.export",
           "when": "view == apotheosys.chat",
+          "group": "more@9"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "apotheosys.newChat",
+          "when": "activeWebviewPanelId == apotheosys.chatEditor",
+          "group": "navigation@1"
+        },
+        {
+          "command": "apotheosys.history",
+          "when": "activeWebviewPanelId == apotheosys.chatEditor",
+          "group": "navigation@2"
+        },
+        {
+          "command": "apotheosys.focus",
+          "when": "activeWebviewPanelId == apotheosys.chatEditor",
+          "group": "more@1"
+        },
+        {
+          "command": "apotheosys.popOutChat",
+          "when": "activeWebviewPanelId == apotheosys.chatEditor",
           "group": "more@2"
+        },
+        {
+          "command": "apotheosys.accounts",
+          "when": "activeWebviewPanelId == apotheosys.chatEditor",
+          "group": "more@3"
+        },
+        {
+          "command": "apotheosys.settings",
+          "when": "activeWebviewPanelId == apotheosys.chatEditor",
+          "group": "more@4"
+        },
+        {
+          "command": "apotheosys.rules",
+          "when": "activeWebviewPanelId == apotheosys.chatEditor",
+          "group": "more@5"
+        },
+        {
+          "command": "apotheosys.restart",
+          "when": "activeWebviewPanelId == apotheosys.chatEditor",
+          "group": "more@6"
+        },
+        {
+          "command": "apotheosys.export",
+          "when": "activeWebviewPanelId == apotheosys.chatEditor",
+          "group": "more@7"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "apotheosys.inlineEdit",
+          "when": "editorHasSelection",
+          "group": "apotheosys@1"
+        },
+        {
+          "command": "apotheosys.explainSelection",
+          "when": "editorHasSelection",
+          "group": "apotheosys@2"
+        },
+        {
+          "command": "apotheosys.refactorSelection",
+          "when": "editorHasSelection",
+          "group": "apotheosys@3"
         }
       ]
     },
@@ -137,6 +316,15 @@
       {
         "command": "apotheosys.focus",
         "key": "ctrl+alt+g"
+      },
+      {
+        "command": "apotheosys.openInEditor",
+        "key": "ctrl+shift+alt+g"
+      },
+      {
+        "command": "apotheosys.inlineEdit",
+        "key": "ctrl+alt+k",
+        "when": "editorTextFocus"
       }
     ],
     "configuration": {
@@ -288,6 +476,52 @@
           },
           "default": [],
           "description": "IAs desligadas no Apotheosys (continuam logadas, mas não orquestram, não viram agente e não entram na reserva)."
+        },
+        "apotheosys.routing.smart": {
+          "type": "boolean",
+          "default": true,
+          "description": "Orienta o orquestrador a distribuir tarefas entre camadas de modelos rápidas, de construção e críticas."
+        },
+        "apotheosys.verify.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Pede ao orquestrador para rodar testes, checagem de tipos, lint ou build e revisar o diff antes de concluir."
+        },
+        "apotheosys.verify.maxCycles": {
+          "type": "number",
+          "default": 2,
+          "minimum": 1,
+          "maximum": 5,
+          "description": "Máximo de ciclos automáticos de correção quando uma verificação falha antes de reportar pronto."
+        },
+        "apotheosys.compact.auto": {
+          "type": "boolean",
+          "default": true,
+          "description": "Compacta a conversa sozinho quando você fica ausente e o contexto já está cheio."
+        },
+        "apotheosys.compact.idleMinutes": {
+          "type": "number",
+          "default": 10,
+          "minimum": 1,
+          "maximum": 240,
+          "description": "Minutos sem atividade no chat antes de compactar automaticamente."
+        },
+        "apotheosys.compact.threshold": {
+          "type": "number",
+          "default": 50,
+          "minimum": 10,
+          "maximum": 95,
+          "description": "Uso mínimo do contexto (em %) para a compactação automática acontecer."
+        },
+        "apotheosys.checkpoints.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Cria checkpoints leves antes de turnos que editam arquivos para permitir desfazer alterações do turno."
+        },
+        "apotheosys.orchestrator.singlePerProject": {
+          "type": "boolean",
+          "default": true,
+          "description": "Mantém um único orquestrador por projeto: cada aba ou janela aberta no mesmo projeto atua como um chat-agente que envia pedidos ao orquestrador único daquele projeto."
         }
       }
     },

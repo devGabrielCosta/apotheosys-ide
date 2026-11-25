@@ -3,24 +3,77 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
+const MAX_TAIL_BYTES = 256 * 1024;
+const MAX_SESSIONS = 30;
+const PROTOCOL_TAGS =
+  'system-reminder|command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat|ide_opened_file|ide_selection|user-prompt-submit-hook|fast_mode_info|task-notification|available-deferred-tools|system_instruction|SYSTEM_MESSAGE';
+const PROTOCOL_RE = new RegExp(`<(${PROTOCOL_TAGS})(?:\\s[^>]*)?>[\\s\\S]*?<\\/\\1>`, 'g');
+
 function claudeSlug(cwd) {
-  return String(cwd).replace(/[:\\/]/g, '-');
+  return String(cwd).replace(/[:\\/.\s]/g, '-');
+}
+
+function claudeSlugCandidates(cwd) {
+  const primary = claudeSlug(cwd);
+  const legacy = String(cwd).replace(/[:\\/]/g, '-');
+  return primary === legacy ? [primary] : [primary, legacy];
+}
+
+function redactSecrets(t) {
+  return String(t || '')
+    .replace(/(authorization\s*[:=]\s*)(?:bearer|basic|token)\s+[^\s,;'"`}\]]+/gi, '$1[segredo]')
+    .replace(/\b(bearer\s+)[A-Za-z0-9._~+/=-]{16,}\b/gi, '$1[segredo]')
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[segredo]')
+    .replace(/\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g, '[segredo]')
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, '[segredo]')
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[segredo]')
+    .replace(/\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g, '[segredo]')
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[segredo]')
+    .replace(/\b(?:glpat|npm|pypi)-[A-Za-z0-9_-]{16,}\b/g, '[segredo]')
+    .replace(/("?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token|senha)"?\s*[:=]\s*)(?:"[^"\r\n]{4,}"|'[^'\r\n]{4,}'|[^\s,;'"`}\]]{6,})/gi, '$1[segredo]');
 }
 
 function cleanText(t) {
-  return String(t || '')
-    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '')
-    .replace(/<pasted_content[\s\S]*?<\/pasted_content[^>]*>/g, '[colou um texto]')
-    .replace(/<[a-z-]+>[\s\S]*?<\/[a-z-]+>/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return redactSecrets(
+    String(t || '')
+      .replace(/<pasted_content[^>]*>[\s\S]*?<\/pasted_content[^>]*>/g, '[colou um texto]')
+      .replace(PROTOCOL_RE, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  );
+}
+
+function readTailUtf8(file, maxBytes) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    const st = fs.fstatSync(fd);
+    if (st.size <= maxBytes) return fs.readFileSync(fd, 'utf8');
+    const start = st.size - maxBytes;
+    const buf = Buffer.allocUnsafe(maxBytes);
+    let pos = 0;
+    while (pos < maxBytes) {
+      const n = fs.readSync(fd, buf, pos, maxBytes - pos, start + pos);
+      if (n <= 0) break;
+      pos += n;
+    }
+    const text = buf.toString('utf8', 0, pos);
+    const nl = text.indexOf('\n');
+    return nl >= 0 ? text.slice(nl + 1) : text;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
 }
 
 function userTextsFromJsonl(file) {
   const out = [];
   let lines = [];
   try {
-    lines = fs.readFileSync(file, 'utf8').split('\n');
+    lines = readTailUtf8(file, MAX_TAIL_BYTES).split('\n');
   } catch {
     return out;
   }
@@ -49,13 +102,15 @@ function userTextsFromJsonl(file) {
 
 function recentFiles(dir, limit) {
   try {
-    return fs
-      .readdirSync(dir)
-      .filter((f) => f.endsWith('.jsonl'))
-      .map((f) => {
-        const p = path.join(dir, f);
-        return { p, m: fs.statSync(p).mtimeMs };
-      })
+    const items = [];
+    for (const f of fs.readdirSync(dir)) {
+      if (!f.endsWith('.jsonl')) continue;
+      const p = path.join(dir, f);
+      try {
+        items.push({ p, m: fs.statSync(p).mtimeMs });
+      } catch {}
+    }
+    return items
       .sort((a, b) => b.m - a.m)
       .slice(0, limit)
       .map((x) => x.p);
@@ -67,17 +122,22 @@ function recentFiles(dir, limit) {
 function collectUsage({ cwd, sessionStore, maxChars }) {
   const max = maxChars || 14000;
   const base = path.join(os.homedir(), '.claude', 'projects');
-  const here = path.join(base, claudeSlug(cwd));
+  const hereDirs = new Set(claudeSlugCandidates(cwd).map((s) => path.join(base, s)));
   const project = [];
-  recentFiles(here, 6).forEach((f) => project.push(...userTextsFromJsonl(f)));
+  hereDirs.forEach((dir) => recentFiles(dir, 6).forEach((f) => project.push(...userTextsFromJsonl(f))));
   const others = [];
   let dirs = [];
   try {
-    dirs = fs
-      .readdirSync(base)
-      .map((d) => path.join(base, d))
-      .filter((d) => d !== here && fs.statSync(d).isDirectory())
-      .map((d) => ({ d, m: fs.statSync(d).mtimeMs }))
+    const raw = [];
+    for (const d of fs.readdirSync(base)) {
+      const full = path.join(base, d);
+      if (hereDirs.has(full)) continue;
+      try {
+        const st = fs.statSync(full);
+        if (st.isDirectory()) raw.push({ d: full, m: st.mtimeMs });
+      } catch {}
+    }
+    dirs = raw
       .sort((a, b) => b.m - a.m)
       .slice(0, 5)
       .map((x) => x.d);
@@ -86,12 +146,19 @@ function collectUsage({ cwd, sessionStore, maxChars }) {
   }
   dirs.forEach((d) => recentFiles(d, 2).forEach((f) => others.push(...userTextsFromJsonl(f).map((x) => ({ ...x, project: path.basename(d) })))));
   if (sessionStore) {
-    sessionStore.list().forEach((meta) => {
+    const metas = (sessionStore.list() || [])
+      .slice()
+      .sort((a, b) => (b.updated || 0) - (a.updated || 0))
+      .slice(0, MAX_SESSIONS);
+    metas.forEach((meta) => {
       const s = sessionStore.load(meta.id);
       if (!s) return;
       const same = String(s.cwd || '').toLowerCase() === String(cwd).toLowerCase();
       (s.events || []).forEach((e) => {
-        if (e.type === 'user' && e.text) (same ? project : others).push({ text: cleanText(e.text).slice(0, 400), ts: s.updated || 0 });
+        if (e.type === 'user' && e.text) {
+          const txt = cleanText(e.text);
+          if (txt.length >= 8) (same ? project : others).push({ text: txt.slice(0, 400), ts: s.updated || 0 });
+        }
       });
     });
   }
@@ -114,7 +181,7 @@ function collectUsage({ cwd, sessionStore, maxChars }) {
 }
 
 function suggestRulesPrompt({ usage, rules, memories }) {
-  const fmt = (list) => list.map((x) => `- ${x.text}`).join('\n') || '(nada)';
+  const fmt = (list) => list.map((x) => `- ${redactSecrets(x.text)}`).join('\n') || '(nada)';
   return `Você ajuda um usuário a montar as regras que os agentes de IA de programação dele devem seguir.
 
 Abaixo estão pedidos recentes que ele mesmo escreveu para as IAs. Procure PADRÕES: coisas que ele corrige ou repete, preferências de estilo e de escrita, ferramentas e fluxos que ele sempre usa, coisas que ele não quer que façam.
@@ -126,10 +193,10 @@ Pedidos em outros projetos:
 ${fmt(usage.others)}
 
 Memórias que já existem sobre ele:
-${(memories || []).map((m) => `- ${m}`).join('\n') || '(nenhuma)'}
+${(memories || []).map((m) => `- ${redactSecrets(m)}`).join('\n') || '(nenhuma)'}
 
 Regras que ele JÁ TEM (não repita nem reescreva estas):
-${(rules || []).map((r) => `- ${r}`).join('\n') || '(nenhuma)'}
+${(rules || []).map((r) => `- ${redactSecrets(r)}`).join('\n') || '(nenhuma)'}
 
 Sugira de 3 a 6 regras NOVAS, claras, no imperativo, em português do Brasil, sem travessão. Só sugira o que tiver apoio real nos pedidos acima.
 Use escopo "projeto" quando o padrão for específico deste projeto e "global" quando aparecer em qualquer projeto ou for preferência pessoal.
@@ -140,4 +207,4 @@ Responda SOMENTE com JSON:
 {"sugestoes": [{"regra": "...", "categoria": "...", "escopo": "projeto|global", "motivo": "..."}]}`;
 }
 
-module.exports = { collectUsage, suggestRulesPrompt, claudeSlug };
+module.exports = { collectUsage, suggestRulesPrompt, claudeSlug, redactSecrets, cleanText };

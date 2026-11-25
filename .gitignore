@@ -1,2 +1,12 @@
 *.vsix
 node_modules/
+.vscode-test/
+.apotheosys/
+.claude/
+.env
+.env.*
+ide/vscode/
+ide/dist/
+ide/VSCode-*/
+ide/ApotheosysIDE.exe
+ide/*.log

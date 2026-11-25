@@ -75,7 +75,7 @@ function normalize(s) {
   return String(s || '')
     .toLowerCase()
     .normalize('NFD')
-    .replace(/[̀-ͯ]/g, '');
+    .replace(/[\u0300-\u036f]/g, '');
 }
 
 function tokens(s) {
@@ -404,7 +404,7 @@ function unquote(v) {
 }
 
 function parseFrontmatter(text) {
-  const m = String(text).match(/^﻿?---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+  const m = String(text).match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
   if (!m) return { meta: {}, body: text };
   const meta = {};
   const lines = m[1].split(/\r?\n/);
@@ -503,7 +503,9 @@ class SkillsStore {
     }
     if (!String(body || '').trim()) throw new Error('a skill precisa de instruções');
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(file, this.render({ slug, description, body, author }));
+    const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmp, this.render({ slug, description, body, author }));
+    fs.renameSync(tmp, file);
     return slug;
   }
 

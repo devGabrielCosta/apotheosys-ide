@@ -1,0 +1,159 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const proc = require('../lib/proc');
+const gitData = require('../git-graph-data');
+
+async function runGit(cwd, args) {
+  const r = await proc.run('git', args, {
+    cwd,
+    env: {
+      GIT_AUTHOR_NAME: 'Teste Apotheosys',
+      GIT_AUTHOR_EMAIL: 'teste@apotheosys.local',
+      GIT_COMMITTER_NAME: 'Teste Apotheosys',
+      GIT_COMMITTER_EMAIL: 'teste@apotheosys.local',
+    },
+  });
+  assert.equal(r.code, 0, `git ${args.join(' ')} falhou: ${r.err || r.out}`);
+  return r.out.trim();
+}
+
+async function createTempRepo() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'apo-gitgraph-'));
+  await runGit(dir, ['init', '-b', 'main']);
+  await runGit(dir, ['config', 'user.name', 'Teste Apotheosys']);
+  await runGit(dir, ['config', 'user.email', 'teste@apotheosys.local']);
+  fs.writeFileSync(path.join(dir, 'README.md'), '# Repo de teste\n', 'utf8');
+  await runGit(dir, ['add', 'README.md']);
+  await runGit(dir, ['commit', '-m', 'chore: commit inicial']);
+  return dir;
+}
+
+test('validadores bloqueiam flag injection e path traversal', () => {
+  assert.equal(gitData.isValidBranchName('feature/git-graph'), true);
+  assert.equal(gitData.isValidBranchName('-exec=evil'), false);
+  assert.equal(gitData.isValidBranchName('a..b'), false);
+  assert.equal(gitData.isValidRef('origin/main'), true);
+  assert.equal(gitData.isValidRef('--upload-pack=calc'), false);
+  assert.equal(gitData.isValidHash('a1b2c3d'), true);
+  assert.equal(gitData.isValidHash('--all'), false);
+  assert.equal(gitData.isInsideRoot('/tmp/repo', 'src/index.js'), true);
+  assert.equal(gitData.isInsideRoot('/tmp/repo', '../fora.txt'), false);
+});
+
+test('computeGraphLayout gera raias, curvas de merge e mantem continuidade', () => {
+  const commits = [
+    { hash: 'UNCOMMITTED', parents: ['m1'], isUncommitted: true },
+    { hash: 'm1', parents: ['c2', 'f1'], isMerge: true },
+    { hash: 'f1', parents: ['c1'] },
+    { hash: 'c2', parents: ['c1'] },
+    { hash: 'c1', parents: [] },
+  ];
+  const { rows, maxCols } = gitData.computeGraphLayout(commits);
+  assert.equal(rows.length, 5);
+  assert.ok(maxCols >= 2);
+  assert.equal(rows[0].graph.col, 0);
+  assert.equal(rows[0].graph.outgoing[0].dashed, true);
+  assert.equal(rows[1].graph.outgoing.length, 2);
+  const f1Row = rows.find((r) => r.hash === 'f1');
+  const c2Row = rows.find((r) => r.hash === 'c2');
+  assert.notEqual(f1Row.graph.col, c2Row.graph.col);
+  const c1Row = rows.find((r) => r.hash === 'c1');
+  assert.equal(c1Row.graph.incoming.length, 1);
+});
+
+test('getGraphData, detalhes, comparacao e acoes git funcionam em repositorio real', async () => {
+  const dir = await createTempRepo();
+  try {
+    await gitData.createBranch(dir, 'feat/demo', '', true);
+    fs.writeFileSync(path.join(dir, 'app.js'), 'console.log("v1");\n', 'utf8');
+    await gitData.stageFile(dir, 'app.js');
+    await gitData.createCommit(dir, 'feat: adicionar app.js');
+
+    await gitData.checkoutRef(dir, 'main');
+    fs.writeFileSync(path.join(dir, 'notes.txt'), 'anotacao\n', 'utf8');
+    await gitData.stageFile(dir, 'notes.txt');
+    await gitData.createCommit(dir, 'docs: adicionar notas');
+
+    await gitData.mergeRef(dir, 'feat/demo', true);
+    await gitData.createTag(dir, 'v0.1.0', '', 'primeira tag');
+
+    fs.writeFileSync(path.join(dir, 'notes.txt'), 'anotacao alterada\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'novo.txt'), 'pendente\n', 'utf8');
+
+    const repos = await gitData.discoverRepos([dir]);
+    assert.equal(repos.length, 1);
+
+    const graph = await gitData.getGraphData(dir, { limit: 50 });
+    assert.equal(graph.status.branch, 'main');
+    assert.equal(graph.status.totalChanges, 2);
+    assert.equal(graph.commits[0].isUncommitted, true);
+    assert.ok(graph.branches.some((b) => b.name === 'main' && b.isHead));
+    assert.ok(graph.branches.some((b) => b.name === 'feat/demo'));
+    assert.ok(graph.tags.some((t) => t.name === 'v0.1.0'));
+    assert.ok(graph.maxCols >= 2);
+
+    const uncDetails = await gitData.getCommitDetails(dir, gitData.UNCOMMITTED_HASH);
+    assert.equal(uncDetails.isUncommitted, true);
+    assert.equal(uncDetails.unstaged.length, 1);
+    assert.equal(uncDetails.untracked.length, 1);
+
+    const mergeCommit = graph.commits.find((c) => c.isMerge);
+    assert.ok(mergeCommit, 'commit de merge deve aparecer no grafo');
+    const mergeDet = await gitData.getCommitDetails(dir, mergeCommit.hash);
+    assert.ok(mergeDet.files.some((f) => f.path === 'app.js'));
+
+    const firstCommit = graph.commits[graph.commits.length - 1];
+    const cmp = await gitData.compareCommits(dir, firstCommit.hash, mergeCommit.hash);
+    assert.equal(cmp.isCompare, true);
+    assert.ok(cmp.files.some((f) => f.path === 'app.js'));
+    assert.ok(cmp.files.some((f) => f.path === 'notes.txt'));
+
+    const content = await gitData.getFileAtCommit(dir, mergeCommit.hash, 'app.js');
+    assert.equal(content.trim(), 'console.log("v1");');
+
+    await gitData.stashCreate(dir, 'wip teste', true);
+    const afterStash = await gitData.getGraphData(dir, { limit: 50, showStashes: true });
+    assert.equal(afterStash.status.totalChanges, 0);
+    assert.equal(afterStash.stashes.length, 1);
+    assert.ok(afterStash.commits.some((c) => c.isStash));
+
+    await gitData.stashAction(dir, 'pop', 'stash@{0}');
+    await gitData.discardFile(dir, 'notes.txt', false);
+    await gitData.discardFile(dir, 'novo.txt', true);
+    const cleanGraph = await gitData.getGraphData(dir, { limit: 50 });
+    assert.equal(cleanGraph.status.totalChanges, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('discoverRepos acha repositorios aninhados e repoForFile escolhe o mais interno', async () => {
+  const outer = await createTempRepo();
+  try {
+    const innerDir = path.join(outer, 'packages', 'api');
+    fs.mkdirSync(innerDir, { recursive: true });
+    await runGit(innerDir, ['init', '-b', 'dev']);
+    fs.writeFileSync(path.join(innerDir, 'index.js'), 'module.exports = 1;\n', 'utf8');
+    fs.mkdirSync(path.join(outer, 'node_modules', 'lib'), { recursive: true });
+    await runGit(path.join(outer, 'node_modules', 'lib'), ['init', '-b', 'main']);
+
+    const repos = await gitData.discoverRepos([outer]);
+    assert.equal(repos.length, 2);
+    assert.equal(path.resolve(repos[0].path).toLowerCase(), path.resolve(outer).toLowerCase());
+    const inner = repos.find((r) => r.rel.endsWith('packages/api'));
+    assert.ok(inner, 'repo interno deve aparecer');
+    assert.equal(inner.branch, 'dev');
+    assert.equal(inner.changes, 1);
+
+    const picked = gitData.repoForFile(repos, path.join(innerDir, 'index.js'));
+    assert.equal(picked && picked.path, inner.path);
+    const top = gitData.repoForFile(repos, path.join(outer, 'README.md'));
+    assert.equal(top && top.path, repos[0].path);
+  } finally {
+    fs.rmSync(outer, { recursive: true, force: true });
+  }
+});

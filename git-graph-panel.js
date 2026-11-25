@@ -1,0 +1,709 @@
+'use strict';
+const vscode = require('vscode');
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+const gitData = require('./git-graph-data');
+const { quickAI } = require('./ai-quick');
+
+const GIT_CONTENT_SCHEME = 'apotheosys-git';
+const PANEL_VIEW_TYPE = 'apotheosys.gitGraph';
+
+function buildCommitMessagePrompt(diffText, branch) {
+  return `Gere uma mensagem de commit clara, concisa e em português do Brasil para as alterações abaixo.
+
+Branch atual: ${branch || 'desconhecida'}
+
+Diff das alterações:
+\`\`\`diff
+${String(diffText || '').slice(0, 12000)}
+\`\`\`
+
+Regras:
+- Use formato direto no imperativo (ex: "feat: adicionar filtro de busca no grafo" ou "fix: corrigir validação de hash").
+- Primeira linha com no máximo 72 caracteres.
+- Nunca use travessão.
+
+Responda SOMENTE com JSON válido:
+{"mensagem": "primeira linha do commit"}`;
+}
+
+class GitContentProvider {
+  constructor() {
+    this._onDidChange = new vscode.EventEmitter();
+    this.onDidChange = this._onDidChange.event;
+  }
+
+  async provideTextDocumentContent(uri) {
+    try {
+      const params = new URLSearchParams(uri.query);
+      const repo = params.get('repo') || '';
+      const ref = params.get('ref') || '';
+      const file = params.get('file') || '';
+      if (!repo || !ref || !file) return '';
+      return await gitData.getFileAtCommit(repo, ref, file);
+    } catch {
+      return '';
+    }
+  }
+
+  dispose() {
+    this._onDidChange.dispose();
+  }
+}
+
+function makeGitUri(repo, ref, filePath) {
+  const clean = String(filePath || '').replace(/\\/g, '/');
+  const query = new URLSearchParams({ repo, ref, file: clean }).toString();
+  return vscode.Uri.from({
+    scheme: GIT_CONTENT_SCHEME,
+    path: '/' + clean,
+    query,
+  });
+}
+
+class GitGraphPanel {
+  constructor(provider) {
+    this.p = provider;
+    this.panel = null;
+    this.currentRepo = '';
+    this.repos = [];
+    this.reposAt = 0;
+    this.reposScan = null;
+    this.filters = {
+      branch: '__ALL__',
+      search: '',
+      showRemotes: true,
+      showStashes: true,
+      firstParent: false,
+      fileFilter: '',
+      limit: 150,
+    };
+    this.watchers = [];
+    this.refreshTimer = null;
+    this.loading = false;
+  }
+
+  workspacePaths() {
+    const folders = vscode.workspace.workspaceFolders || [];
+    return folders.map((f) => f.uri && f.uri.fsPath).filter(Boolean);
+  }
+
+  show() {
+    if (this.panel) {
+      this.panel.reveal(vscode.ViewColumn.Active);
+      const byFile = gitData.repoForFile(this.repos, this.activeFilePath());
+      if (byFile && byFile.path !== this.currentRepo) {
+        this.currentRepo = byFile.path;
+        this.filters.branch = '__ALL__';
+        this.filters.limit = 150;
+        this.watchRepo(this.currentRepo);
+      }
+      this.refresh();
+      return;
+    }
+    const media = vscode.Uri.joinPath(this.p.context.extensionUri, 'media');
+    this.panel = vscode.window.createWebviewPanel(PANEL_VIEW_TYPE, 'Git Graph · Apotheosys', vscode.ViewColumn.Active, {
+      enableScripts: true,
+      retainContextWhenHidden: true,
+      localResourceRoots: [media],
+    });
+    this.panel.iconPath = vscode.Uri.joinPath(media, 'logo.png');
+    this.panel.webview.html = this.html(this.panel.webview, media);
+    this.panel.webview.onDidReceiveMessage((m) =>
+      this.onMessage(m).catch((e) => this.post({ type: 'toast', ok: false, message: e && e.message ? e.message : String(e) }))
+    );
+    this.panel.onDidDispose(() => {
+      this.clearWatchers();
+      if (this.refreshTimer) clearTimeout(this.refreshTimer);
+      this.refreshTimer = null;
+      this.panel = null;
+    });
+  }
+
+  post(msg) {
+    if (this.panel) this.panel.webview.postMessage(msg);
+  }
+
+  clearWatchers() {
+    for (const w of this.watchers) {
+      try {
+        w.dispose();
+      } catch {}
+    }
+    this.watchers = [];
+  }
+
+  watchRepo(repoPath) {
+    this.clearWatchers();
+    if (!repoPath || !fs.existsSync(repoPath)) return;
+    const trigger = () => {
+      if (this.refreshTimer) clearTimeout(this.refreshTimer);
+      this.refreshTimer = setTimeout(() => {
+        this.refreshTimer = null;
+        this.refresh(true);
+      }, 450);
+    };
+    try {
+      const gitPattern = new vscode.RelativePattern(repoPath, '.git/{HEAD,index,FETCH_HEAD,MERGE_HEAD,ORIG_HEAD,packed-refs,refs/**,logs/HEAD}');
+      const gitWatcher = vscode.workspace.createFileSystemWatcher(gitPattern);
+      gitWatcher.onDidChange(trigger);
+      gitWatcher.onDidCreate(trigger);
+      gitWatcher.onDidDelete(trigger);
+      this.watchers.push(gitWatcher);
+    } catch {}
+  }
+
+  activeFilePath() {
+    const ed = vscode.window.activeTextEditor || (this.p && this.p.lastEditor);
+    return ed && ed.document && ed.document.uri.scheme === 'file' ? ed.document.uri.fsPath : '';
+  }
+
+  async ensureRepos(force) {
+    const fresh = this.reposAt && Date.now() - this.reposAt < 60000;
+    if (force || !fresh || !this.repos.length) {
+      if (!this.reposScan) {
+        this.reposScan = gitData.discoverRepos(this.workspacePaths()).finally(() => {
+          this.reposScan = null;
+        });
+      }
+      this.repos = await this.reposScan;
+      this.reposAt = Date.now();
+    }
+    if (!this.currentRepo || !this.repos.some((r) => r.path === this.currentRepo)) {
+      const byFile = gitData.repoForFile(this.repos, this.activeFilePath());
+      this.currentRepo = byFile ? byFile.path : this.repos.length ? this.repos[0].path : '';
+      if (this.currentRepo) this.watchRepo(this.currentRepo);
+    }
+    return this.repos;
+  }
+
+  async refresh(silent, force) {
+    if (!this.panel) return;
+    if (!silent) this.post({ type: 'loading', loading: true });
+    try {
+      await this.ensureRepos(force);
+      if (!this.currentRepo) {
+        this.post({ type: 'empty', message: 'Nenhum repositório Git encontrado na pasta aberta.' });
+        return;
+      }
+      const data = await gitData.getGraphData(this.currentRepo, this.filters);
+      this.post({
+        type: 'graphData',
+        repos: this.repos,
+        filters: this.filters,
+        data,
+      });
+    } catch (e) {
+      this.post({ type: 'toast', ok: false, message: e && e.message ? e.message : String(e) });
+    } finally {
+      if (!silent) this.post({ type: 'loading', loading: false });
+    }
+  }
+
+  async openFileDiff(repo, file, leftRef, rightRef, title) {
+    const leftUri = leftRef === 'WORKTREE'
+      ? vscode.Uri.file(path.resolve(repo, file.oldPath || file.path))
+      : makeGitUri(repo, leftRef, file.oldPath || file.path);
+    const rightUri = rightRef === 'WORKTREE'
+      ? vscode.Uri.file(path.resolve(repo, file.path))
+      : makeGitUri(repo, rightRef, file.path);
+    await vscode.commands.executeCommand('vscode.diff', leftUri, rightUri, title || path.basename(file.path));
+  }
+
+  async sendToChat(promptText, label) {
+    const target = this.p && typeof this.p.activeChat === 'function' ? this.p.activeChat() : this.p;
+    if (!target || typeof target.prompt !== 'function') {
+      vscode.window.showWarningMessage('O chat do Apotheosys não está disponível agora.');
+      return;
+    }
+    if (typeof target.focusChatSurface === 'function') {
+      await target.focusChatSurface();
+    }
+    if (!target.busy && typeof target.post === 'function') {
+      target.post({ type: 'userBubble', text: promptText, attachments: [], label: label || null });
+    }
+    await target.prompt(promptText, false, label || null, []);
+  }
+
+  async onMessage(m) {
+    if (!m || !m.type) return;
+    const repo = this.currentRepo;
+
+    switch (m.type) {
+      case 'ready':
+        await this.refresh();
+        return;
+
+      case 'refresh':
+        await this.refresh(false, true);
+        return;
+
+      case 'selectRepo':
+        if (m.repo && this.repos.some((r) => r.path === m.repo)) {
+          this.currentRepo = m.repo;
+          this.filters.branch = '__ALL__';
+          this.filters.limit = 150;
+          this.watchRepo(this.currentRepo);
+          await this.refresh();
+        }
+        return;
+
+      case 'setFilters':
+        this.filters = {
+          ...this.filters,
+          ...(m.filters || {}),
+          limit: Math.max(50, Math.min(1000, Number((m.filters && m.filters.limit) || this.filters.limit) || 150)),
+        };
+        await this.refresh();
+        return;
+
+      case 'loadMore':
+        this.filters.limit = Math.min(1000, (this.filters.limit || 150) + 150);
+        await this.refresh();
+        return;
+
+      case 'commitDetails': {
+        if (!repo) return;
+        const details = await gitData.getCommitDetails(repo, String(m.hash || ''));
+        this.post({ type: 'commitDetails', details });
+        return;
+      }
+
+      case 'compareCommits': {
+        if (!repo) return;
+        const diff = await gitData.compareCommits(repo, String(m.fromHash || ''), String(m.toHash || ''));
+        this.post({ type: 'compareDetails', details: diff });
+        return;
+      }
+
+      case 'openDiff': {
+        if (!repo || !m.file) return;
+        const f = m.file;
+        if (m.mode === 'uncommitted') {
+          if (f.area === 'untracked') {
+            await vscode.window.showTextDocument(vscode.Uri.file(path.resolve(repo, f.path)));
+            return;
+          }
+          if (f.area === 'staged') {
+            const leftRef = m.headHash ? m.headHash : 'EMPTY';
+            await this.openFileDiff(repo, f, leftRef, 'INDEX', `${path.basename(f.path)} (Staged)`);
+            return;
+          }
+          const leftRef = m.hasStaged ? 'INDEX' : m.headHash || 'EMPTY';
+          await this.openFileDiff(repo, f, leftRef, 'WORKTREE', `${path.basename(f.path)} (Alterado)`);
+          return;
+        }
+        if (m.mode === 'compare') {
+          const leftRef = f.status === 'A' ? 'EMPTY' : String(m.fromHash || '');
+          const rightRef = f.status === 'D' ? 'EMPTY' : String(m.toHash || '');
+          await this.openFileDiff(repo, f, leftRef, rightRef, `${path.basename(f.path)} (${String(m.fromHash || '').slice(0, 7)} .. ${String(m.toHash || '').slice(0, 7)})`);
+          return;
+        }
+        const commitHash = String(m.hash || '');
+        const parentHash = m.parentHash ? String(m.parentHash) : 'EMPTY';
+        const leftRef = f.status === 'A' ? 'EMPTY' : parentHash;
+        const rightRef = f.status === 'D' ? 'EMPTY' : commitHash;
+        await this.openFileDiff(repo, f, leftRef, rightRef, `${path.basename(f.path)} (${commitHash.slice(0, 7)})`);
+        return;
+      }
+
+      case 'openFile': {
+        if (!repo || !m.filePath) return;
+        const full = path.resolve(repo, m.filePath);
+        if (gitData.isInsideRoot(repo, m.filePath) && fs.existsSync(full)) {
+          await vscode.window.showTextDocument(vscode.Uri.file(full));
+        }
+        return;
+      }
+
+      case 'copy':
+        if (m.text) {
+          await vscode.env.clipboard.writeText(String(m.text));
+          this.post({ type: 'toast', ok: true, message: m.label || 'Copiado para a área de transferência.' });
+        }
+        return;
+
+      case 'checkout': {
+        if (!repo) return;
+        await gitData.checkoutRef(repo, String(m.ref || ''));
+        this.post({ type: 'toast', ok: true, message: `Checkout concluído em ${m.ref}.` });
+        await this.refresh();
+        return;
+      }
+
+      case 'createBranch': {
+        if (!repo) return;
+        const name = m.name || (await vscode.window.showInputBox({ prompt: 'Nome da nova branch', placeHolder: 'feature/minha-branch' }));
+        if (!name) return;
+        await gitData.createBranch(repo, name, m.startPoint || '', m.checkout !== false);
+        this.post({ type: 'toast', ok: true, message: `Branch "${name}" criada.` });
+        await this.refresh();
+        return;
+      }
+
+      case 'renameBranch': {
+        if (!repo || !m.oldName) return;
+        const newName = await vscode.window.showInputBox({ prompt: `Renomear branch "${m.oldName}"`, value: m.oldName });
+        if (!newName || newName === m.oldName) return;
+        await gitData.renameBranch(repo, m.oldName, newName);
+        this.post({ type: 'toast', ok: true, message: `Branch renomeada para "${newName}".` });
+        await this.refresh();
+        return;
+      }
+
+      case 'deleteBranch': {
+        if (!repo || !m.name) return;
+        const choice = await vscode.window.showWarningMessage(
+          `Excluir a branch "${m.name}"?`,
+          { modal: true },
+          'Excluir',
+          'Forçar exclusão (-D)'
+        );
+        if (!choice) return;
+        await gitData.deleteBranch(repo, m.name, choice === 'Forçar exclusão (-D)');
+        this.post({ type: 'toast', ok: true, message: `Branch "${m.name}" excluída.` });
+        await this.refresh();
+        return;
+      }
+
+      case 'merge': {
+        if (!repo || !m.ref) return;
+        const choice = await vscode.window.showWarningMessage(
+          `Fazer merge de "${m.ref}" na branch atual?`,
+          { modal: true },
+          'Merge',
+          'Merge sem fast-forward (--no-ff)'
+        );
+        if (!choice) return;
+        await gitData.mergeRef(repo, m.ref, choice.includes('--no-ff'));
+        this.post({ type: 'toast', ok: true, message: `Merge de "${m.ref}" concluído.` });
+        await this.refresh();
+        return;
+      }
+
+      case 'rebase': {
+        if (!repo || !m.ref) return;
+        const ok = await vscode.window.showWarningMessage(`Fazer rebase da branch atual sobre "${m.ref}"?`, { modal: true }, 'Rebase');
+        if (!ok) return;
+        await gitData.rebaseRef(repo, m.ref);
+        this.post({ type: 'toast', ok: true, message: `Rebase sobre "${m.ref}" concluído.` });
+        await this.refresh();
+        return;
+      }
+
+      case 'cherryPick': {
+        if (!repo || !m.hash) return;
+        const ok = await vscode.window.showWarningMessage(`Aplicar cherry-pick do commit ${String(m.hash).slice(0, 7)} na branch atual?`, { modal: true }, 'Cherry-pick');
+        if (!ok) return;
+        await gitData.cherryPick(repo, m.hash);
+        this.post({ type: 'toast', ok: true, message: `Cherry-pick de ${String(m.hash).slice(0, 7)} concluído.` });
+        await this.refresh();
+        return;
+      }
+
+      case 'revert': {
+        if (!repo || !m.hash) return;
+        const ok = await vscode.window.showWarningMessage(`Reverter o commit ${String(m.hash).slice(0, 7)} criando um novo commit?`, { modal: true }, 'Reverter');
+        if (!ok) return;
+        await gitData.revertCommit(repo, m.hash);
+        this.post({ type: 'toast', ok: true, message: `Commit ${String(m.hash).slice(0, 7)} revertido.` });
+        await this.refresh();
+        return;
+      }
+
+      case 'reset': {
+        if (!repo || !m.hash) return;
+        const mode = await vscode.window.showQuickPick(
+          [
+            { label: 'soft', description: 'Mantém alterações preparadas (staged)' },
+            { label: 'mixed', description: 'Mantém alterações no diretório de trabalho (padrão)' },
+            { label: 'hard', description: 'DESCARTA todas as alterações locais desde esse commit' },
+          ],
+          { placeHolder: `Reset da branch atual para ${String(m.hash).slice(0, 7)}` }
+        );
+        if (!mode) return;
+        if (mode.label === 'hard') {
+          const confirm = await vscode.window.showWarningMessage(
+            `Reset --hard para ${String(m.hash).slice(0, 7)} vai apagar mudanças não salvas permanentemente. Continuar?`,
+            { modal: true },
+            'Sim, reset --hard'
+          );
+          if (!confirm) return;
+        }
+        await gitData.resetTo(repo, m.hash, mode.label);
+        this.post({ type: 'toast', ok: true, message: `Reset --${mode.label} para ${String(m.hash).slice(0, 7)} concluído.` });
+        await this.refresh();
+        return;
+      }
+
+      case 'createTag': {
+        if (!repo) return;
+        const name = await vscode.window.showInputBox({ prompt: 'Nome da tag', placeHolder: 'v1.0.0' });
+        if (!name) return;
+        const msg = await vscode.window.showInputBox({ prompt: 'Mensagem da tag (opcional, deixe vazio para tag leve)' });
+        await gitData.createTag(repo, name, m.hash || '', msg || '');
+        this.post({ type: 'toast', ok: true, message: `Tag "${name}" criada.` });
+        await this.refresh();
+        return;
+      }
+
+      case 'deleteTag': {
+        if (!repo || !m.name) return;
+        const ok = await vscode.window.showWarningMessage(`Excluir a tag "${m.name}"?`, { modal: true }, 'Excluir');
+        if (!ok) return;
+        await gitData.deleteTag(repo, m.name);
+        this.post({ type: 'toast', ok: true, message: `Tag "${m.name}" excluída.` });
+        await this.refresh();
+        return;
+      }
+
+      case 'fetch':
+        if (!repo) return;
+        this.post({ type: 'busy', key: 'fetch', on: true });
+        try {
+          await gitData.fetchRemote(repo, true);
+          this.post({ type: 'toast', ok: true, message: 'Fetch concluído.' });
+          await this.refresh();
+        } finally {
+          this.post({ type: 'busy', key: 'fetch', on: false });
+        }
+        return;
+
+      case 'pull':
+        if (!repo) return;
+        this.post({ type: 'busy', key: 'pull', on: true });
+        try {
+          await gitData.pullRemote(repo, !!m.rebase);
+          this.post({ type: 'toast', ok: true, message: 'Pull concluído.' });
+          await this.refresh();
+        } finally {
+          this.post({ type: 'busy', key: 'pull', on: false });
+        }
+        return;
+
+      case 'push': {
+        if (!repo) return;
+        const confirm = await vscode.window.showWarningMessage('Enviar commits da branch atual para o remoto (git push)?', { modal: true }, 'Enviar (Push)');
+        if (!confirm) return;
+        this.post({ type: 'busy', key: 'push', on: true });
+        try {
+          await gitData.pushRemote(repo, !!m.setUpstream);
+          this.post({ type: 'toast', ok: true, message: 'Push concluído.' });
+          await this.refresh();
+        } finally {
+          this.post({ type: 'busy', key: 'push', on: false });
+        }
+        return;
+      }
+
+      case 'stashCreate': {
+        if (!repo) return;
+        const msg = await vscode.window.showInputBox({ prompt: 'Mensagem do stash (opcional)' });
+        if (msg === undefined) return;
+        await gitData.stashCreate(repo, msg, true);
+        this.post({ type: 'toast', ok: true, message: 'Alterações guardadas no stash.' });
+        await this.refresh();
+        return;
+      }
+
+      case 'stashAction': {
+        if (!repo || !m.action || !m.ref) return;
+        if (m.action === 'drop') {
+          const ok = await vscode.window.showWarningMessage(`Descartar permanentemente ${m.ref}?`, { modal: true }, 'Descartar');
+          if (!ok) return;
+        }
+        await gitData.stashAction(repo, m.action, m.ref);
+        this.post({ type: 'toast', ok: true, message: `Stash ${m.action} em ${m.ref} concluído.` });
+        await this.refresh();
+        return;
+      }
+
+      case 'stageFile':
+        if (!repo || !m.filePath) return;
+        await gitData.stageFile(repo, m.filePath);
+        await this.refresh(true);
+        this.post({ type: 'commitDetails', details: await gitData.getCommitDetails(repo, gitData.UNCOMMITTED_HASH) });
+        return;
+
+      case 'unstageFile':
+        if (!repo || !m.filePath) return;
+        await gitData.unstageFile(repo, m.filePath);
+        await this.refresh(true);
+        this.post({ type: 'commitDetails', details: await gitData.getCommitDetails(repo, gitData.UNCOMMITTED_HASH) });
+        return;
+
+      case 'discardFile': {
+        if (!repo || !m.filePath) return;
+        const ok = await vscode.window.showWarningMessage(
+          `Descartar todas as alterações em "${m.filePath}"?`,
+          { modal: true },
+          'Descartar'
+        );
+        if (!ok) return;
+        await gitData.discardFile(repo, m.filePath, !!m.isUntracked);
+        await this.refresh(true);
+        this.post({ type: 'commitDetails', details: await gitData.getCommitDetails(repo, gitData.UNCOMMITTED_HASH) });
+        return;
+      }
+
+      case 'commit': {
+        if (!repo) return;
+        await gitData.createCommit(repo, String(m.message || ''));
+        this.post({ type: 'toast', ok: true, message: 'Commit criado com sucesso.' });
+        this.post({ type: 'commitCleared' });
+        await this.refresh();
+        return;
+      }
+
+      case 'aiCommitMessage': {
+        if (!repo) return;
+        this.post({ type: 'busy', key: 'aiMsg', on: true });
+        try {
+          const diff = await gitData.getCommitPatch(repo, gitData.UNCOMMITTED_HASH, 12000);
+          if (!diff.trim()) {
+            this.post({ type: 'toast', ok: false, message: 'Não há diff de texto para gerar mensagem.' });
+            return;
+          }
+          const exes = await this.p.quickAiExes();
+          const res = await quickAI(buildCommitMessagePrompt(diff, m.branch || ''), exes);
+          const text = res && (res.mensagem || res.message);
+          if (text) {
+            this.post({ type: 'aiCommitMessage', message: String(text).trim() });
+          } else {
+            this.post({ type: 'toast', ok: false, message: 'A IA não retornou uma sugestão agora.' });
+          }
+        } finally {
+          this.post({ type: 'busy', key: 'aiMsg', on: false });
+        }
+        return;
+      }
+
+      case 'aiExplainCommit': {
+        if (!repo || !m.hash) return;
+        const patch = await gitData.getCommitPatch(repo, m.hash, 14000);
+        const mode = m.mode === 'review' ? 'review' : 'explain';
+        const title = m.hash === gitData.UNCOMMITTED_HASH ? 'alterações pendentes' : `commit ${String(m.hash).slice(0, 7)}`;
+        const instruction =
+          mode === 'review'
+            ? `Revise o diff de ${title} abaixo procurando bugs, regressões, riscos de segurança e pontos de melhoria:`
+            : `Explique de forma clara e objetiva o que mudou em ${title}, qual o impacto nos arquivos e se há pontos de atenção:`;
+        const prompt = `${instruction}\n\n\`\`\`diff\n${patch}\n\`\`\``;
+        await this.sendToChat(prompt, mode === 'review' ? `Revisar ${title}` : `Explicar ${title}`);
+        return;
+      }
+    }
+  }
+
+  html(webview, media) {
+    const nonce = crypto.randomBytes(16).toString('base64');
+    const tokensCss = webview.asWebviewUri(vscode.Uri.joinPath(media, 'shared', 'tokens.css'));
+    const mainCss = webview.asWebviewUri(vscode.Uri.joinPath(media, 'main.css'));
+    const graphCss = webview.asWebviewUri(vscode.Uri.joinPath(media, 'git-graph.css'));
+    const utilsJs = webview.asWebviewUri(vscode.Uri.joinPath(media, 'shared', 'utils.js'));
+    const graphJs = webview.asWebviewUri(vscode.Uri.joinPath(media, 'git-graph.js'));
+    const csp = `default-src 'none'; style-src ${webview.cspSource}; font-src ${webview.cspSource}; img-src ${webview.cspSource} data:; script-src 'nonce-${nonce}';`;
+
+    return `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="${csp}">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="${tokensCss}">
+<link rel="stylesheet" href="${mainCss}">
+<link rel="stylesheet" href="${graphCss}">
+<title>Git Graph · Apotheosys</title>
+</head>
+<body class="gg-page">
+  <header class="gg-toolbar" role="toolbar" aria-label="Controles do Git Graph">
+    <div class="gg-group">
+      <select id="gg-repo" class="gg-select" aria-label="Repositório" hidden></select>
+      <select id="gg-branch" class="gg-select" aria-label="Filtrar branch"></select>
+      <div class="gg-search-wrap">
+        <input id="gg-search" class="gg-input" type="search" placeholder="Buscar commit, hash, autor... (/)" aria-label="Buscar commits">
+        <button id="gg-clear-search" class="gg-icon-btn" title="Limpar busca" hidden>&times;</button>
+      </div>
+    </div>
+    <div class="gg-group gg-toggles">
+      <button id="gg-t-remotes" class="gg-toggle on" title="Mostrar branches remotas">Remotes</button>
+      <button id="gg-t-stashes" class="gg-toggle on" title="Mostrar stashes no grafo">Stashes</button>
+      <button id="gg-t-first" class="gg-toggle" title="Mostrar somente primeira linha (--first-parent)">1ª linha</button>
+    </div>
+    <div class="gg-group gg-actions">
+      <button id="gg-btn-fetch" class="btn small" title="Buscar atualizações do remoto (git fetch)">Fetch</button>
+      <button id="gg-btn-pull" class="btn small" title="Baixar alterações (git pull)">Pull <span id="gg-behind" class="gg-badge" hidden></span></button>
+      <button id="gg-btn-push" class="btn small" title="Enviar commits (git push)">Push <span id="gg-ahead" class="gg-badge" hidden></span></button>
+      <button id="gg-btn-branch" class="btn small" title="Criar nova branch">+ Branch</button>
+      <button id="gg-btn-stash" class="btn small" title="Guardar alterações no stash">Stash</button>
+      <button id="gg-btn-refresh" class="btn small" title="Atualizar grafo (R)">Atualizar</button>
+    </div>
+  </header>
+
+  <div id="gg-compare-bar" class="gg-compare-bar" hidden>
+    <span id="gg-compare-label"></span>
+    <button id="gg-compare-clear" class="btn small">Sair da comparação</button>
+  </div>
+
+  <div id="gg-meta-bar" class="gg-meta-bar">
+    <span id="gg-head-info" class="gg-head-info"></span>
+    <span id="gg-stats-info" class="gg-stats-info"></span>
+  </div>
+
+  <main class="gg-workspace">
+    <section class="gg-list-pane" id="gg-list-pane">
+      <div class="gg-table-head">
+        <div class="gg-col-graph" id="gg-col-graph-head">Grafo</div>
+        <div class="gg-col-desc">Descrição</div>
+        <div class="gg-col-author">Autor</div>
+        <div class="gg-col-date">Data</div>
+        <div class="gg-col-hash">Hash</div>
+      </div>
+      <div id="gg-rows" class="gg-rows" role="listbox" tabindex="0" aria-label="Lista de commits"></div>
+      <div id="gg-load-more-wrap" class="gg-load-more" hidden>
+        <button id="gg-load-more" class="btn small">Carregar mais commits</button>
+      </div>
+      <div id="gg-empty" class="gg-empty" hidden></div>
+    </section>
+
+    <div id="gg-resizer" class="gg-resizer" hidden role="separator" aria-orientation="horizontal" tabindex="0"></div>
+
+    <aside id="gg-detail-pane" class="gg-detail-pane" hidden>
+      <div class="gg-detail-head">
+        <div id="gg-detail-title" class="gg-detail-title"></div>
+        <div class="gg-detail-head-actions">
+          <button id="gg-view-tree" class="gg-toggle on" title="Visualizar arquivos em árvore">Árvore</button>
+          <button id="gg-detail-close" class="gg-icon-btn" title="Fechar detalhes (Esc)">&times;</button>
+        </div>
+      </div>
+      <div id="gg-detail-body" class="gg-detail-body"></div>
+    </aside>
+  </main>
+
+  <div id="gg-ctx-menu" class="gg-ctx-menu" role="menu" hidden></div>
+  <div id="gg-toast" class="gg-toast" role="status" aria-live="polite" hidden></div>
+
+  <script nonce="${nonce}" src="${utilsJs}"></script>
+  <script nonce="${nonce}" src="${graphJs}"></script>
+</body>
+</html>`;
+  }
+
+  dispose() {
+    this.clearWatchers();
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    if (this.panel) {
+      try {
+        this.panel.dispose();
+      } catch {}
+      this.panel = null;
+    }
+  }
+}
+
+module.exports = {
+  GIT_CONTENT_SCHEME,
+  PANEL_VIEW_TYPE,
+  GitContentProvider,
+  GitGraphPanel,
+};

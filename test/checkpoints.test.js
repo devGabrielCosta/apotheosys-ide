@@ -1,0 +1,216 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const proc = require('../lib/proc');
+const { CheckpointStore } = require('../checkpoints');
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+async function git(cwd, args) {
+  const res = await proc.run('git', args, { cwd, timeoutMs: 10000 });
+  assert.equal(res.code, 0, `git ${args.join(' ')} falhou: ${res.err || res.out}`);
+  return res;
+}
+
+test('CheckpointStore sem git: capture, finalize e undo', async () => {
+  const storage = makeTempDir('apo-cp-store-');
+  const workDir = makeTempDir('apo-cp-plain-');
+  try {
+    const existing = path.join(workDir, 'existente.txt');
+    const toDelete = path.join(workDir, 'remover.txt');
+    const created = path.join(workDir, 'sub', 'novo.txt');
+
+    fs.writeFileSync(existing, 'conteudo original\n');
+    fs.writeFileSync(toDelete, 'vai sumir\n');
+
+    const store = new CheckpointStore(storage);
+    const cp = await store.capture(workDir, { label: 'sem-git' });
+    assert.equal(cp.isGit, false);
+
+    fs.writeFileSync(existing, 'conteudo editado\n');
+    fs.mkdirSync(path.dirname(created), { recursive: true });
+    fs.writeFileSync(created, 'arquivo criado\n');
+    fs.unlinkSync(toDelete);
+
+    const fin = await store.finalize(cp.id, workDir);
+    assert.equal(fin.ok, true);
+    assert.equal(fin.changedCount, 3);
+    const byPath = Object.fromEntries(fin.changes.map((c) => [c.path, c.action]));
+    assert.equal(byPath['existente.txt'], 'modified');
+    assert.equal(byPath['sub/novo.txt'], 'created');
+    assert.equal(byPath['remover.txt'], 'deleted');
+
+    const undone = await store.undo(cp.id, workDir);
+    assert.equal(undone.ok, true);
+    assert.deepEqual(undone.errors, []);
+    assert.equal(fs.readFileSync(existing, 'utf8'), 'conteudo original\n');
+    assert.equal(fs.readFileSync(toDelete, 'utf8'), 'vai sumir\n');
+    assert.equal(fs.existsSync(created), false);
+    assert.equal(fs.existsSync(path.dirname(created)), false);
+
+    const listed = store.list(workDir);
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].id, cp.id);
+    assert.equal(listed[0].finalized, true);
+    assert.equal(listed[0].changedCount, 3);
+    assert.ok(listed[0].undoneAt);
+  } finally {
+    fs.rmSync(storage, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('CheckpointStore com git: capture, finalize e undo', async () => {
+  const storage = makeTempDir('apo-cp-store-git-');
+  const repoDir = makeTempDir('apo-cp-repo-');
+  try {
+    await git(repoDir, ['init']);
+    await git(repoDir, ['config', 'core.autocrlf', 'false']);
+    await git(repoDir, ['config', 'user.name', 'Teste']);
+    await git(repoDir, ['config', 'user.email', 'teste@local']);
+
+    const existing = path.join(repoDir, 'app.js');
+    const toDelete = path.join(repoDir, 'obsoleto.js');
+    const created = path.join(repoDir, 'extra', 'novo.js');
+
+    fs.writeFileSync(existing, 'module.exports = 1;\n');
+    fs.writeFileSync(toDelete, 'module.exports = 2;\n');
+    await git(repoDir, ['add', '-A']);
+    await git(repoDir, ['commit', '-m', 'inicial']);
+
+    const store = new CheckpointStore(storage);
+    const cp = await store.capture(repoDir, { label: 'com-git' });
+    assert.equal(cp.isGit, true);
+
+    fs.writeFileSync(existing, 'module.exports = 99;\n');
+    fs.mkdirSync(path.dirname(created), { recursive: true });
+    fs.writeFileSync(created, 'module.exports = 3;\n');
+    fs.unlinkSync(toDelete);
+
+    const fin = await store.finalize(cp.id, repoDir);
+    assert.equal(fin.ok, true);
+    assert.equal(fin.changedCount, 3);
+    const byPath = Object.fromEntries(fin.changes.map((c) => [c.path, c.action]));
+    assert.equal(byPath['app.js'], 'modified');
+    assert.equal(byPath['extra/novo.js'], 'created');
+    assert.equal(byPath['obsoleto.js'], 'deleted');
+
+    const undone = await store.undo(cp.id, repoDir);
+    assert.equal(undone.ok, true);
+    assert.deepEqual(undone.errors, []);
+    assert.equal(fs.readFileSync(existing, 'utf8'), 'module.exports = 1;\n');
+    assert.equal(fs.readFileSync(toDelete, 'utf8'), 'module.exports = 2;\n');
+    assert.equal(fs.existsSync(created), false);
+    assert.equal(fs.existsSync(path.dirname(created)), false);
+  } finally {
+    fs.rmSync(storage, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('CheckpointStore com git preserva mais de 40 arquivos untracked pre-existentes no undo', async () => {
+  const storage = makeTempDir('apo-cp-store-unt-');
+  const repoDir = makeTempDir('apo-cp-repo-unt-');
+  try {
+    await git(repoDir, ['init']);
+    await git(repoDir, ['config', 'core.autocrlf', 'false']);
+    await git(repoDir, ['config', 'user.name', 'Teste']);
+    await git(repoDir, ['config', 'user.email', 'teste@local']);
+
+    const tracked = path.join(repoDir, 'app.js');
+    fs.writeFileSync(tracked, 'module.exports = "original";\n');
+    await git(repoDir, ['add', '-A']);
+    await git(repoDir, ['commit', '-m', 'inicial']);
+
+    const untrackedFiles = [];
+    for (let i = 0; i < 45; i++) {
+      const name = `untracked_${String(i).padStart(2, '0')}.txt`;
+      const full = path.join(repoDir, name);
+      const content = `arquivo do usuario ${i}\n`;
+      fs.writeFileSync(full, content);
+      untrackedFiles.push({ full, content });
+    }
+
+    const store = new CheckpointStore(storage);
+    const cp = await store.capture(repoDir, { label: 'muitos-untracked' });
+    assert.equal(cp.isGit, true);
+
+    fs.writeFileSync(tracked, 'module.exports = "editado";\n');
+
+    const fin = await store.finalize(cp.id, repoDir);
+    assert.equal(fin.ok, true);
+    assert.equal(fin.changedCount, 1);
+    assert.deepEqual(fin.changes, [{ path: 'app.js', action: 'modified' }]);
+
+    const undone = await store.undo(cp.id, repoDir);
+    assert.equal(undone.ok, true);
+    assert.deepEqual(undone.errors, []);
+    assert.equal(fs.readFileSync(tracked, 'utf8'), 'module.exports = "original";\n');
+
+    for (const item of untrackedFiles) {
+      assert.equal(fs.existsSync(item.full), true);
+      assert.equal(fs.readFileSync(item.full, 'utf8'), item.content);
+    }
+  } finally {
+    fs.rmSync(storage, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('CheckpointStore com git: rename com git mv e isolamento de prune entre workspaces', async () => {
+  const storage = makeTempDir('apo-cp-store-iso-');
+  const repoA = makeTempDir('apo-cp-repo-a-');
+  const workB = makeTempDir('apo-cp-work-b-');
+  try {
+    await git(repoA, ['init']);
+    await git(repoA, ['config', 'core.autocrlf', 'false']);
+    await git(repoA, ['config', 'user.name', 'Teste']);
+    await git(repoA, ['config', 'user.email', 'teste@local']);
+
+    const oldFile = path.join(repoA, 'antigo.js');
+    const newFile = path.join(repoA, 'renomeado.js');
+    fs.writeFileSync(oldFile, 'module.exports = 42;\n');
+    await git(repoA, ['add', '-A']);
+    await git(repoA, ['commit', '-m', 'inicial']);
+
+    const store = new CheckpointStore(storage);
+    const cpA = await store.capture(repoA, { label: 'rename' });
+    await git(repoA, ['mv', 'antigo.js', 'renomeado.js']);
+
+    const finA = await store.finalize(cpA.id, repoA);
+    assert.equal(finA.ok, true);
+    const byPath = Object.fromEntries(finA.changes.map((c) => [c.path, c.action]));
+    assert.equal(byPath['antigo.js'], 'deleted');
+    assert.equal(byPath['renomeado.js'], 'created');
+
+    fs.writeFileSync(path.join(workB, 'nota.txt'), 'base\n');
+    for (let i = 0; i < 18; i++) {
+      const cpB = await store.capture(workB, { label: `b-${i}` });
+      fs.writeFileSync(path.join(workB, 'nota.txt'), `versao ${i}\n`);
+      const finB = await store.finalize(cpB.id, workB);
+      assert.equal(finB.ok, true);
+    }
+
+    const listB = store.list(workB);
+    assert.equal(listB.length, 15);
+
+    const listA = store.list(repoA);
+    assert.equal(listA.length, 1);
+    assert.equal(listA[0].id, cpA.id);
+
+    const undoneA = await store.undo(cpA.id, repoA);
+    assert.equal(undoneA.ok, true);
+    assert.deepEqual(undoneA.errors, []);
+    assert.equal(fs.readFileSync(oldFile, 'utf8'), 'module.exports = 42;\n');
+    assert.equal(fs.existsSync(newFile), false);
+  } finally {
+    fs.rmSync(storage, { recursive: true, force: true });
+    fs.rmSync(repoA, { recursive: true, force: true });
+    fs.rmSync(workB, { recursive: true, force: true });
+  }
+});

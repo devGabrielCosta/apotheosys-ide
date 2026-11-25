@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.1.0
+
+- Aba **Ferramentas** nas configurações para gerenciar ferramentas personalizadas (Toolsmith) e servidores MCP: aprovar, ligar/desligar, abrir código e remover
+- Controles de **Automação e proteção** nas configurações: roteamento inteligente, verificação automática antes de entregar (com ciclos máximos de 1 a 5) e checkpoints de desfazer turno
+- Badge discreto de verificação automática diretamente no turno (`running`, `passed`, `failed`), com saída expansível
+- Feedback real no chip de aprendizado em 1 clique (`learningResult`) e criação automática da bolha do usuário para mensagens vindas da fila ou redirecionamento (`userBubble`)
+- Melhorias de acessibilidade e contraste: tokens `--vscode-*` calibrados para tema escuro, claro e alto contraste, foco visível em todos os campos, áreas clicáveis >= 22x22px, diálogos modais com `aria-expanded` e restauração de foco no `Escape`, sem controles interativos aninhados em Markdown ou nós estáticos do grafo
+- Melhorias de performance no DOM: cache de elementos por nó no grafo de fluxo, seleção por teclado no menu `/` e `@` sem reconstruir a lista, cache do corpo de ferramentas, preservação de grupos abertos na auditoria e busca com debounce e índices `O(1)` no gerenciador de regras
+- Proteção contra regras duplicadas e vazias no gerenciador de regras e abertura segura de conversas a partir da Central
+
+## 2.0.0
+
+- **Roteamento inteligente (Smart Routing):** orienta o orquestrador a distribuir tarefas entre camadas rápidas, de construção e críticas conforme a complexidade
+- **Mapa automático do repositório (Repo Map):** resumo estrutural do projeto injetado no contexto para reduzir buscas repetitivas
+- **Verificação automática antes de entregar:** incentiva testes, checagem de tipos, lint ou build com ciclos configuráveis de correção
+- **Checkpoints de desfazer turno:** captura o estado antes de edições e adiciona o botão "Desfazer turno" no rodapé do turno
+- **Worktrees isolados:** barra de gerenciamento de worktrees ativos para ver diff, aplicar na branch atual ou descartar
+- **Fila de mensagens e redirecionamento (Steer):** envie novas instruções enquanto o orquestrador trabalha, com opção de redirecionar o turno em andamento
+- **Auditoria de contexto e compactação:** chip `Ctx %` com detalhamento do orçamento de contexto, regras, memórias e skills injetadas no último turno e compactação em 1 clique
+- **Aprendizado em 1 clique:** detecta regras e preferências no seu pedido e oferece salvar direto como memória ou regra
+- **Streaming incremental de Markdown:** blocos fechados não são reconstruídos durante a geração, preservando seleção de texto e desempenho
+
 ## 1.2.0
 
 - Liga e desliga cada IA sem sair da conta (painel IAs e Central). Desligada, ela não orquestra, não vira agente, não entra na reserva nem no validador. Se for a que está orquestrando, a conversa passa para outra IA com o resumo

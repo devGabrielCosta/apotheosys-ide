@@ -1,0 +1,95 @@
+:root {
+  --fg: var(--vscode-foreground);
+  --muted: var(--vscode-descriptionForeground);
+  --border: var(--vscode-widget-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.25)));
+  --input-bg: var(--vscode-input-background);
+  --input-border: var(--vscode-input-border, var(--border));
+  --focus: var(--vscode-focusBorder);
+  --code-bg: var(--vscode-textCodeBlock-background, rgba(128, 128, 128, 0.12));
+  --soft: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.14));
+  --ok: var(--vscode-testing-iconPassed, #3fb950);
+  --bad: var(--vscode-errorForeground, #f85149);
+  --warn: var(--vscode-editorWarning-foreground, #cca700);
+  --run: var(--vscode-progressBar-background, #4f8cff);
+  --accent: var(--vscode-button-background, #6a6ee0);
+  --apo-cyan: var(--vscode-charts-blue, #4fc1ff);
+  --apo-blue: var(--vscode-textLink-foreground, #5ea1ff);
+  --apo-purple: var(--vscode-charts-purple, #c084fc);
+  --apo-green: var(--vscode-charts-green, #4ade80);
+  --radius: 8px;
+}
+
+body.vscode-light {
+  --soft: var(--vscode-toolbar-hoverBackground, rgba(0, 0, 0, 0.06));
+  --apo-cyan: var(--vscode-textLink-foreground, #005a9e);
+  --apo-blue: var(--vscode-textLink-activeForeground, #004e8c);
+  --apo-purple: var(--vscode-charts-purple, #6b21a8);
+  --apo-green: var(--vscode-testing-iconPassed, #15803d);
+}
+
+body.vscode-high-contrast {
+  --soft: var(--vscode-toolbar-hoverBackground, rgba(255, 255, 255, 0.12));
+  --apo-cyan: var(--vscode-textLink-foreground, #75beff);
+  --apo-blue: var(--vscode-textLink-activeForeground, #75beff);
+  --apo-purple: var(--vscode-charts-purple, #e5a3ff);
+  --apo-green: var(--vscode-testing-iconPassed, #89d185);
+}
+
+body.vscode-high-contrast-light {
+  --soft: var(--vscode-toolbar-hoverBackground, rgba(0, 0, 0, 0.08));
+  --apo-cyan: var(--vscode-textLink-foreground, #003e73);
+  --apo-blue: var(--vscode-textLink-activeForeground, #003e73);
+  --apo-purple: var(--vscode-charts-purple, #581c87);
+  --apo-green: var(--vscode-testing-iconPassed, #0f5132);
+}
+
+button:focus-visible,
+[role="switch"]:focus-visible,
+[role="button"]:focus-visible,
+[role="radio"]:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+a:focus-visible,
+summary:focus-visible,
+.seg-btn:focus-visible,
+.set-tab:focus-visible,
+.level:focus-visible,
+.pk-item:focus-visible,
+.sc:focus-visible,
+.conv:focus-visible,
+.tpl:focus-visible,
+.mv:focus-visible,
+.x:focus-visible,
+.linkbtn:focus-visible,
+.edot:focus-visible,
+.now:focus-visible,
+.r-text:focus-visible,
+.tool-head:focus-visible,
+.fnode:focus-visible,
+.turn-meta:focus-visible,
+.slash-item:focus-visible {
+  outline: 1.5px solid var(--vscode-focusBorder, var(--focus));
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .spin,
+  .dots::after,
+  .st-in_progress .dot,
+  .dot.pulse,
+  .fnode.st-running .fn-dot,
+  .edge.flowing,
+  .acct-dot.st-checking {
+    animation: none !important;
+  }
+}

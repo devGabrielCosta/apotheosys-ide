@@ -1,0 +1,817 @@
+body.gg-page {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: var(--vscode-editor-background);
+  color: var(--fg);
+  font-family: var(--vscode-font-family);
+  font-size: var(--vscode-font-size, 13px);
+}
+
+.gg-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+  flex-shrink: 0;
+}
+
+.gg-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.gg-select,
+.gg-input {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--input-border);
+  background: var(--input-bg);
+  color: var(--vscode-input-foreground, var(--fg));
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+}
+
+.gg-select:focus,
+.gg-input:focus {
+  border-color: var(--focus);
+}
+
+.gg-select {
+  max-width: 210px;
+}
+
+.gg-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.gg-input {
+  width: 220px;
+  padding-right: 24px;
+}
+
+.gg-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.gg-icon-btn:hover {
+  background: var(--soft);
+  color: var(--fg);
+}
+
+.gg-search-wrap .gg-icon-btn {
+  position: absolute;
+  right: 2px;
+}
+
+.gg-toggle {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.gg-toggle:hover {
+  background: var(--soft);
+  color: var(--fg);
+}
+
+.gg-toggle.on {
+  border-color: color-mix(in srgb, var(--apo-cyan) 55%, var(--border));
+  background: color-mix(in srgb, var(--apo-cyan) 14%, transparent);
+  color: var(--fg);
+}
+
+.gg-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  margin-left: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--apo-purple) 28%, var(--soft));
+  color: var(--fg);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.gg-compare-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  background: color-mix(in srgb, var(--apo-purple) 14%, var(--vscode-editor-background));
+  border-bottom: 1px solid color-mix(in srgb, var(--apo-purple) 40%, var(--border));
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.gg-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--soft) 45%, var(--vscode-editor-background));
+  font-size: 11.5px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.gg-head-info,
+.gg-stats-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gg-pill-mini {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--code-bg);
+  color: var(--fg);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.gg-pill-mini.warn {
+  border-color: color-mix(in srgb, var(--warn) 50%, var(--border));
+  color: var(--warn);
+}
+
+.gg-pill-mini.ok {
+  border-color: color-mix(in srgb, var(--ok) 50%, var(--border));
+  color: var(--ok);
+}
+
+.gg-workspace {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.gg-list-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 140px;
+  overflow: hidden;
+}
+
+.gg-table-head {
+  display: grid;
+  grid-template-columns: var(--gg-graph-w, 120px) minmax(240px, 1fr) 150px 110px 84px;
+  align-items: center;
+  height: 26px;
+  padding: 0 12px 0 6px;
+  border-bottom: 1px solid var(--border);
+  background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.gg-rows {
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+  outline: none;
+}
+
+.gg-row {
+  display: grid;
+  grid-template-columns: var(--gg-graph-w, 120px) minmax(240px, 1fr) 150px 110px 84px;
+  align-items: center;
+  height: 30px;
+  padding: 0 12px 0 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 38%, transparent);
+  cursor: pointer;
+  user-select: none;
+}
+
+.gg-row:hover {
+  background: var(--vscode-list-hoverBackground, var(--soft));
+}
+
+.gg-row.selected {
+  background: var(--vscode-list-activeSelectionBackground, color-mix(in srgb, var(--accent) 26%, transparent));
+  color: var(--vscode-list-activeSelectionForeground, var(--fg));
+}
+
+.gg-row.compare-a,
+.gg-row.compare-b {
+  box-shadow: inset 3px 0 0 var(--apo-purple);
+  background: color-mix(in srgb, var(--apo-purple) 14%, transparent);
+}
+
+.gg-row.uncommitted {
+  background: color-mix(in srgb, var(--warn) 7%, transparent);
+}
+
+.gg-row.uncommitted.selected {
+  background: color-mix(in srgb, var(--warn) 22%, var(--vscode-editor-background));
+}
+
+.gg-row.is-head .gg-subject {
+  font-weight: 600;
+}
+
+.gg-col-graph {
+  height: 30px;
+  display: flex;
+  align-items: center;
+  overflow: visible;
+}
+
+.gg-svg {
+  display: block;
+  overflow: visible;
+}
+
+.gg-col-desc {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding-right: 10px;
+}
+
+.gg-refs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  max-width: 48%;
+  overflow: hidden;
+}
+
+.gg-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 150px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border: 1px solid transparent;
+}
+
+.gg-ref.head {
+  background: color-mix(in srgb, var(--apo-cyan) 22%, var(--vscode-editor-background));
+  border-color: color-mix(in srgb, var(--apo-cyan) 65%, transparent);
+  color: var(--fg);
+}
+
+.gg-ref.branch {
+  background: color-mix(in srgb, var(--apo-green) 18%, var(--vscode-editor-background));
+  border-color: color-mix(in srgb, var(--apo-green) 50%, transparent);
+  color: var(--fg);
+}
+
+.gg-ref.remote {
+  background: color-mix(in srgb, var(--apo-purple) 16%, var(--vscode-editor-background));
+  border-color: color-mix(in srgb, var(--apo-purple) 45%, transparent);
+  color: var(--fg);
+  opacity: 0.92;
+}
+
+.gg-ref.tag {
+  background: color-mix(in srgb, var(--warn) 18%, var(--vscode-editor-background));
+  border-color: color-mix(in srgb, var(--warn) 55%, transparent);
+  color: var(--fg);
+}
+
+.gg-ref.stash {
+  background: color-mix(in srgb, var(--apo-blue) 18%, var(--vscode-editor-background));
+  border-color: color-mix(in srgb, var(--apo-blue) 55%, transparent);
+  color: var(--fg);
+}
+
+.gg-ref.uncommitted {
+  background: color-mix(in srgb, var(--warn) 22%, var(--vscode-editor-background));
+  border-color: var(--warn);
+  color: var(--fg);
+}
+
+.gg-subject {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12.5px;
+}
+
+.gg-col-author {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding-right: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.gg-row.selected .gg-col-author,
+.gg-row.selected .gg-col-date,
+.gg-row.selected .gg-col-hash {
+  color: inherit;
+  opacity: 0.9;
+}
+
+.gg-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  font-size: 9.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+  color: var(--vscode-editor-background);
+}
+
+.gg-author-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gg-col-date {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gg-col-hash {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11.5px;
+  color: var(--muted);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.gg-load-more {
+  display: flex;
+  justify-content: center;
+  padding: 10px;
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.gg-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 48px 20px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.gg-resizer {
+  height: 5px;
+  background: var(--border);
+  cursor: row-resize;
+  flex-shrink: 0;
+  transition: background 120ms ease;
+}
+
+.gg-resizer:hover,
+.gg-resizer.dragging {
+  background: var(--apo-cyan);
+}
+
+.gg-detail-pane {
+  display: flex;
+  flex-direction: column;
+  height: 310px;
+  min-height: 150px;
+  max-height: 70vh;
+  background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.gg-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.gg-detail-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gg-detail-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.gg-detail-body {
+  display: grid;
+  grid-template-columns: minmax(260px, 38%) 1fr;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.gg-detail-info {
+  padding: 10px 12px;
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gg-detail-files {
+  padding: 8px 10px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gg-kv {
+  display: grid;
+  grid-template-columns: 74px 1fr;
+  gap: 4px 8px;
+  font-size: 12px;
+}
+
+.gg-k {
+  color: var(--muted);
+}
+
+.gg-v {
+  word-break: break-word;
+}
+
+.gg-mono {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11.5px;
+}
+
+.gg-commit-msg {
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.gg-action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gg-parent-link {
+  display: inline-block;
+  padding: 1px 6px;
+  margin-right: 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--code-bg);
+  color: var(--apo-blue);
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.gg-parent-link:hover {
+  border-color: var(--apo-cyan);
+  background: var(--soft);
+}
+
+.gg-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.gg-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.gg-file-row:hover {
+  background: var(--soft);
+}
+
+.gg-file-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.gg-file-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gg-file-dir {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gg-status-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+  background: var(--code-bg);
+}
+
+.gg-status-badge.st-A,
+.gg-status-badge.st-U-untracked {
+  color: var(--ok);
+}
+
+.gg-status-badge.st-M {
+  color: var(--warn);
+}
+
+.gg-status-badge.st-D {
+  color: var(--bad);
+}
+
+.gg-status-badge.st-R,
+.gg-status-badge.st-C {
+  color: var(--apo-cyan);
+}
+
+.gg-status-badge.st-U {
+  color: var(--bad);
+}
+
+.gg-file-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.gg-add {
+  color: var(--ok);
+}
+
+.gg-del {
+  color: var(--bad);
+}
+
+.gg-stat-bar {
+  display: inline-flex;
+  width: 36px;
+  height: 5px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--code-bg);
+}
+
+.gg-stat-bar-add {
+  background: var(--ok);
+}
+
+.gg-stat-bar-del {
+  background: var(--bad);
+}
+
+.gg-file-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  opacity: 0.85;
+}
+
+.gg-tree-dir {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.gg-tree-dir:hover {
+  background: var(--soft);
+  color: var(--fg);
+}
+
+.gg-commit-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gg-commit-input {
+  width: 100%;
+  min-height: 68px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--input-border);
+  background: var(--input-bg);
+  color: var(--vscode-input-foreground, var(--fg));
+  font-family: inherit;
+  font-size: 12.5px;
+  resize: vertical;
+  box-sizing: border-box;
+}
+
+.gg-commit-input:focus {
+  outline: none;
+  border-color: var(--focus);
+}
+
+.gg-ctx-menu {
+  position: fixed;
+  z-index: 9999;
+  min-width: 210px;
+  padding: 5px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--vscode-menu-background, var(--vscode-editorWidget-background, var(--vscode-editor-background)));
+  color: var(--vscode-menu-foreground, var(--fg));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.gg-ctx-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 9px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.gg-ctx-item:hover {
+  background: var(--vscode-menu-selectionBackground, var(--soft));
+  color: var(--vscode-menu-selectionForeground, var(--fg));
+}
+
+.gg-ctx-item.danger {
+  color: var(--bad);
+}
+
+.gg-ctx-sep {
+  height: 1px;
+  margin: 4px 2px;
+  background: var(--border);
+}
+
+.gg-ctx-header {
+  padding: 4px 9px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.gg-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 10000;
+  max-width: 420px;
+  padding: 8px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
+  color: var(--fg);
+  font-size: 12.5px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.3);
+}
+
+.gg-toast.ok {
+  border-color: color-mix(in srgb, var(--ok) 65%, var(--border));
+}
+
+.gg-toast.bad {
+  border-color: color-mix(in srgb, var(--bad) 70%, var(--border));
+  color: var(--bad);
+}
+
+@media (max-width: 820px) {
+  .gg-table-head,
+  .gg-row {
+    grid-template-columns: var(--gg-graph-w, 96px) minmax(180px, 1fr) 90px 72px;
+  }
+  .gg-col-author {
+    display: none;
+  }
+  .gg-detail-body {
+    grid-template-columns: 1fr;
+  }
+  .gg-detail-info {
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+}

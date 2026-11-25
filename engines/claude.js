@@ -1,9 +1,31 @@
 'use strict';
-const cp = require('child_process');
 const fs = require('fs');
-const path = require('path');
 const os = require('os');
+const path = require('path');
+const { spawnSafe, guardStreams, killTree, writeSecretFile, removeQuietly } = require('../lib/proc');
 const { findClaude } = require('./locate');
+
+const MAX_BUF = 16 * 1024 * 1024;
+const STALE_MCP_MS = 24 * 60 * 60 * 1000;
+
+function cleanStaleMcpConfigs() {
+  const dir = os.tmpdir();
+  const cutoff = Date.now() - STALE_MCP_MS;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    if (!name.startsWith('apo-mcp-')) continue;
+    const full = path.join(dir, name);
+    try {
+      const st = fs.statSync(full);
+      if (st.isFile() && st.mtimeMs < cutoff) fs.unlinkSync(full);
+    } catch {}
+  }
+}
 
 const KIND = {
   Read: 'read',
@@ -75,7 +97,54 @@ function toClaudeContent(blocks) {
   });
 }
 
+function safeArg(value, name) {
+  if (value === undefined || value === null || value === '') return null;
+  const s = String(value).trim();
+  if (!s) return null;
+  if (s.startsWith('-') || /[\r\n\0]/.test(s)) throw new Error(`Valor inválido para ${name}.`);
+  return s;
+}
+
+function validDir(dir) {
+  if (typeof dir !== 'string') return null;
+  const s = dir.trim();
+  if (!s || s.startsWith('-') || /[\r\n\0]/.test(s)) return null;
+  try {
+    return fs.statSync(s).isDirectory() ? s : null;
+  } catch {
+    return null;
+  }
+}
+
 const PERMISSION_MODE = { perguntar: 'manual', auto: 'auto', planejar: 'plan' };
+
+function buildClaudeArgs(o, mcpConfigFile) {
+  const model = safeArg(o.model, 'model');
+  if (!model) throw new Error('Valor inválido para model.');
+  const effort = safeArg(o.effort, 'effort');
+  const resume = safeArg(o.resume, 'resume');
+  const permMode = safeArg(o.permissionMode || PERMISSION_MODE[o.autonomy] || 'manual', 'permissionMode') || 'manual';
+  const args = [
+    '-p',
+    '--input-format', 'stream-json',
+    '--output-format', 'stream-json',
+    '--verbose',
+    '--include-partial-messages',
+    '--model', model,
+    '--permission-prompt-tool', 'stdio',
+    '--permission-mode', permMode,
+    '--disable-slash-commands',
+    '--strict-mcp-config',
+    '--append-system-prompt', o.systemPrompt || '',
+  ];
+  if (effort) args.push('--effort', effort);
+  (o.addDirs || []).map(validDir).filter(Boolean).forEach((d) => args.push('--add-dir', d));
+  if (resume) args.push('--resume', resume);
+  if (o.tools && o.tools.length) args.push('--tools', o.tools.join(','));
+  if (mcpConfigFile) args.push('--mcp-config', mcpConfigFile);
+  if (o.allowedTools && o.allowedTools.length) args.push('--allowedTools', o.allowedTools.join(','));
+  return args;
+}
 
 class ClaudeEngine {
   constructor(opts) {
@@ -86,66 +155,62 @@ class ClaudeEngine {
     this.pending = new Map();
     this.reqSeq = 0;
     this.hidden = new Set();
+    this.subModels = new Map();
     this.ctxSize = 200000;
     this.autonomy = opts.autonomy;
-    this.autonomyNote = opts.resume ? null : `[autonomia: ${opts.autonomy}]`;
+    this.lastSentAutonomy = null;
     this.sessionId = opts.resume || null;
     this.totals = opts.baseTotals || null;
     this.turnStart = 0;
     this.exited = false;
     this.buf = '';
+    this.mcpConfigFile = null;
   }
 
   get configOptions() {
     return [];
   }
 
-  start() {
+  async start() {
+    cleanStaleMcpConfigs();
     const o = this.opts;
-    const args = [
-      '-p',
-      '--input-format', 'stream-json',
-      '--output-format', 'stream-json',
-      '--verbose',
-      '--include-partial-messages',
-      '--model', o.model,
-      '--permission-prompt-tool', 'stdio',
-      '--permission-mode', o.permissionMode || PERMISSION_MODE[o.autonomy] || 'manual',
-      '--disable-slash-commands',
-      '--strict-mcp-config',
-      '--append-system-prompt', o.systemPrompt,
-    ];
-    if (o.effort) args.push('--effort', o.effort);
-    (o.addDirs || []).forEach((d) => args.push('--add-dir', d));
-    if (o.resume) args.push('--resume', o.resume);
-    if (o.tools && o.tools.length) args.push('--tools', o.tools.join(','));
-    if (o.mcpConfig) args.push('--mcp-config', JSON.stringify(o.mcpConfig));
-    if (o.allowedTools && o.allowedTools.length) args.push('--allowedTools', o.allowedTools.join(','));
-
-    o.log(`[claude] ${this.exe} (modelo ${o.model}, autonomia ${o.autonomy})\n`);
-    this.proc = cp.spawn(this.exe, args, { cwd: o.cwd, windowsHide: true, env: process.env, shell: !path.isAbsolute(this.exe) });
+    buildClaudeArgs(o, null);
+    if (o.mcpConfig) this.mcpConfigFile = writeSecretFile(os.tmpdir(), 'apo-mcp', JSON.stringify(o.mcpConfig));
+    const args = buildClaudeArgs(o, this.mcpConfigFile);
+    const model = safeArg(o.model, 'model');
+    o.log(`[claude] ${this.exe} (modelo ${model}, autonomia ${o.autonomy})\n`);
+    this.proc = guardStreams(spawnSafe(this.exe, args, { cwd: o.cwd, group: true }));
     this.proc.stdout.setEncoding('utf8');
     this.proc.stdout.on('data', (d) => this.onData(d));
     this.proc.stderr.setEncoding('utf8');
     this.proc.stderr.on('data', (d) => o.log(d));
     this.proc.on('error', (e) => this.onExit(e.code === 'ENOENT' ? `não achei o Claude (${this.exe})` : e.message));
-    this.proc.on('exit', (code) => this.onExit(`código ${code}`));
-    return Promise.resolve();
+    this.proc.on('close', (code, signal) => this.onExit(signal ? `sinal ${signal}` : `código ${code}`));
   }
 
   onExit(info) {
+    removeQuietly(this.mcpConfigFile);
+    this.mcpConfigFile = null;
     if (this.exited) return;
     this.exited = true;
     const err = new Error(`O Claude encerrou (${info})`);
     if (this.turn) this.turn.reject(err);
     this.turn = null;
-    this.pending.forEach((p) => p.reject(err));
+    this.pending.forEach((p) => {
+      if (p.timer) clearTimeout(p.timer);
+      p.reject(err);
+    });
     this.pending.clear();
     this.opts.onExit(info);
   }
 
   onData(chunk) {
     this.buf += chunk;
+    if (this.buf.length > MAX_BUF && this.buf.indexOf('\n') < 0) {
+      this.opts.log('[claude] linha excedeu 16MB; descartando buffer\n');
+      this.buf = '';
+      return;
+    }
     let i;
     while ((i = this.buf.indexOf('\n')) >= 0) {
       const line = this.buf.slice(0, i).trim();
@@ -158,20 +223,34 @@ class ClaudeEngine {
         this.opts.log(line + '\n');
         continue;
       }
+      if (!m || typeof m !== 'object') continue;
       try {
         this.handle(m);
       } catch (e) {
         this.opts.log(`[claude] erro tratando evento: ${e.message}\n`);
       }
     }
+    if (this.buf.length > MAX_BUF) {
+      this.opts.log('[claude] buffer excedeu 16MB; descartando resto\n');
+      this.buf = '';
+    }
   }
 
   write(obj) {
-    if (!this.exited && this.proc && this.proc.stdin.writable) this.proc.stdin.write(JSON.stringify(obj) + '\n');
+    if (!this.exited && this.proc && this.proc.stdin && this.proc.stdin.writable) this.proc.stdin.write(JSON.stringify(obj) + '\n');
   }
 
   emit(update) {
     this.opts.onUpdate(update);
+  }
+
+  handleControlResponse(r) {
+    const p = this.pending.get(r.request_id);
+    if (!p) return;
+    this.pending.delete(r.request_id);
+    if (p.timer) clearTimeout(p.timer);
+    if (r.subtype === 'error') p.reject(new Error(r.error || 'erro'));
+    else p.resolve(r.response);
   }
 
   handle(m) {
@@ -201,16 +280,9 @@ class ClaudeEngine {
       case 'control_request':
         this.onControlRequest(m);
         break;
-      case 'control_response': {
-        const r = m.response || {};
-        const p = this.pending.get(r.request_id);
-        if (p) {
-          this.pending.delete(r.request_id);
-          if (r.subtype === 'error') p.reject(new Error(r.error || 'erro'));
-          else p.resolve(r.response);
-        }
+      case 'control_response':
+        this.handleControlResponse(m.response || {});
         break;
-      }
     }
   }
 
@@ -230,6 +302,10 @@ class ClaudeEngine {
     const parent = m.parent_tool_use_id;
     const msg = m.message || {};
     if (!parent && msg.model) this.leadModel = msg.model;
+    if (parent && msg.model && this.subModels.get(parent) !== msg.model) {
+      this.subModels.set(parent, msg.model);
+      this.emit({ sessionUpdate: 'tool_call_update', toolCallId: parent, agentStats: { model: msg.model } });
+    }
     if (!parent && msg.usage) {
       const u = msg.usage;
       const used = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
@@ -365,26 +441,32 @@ class ClaudeEngine {
       options.push({ optionId: 'always', name: 'Sempre permitir', kind: 'allow_always' });
     options.push({ optionId: 'deny', name: 'Negar', kind: 'reject_once' });
 
-    Promise.resolve(this.opts.onPermission(toolCall, options)).then((choice) => {
-      let response;
-      if (choice === 'allow' || choice === 'always') {
-        response = { behavior: 'allow', updatedInput: input };
-        if (choice === 'always') response.updatedPermissions = r.permission_suggestions;
-      } else {
-        response = { behavior: 'deny', message: choice ? 'O usuário negou.' : 'Cancelado pelo usuário.', interrupt: !choice };
-      }
-      this.write({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response } });
-    });
+    Promise.resolve()
+      .then(() => this.opts.onPermission(toolCall, options))
+      .then((choice) => {
+        let response;
+        if (choice === 'allow' || choice === 'always') {
+          response = { behavior: 'allow', updatedInput: input };
+          if (choice === 'always') response.updatedPermissions = r.permission_suggestions;
+        } else {
+          response = { behavior: 'deny', message: choice ? 'O usuário negou.' : 'Cancelado pelo usuário.', interrupt: !choice };
+        }
+        return response;
+      })
+      .catch(() => ({ behavior: 'deny', message: 'erro ao validar permissão' }))
+      .then((response) => {
+        this.write({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response } });
+      });
   }
 
   control(subtype, extra) {
     const id = `apo_${++this.reqSeq}`;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.write({ type: 'control_request', request_id: id, request: { subtype, ...(extra || {}) } });
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         if (this.pending.delete(id)) reject(new Error(`sem resposta para ${subtype}`));
       }, 15000);
+      this.pending.set(id, { resolve, reject, timer });
+      this.write({ type: 'control_request', request_id: id, request: { subtype, ...(extra || {}) } });
     });
   }
 
@@ -392,8 +474,10 @@ class ClaudeEngine {
     if (this.exited) return Promise.reject(new Error('O Claude não está rodando'));
     if (this.turn) return Promise.reject(new Error('Já tem uma resposta em andamento'));
     const content = toClaudeContent(blocks);
-    content.unshift({ type: 'text', text: `[autonomia: ${this.autonomy}]` });
-    this.autonomyNote = null;
+    if (this.autonomy && this.autonomy !== this.lastSentAutonomy) {
+      content.unshift({ type: 'text', text: `[autonomia: ${this.autonomy}]` });
+      this.lastSentAutonomy = this.autonomy;
+    }
     this.cancelled = false;
     this.turnStart = Date.now();
     return new Promise((resolve, reject) => {
@@ -409,9 +493,8 @@ class ClaudeEngine {
   }
 
   async setAutonomy(autonomy, permissionMode) {
-    this.autonomy = autonomy;
-    this.autonomyNote = `[autonomia: ${autonomy}]`;
     await this.control('set_permission_mode', { mode: permissionMode || PERMISSION_MODE[autonomy] || 'manual' });
+    this.autonomy = autonomy;
   }
 
   async setModel(model) {
@@ -422,14 +505,11 @@ class ClaudeEngine {
   }
 
   dispose() {
-    const pid = this.proc && this.proc.pid;
+    removeQuietly(this.mcpConfigFile);
+    this.mcpConfigFile = null;
     this.onExit('fechado');
-    try {
-      if (process.platform === 'win32' && pid) cp.spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true });
-      else if (this.proc) this.proc.kill();
-    } catch {
-    }
+    killTree(this.proc);
   }
 }
 
-module.exports = { ClaudeEngine, findClaude };
+module.exports = { ClaudeEngine, findClaude, buildClaudeArgs, kindOf, PERMISSION_MODE };

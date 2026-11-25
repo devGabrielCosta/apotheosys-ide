@@ -1,12 +1,13 @@
 'use strict';
 
-const QUOTA_NAME = { claude: 'Claude', gemini: 'Gemini', agy3p: 'Claude/GPT via Antigravity', gpt: 'GPT (ChatGPT)' };
+const QUOTA_NAME = { claude: 'Claude', gemini: 'Gemini', agy3p: 'Claude/GPT via Antigravity', gpt: 'GPT (ChatGPT)', unified: 'Apotheosys (todas as IAs)' };
 const STALE_MS = 6 * 3600 * 1000;
 
 function quotaOf(value) {
   const [kind, ...rest] = String(value || '').split(':');
   if (kind === 'claude') return 'claude';
   if (kind === 'gpt') return 'gpt';
+  if (kind === 'unified') return 'unified';
   return /^gemini/i.test(rest.join(':')) ? 'gemini' : 'agy3p';
 }
 
@@ -55,6 +56,7 @@ function fresh(reading, nowMs) {
 function windowsFor(key, subUsage, live, nowMs) {
   const now = nowMs || Date.now();
   const usage = subUsage || {};
+  if (key === 'unified') return [];
   if (key === 'claude') {
     const reading = usage.claude;
     const base = ((reading && reading.windows) || [])
@@ -88,8 +90,9 @@ function quotaStatus(key, { subUsage, live, forced, threshold }) {
   let until = null;
   let reason = '';
   windowsFor(key, subUsage || {}, live).forEach((w) => {
+    if (w.resetsAt && w.resetsAt <= now) return;
     if (w.utilization > worst) worst = w.utilization;
-    if (w.utilization >= threshold && (!w.resetsAt || w.resetsAt > now)) {
+    if (w.utilization >= threshold) {
       if (!until || (w.resetsAt && w.resetsAt > until)) until = w.resetsAt || null;
       reason = `${Math.round(w.utilization * 100)}% da ${/5|five|sess/i.test(`${w.key} ${w.label}`) ? 'janela de 5h' : 'semana'}`;
     }
@@ -108,6 +111,7 @@ const FALLBACK_ORDER = {
   gemini: [/^claude:opus$/, /^claude:sonnet$/, /^claude:/, /^gemini:claude-opus/, /^gemini:/, /^gpt:/],
   agy3p: [/^claude:opus$/, /^claude:/, /^gemini:gemini-4-neon$/, /^gemini:gemini/, /^gpt:/],
   gpt: [/^claude:opus$/, /^claude:/, /^gemini:claude-opus/, /^gemini:gemini-4-neon$/, /^gemini:/],
+  unified: [],
 };
 
 function pickFallback(current, choices, statusOf, skip) {

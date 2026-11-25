@@ -120,15 +120,14 @@ const PROVIDERS = {
       if (r.missing) return { status: 'missing', detail: 'Codex CLI não encontrado' };
       const text = `${r.out}\n${r.err}`;
       if (/not logged in/i.test(text) || !/logged in/i.test(text)) return { status: 'disconnected', detail: 'Não conectado' };
-      const acpOk = (path.isAbsolute(ctx.acpExe) && proc.isFile(ctx.acpExe)) || !!onPath(ctx.acpExe);
-      if (!acpOk) return { status: 'missing', detail: 'Logado, mas falta o adaptador codex-acp' };
       const how = (text.match(/logged in (?:using|with) ([^\r\n]+)/i) || [])[1] || 'ChatGPT';
-      const cached = ctx.cachedModels && ctx.cachedModels.length ? ctx.cachedModels : null;
-      return {
-        status: 'connected',
-        detail: how.trim(),
-        models: cached || [{ value: 'gpt:default', name: 'GPT (padrão do Codex)', description: 'O modelo configurado no seu Codex', group: 'GPT' }],
-      };
+      const cached = ctx && ctx.cachedModels && ctx.cachedModels.length ? ctx.cachedModels : null;
+      const models = cached || [{ value: 'gpt:default', name: 'GPT (padrão do Codex)', description: 'O modelo configurado no seu Codex', group: 'GPT' }];
+      if (ctx && ctx.native) return { status: 'connected', detail: `${how.trim()} · Codex CLI`, loggedIn: true, native: true, models };
+      const acpExe = ctx && ctx.acpExe;
+      const acpOk = !!acpExe && (path.isAbsolute(acpExe) ? proc.isFile(acpExe) : !!onPath(acpExe));
+      if (!acpOk) return { status: 'missing', detail: 'Logado, mas falta o adaptador codex-acp', loggedIn: true };
+      return { status: 'connected', detail: how.trim(), loggedIn: true, models };
     },
   },
 };
@@ -162,6 +161,20 @@ function groupGptModels(list) {
       ids: f.ids,
     };
   });
+}
+
+const UNIFIED_CHOICE = {
+  value: 'unified:auto',
+  name: 'Apotheosys (todas as IAs)',
+  description: 'Escolhe a melhor IA conectada para cada parte e troca sozinho quando uma bate o limite',
+  group: 'Apotheosys',
+  efforts: [],
+  defaultEffort: null,
+};
+
+function unifiedChoice(connectedIds) {
+  const ids = (connectedIds || []).filter(Boolean);
+  return ids.length ? { ...UNIFIED_CHOICE, members: ids } : null;
 }
 
 async function fetchClaudeUsage(exe) {
@@ -198,7 +211,8 @@ async function fetchClaudeUsage(exe) {
 }
 
 async function fetchGeminiUsage(exe) {
-  const r = await run(exe, ['-p', '/usage', '--output-format', 'json', '--print-timeout', '60s'], 75000);
+  const timeoutSec = 60;
+  const r = await run(exe, ['-p', '/usage', '--output-format', 'json', '--print-timeout', `${timeoutSec}s`], (timeoutSec + 15) * 1000);
   let data = null;
   try {
     data = JSON.parse(r.out.slice(r.out.indexOf('{')));
@@ -207,14 +221,19 @@ async function fetchGeminiUsage(exe) {
   const groups = ((data && data.command && data.command.data && data.command.data.groups) || []).map((g) => ({
     name: /^gemini/i.test(g.name) ? 'Modelos Gemini' : g.name.replace(/^Claude and GPT models$/i, 'Claude e GPT (via Antigravity)'),
     models: String(g.description || '').replace(/^Models within this group:\s*/i, ''),
-    windows: (g.buckets || []).map((b) => ({
-      key: b.window === '5h' ? 'five_hour' : b.window === 'weekly' ? 'seven_day' : b.window,
-      label: b.window === '5h' ? 'Janela de 5h' : b.window === 'weekly' ? 'Semana' : b.name,
-      utilization: Number.isFinite(Number(b.remaining_fraction)) ? Math.max(0, Math.min(1, 1 - Number(b.remaining_fraction))) : 0,
-      resetsAt: b.reset_time ? Math.floor(Date.parse(b.reset_time) / 1000) : null,
-    })),
+    windows: (g.buckets || []).map((b) => {
+      const rem = b.remaining_fraction === null || b.remaining_fraction === undefined || b.remaining_fraction === '' ? NaN : Number(b.remaining_fraction);
+      const utilization = Number.isFinite(rem) ? Math.max(0, Math.min(1, 1 - rem)) : 0;
+      const resetMs = b.reset_time ? Date.parse(b.reset_time) : NaN;
+      return {
+        key: b.window === '5h' ? 'five_hour' : b.window === 'weekly' ? 'seven_day' : b.window,
+        label: b.window === '5h' ? 'Janela de 5h' : b.window === 'weekly' ? 'Semana' : b.name,
+        utilization,
+        resetsAt: Number.isFinite(resetMs) ? Math.floor(resetMs / 1000) : null,
+      };
+    }),
   }));
   return { groups, at: Date.now(), ok: groups.length > 0 };
 }
 
-module.exports = { PROVIDERS, run, groupAgyModels, groupGptModels, fetchClaudeUsage, fetchGeminiUsage };
+module.exports = { PROVIDERS, run, groupAgyModels, groupGptModels, fetchClaudeUsage, fetchGeminiUsage, UNIFIED_CHOICE, unifiedChoice };

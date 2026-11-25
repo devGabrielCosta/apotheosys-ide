@@ -1,0 +1,373 @@
+import * as crypto from 'crypto';
+import * as fs from 'fs';
+import * as http from 'http';
+import * as os from 'os';
+import * as path from 'path';
+import { BrowserWindow, IpcMainEvent } from 'electron';
+import { Disposable } from '../../../base/common/lifecycle.js';
+import { validatedIpcMain } from '../../../base/parts/ipc/electron-main/ipcMain.js';
+import { ILogService } from '../../log/common/log.js';
+
+export const APOTHEOSYS_IDE_REQUEST_CHANNEL = 'vscode:apotheosys-ide-request';
+export const APOTHEOSYS_IDE_RESPONSE_CHANNEL = 'vscode:apotheosys-ide-response';
+
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const REQUEST_TIMEOUT_MS = 30_000;
+
+interface IBridgeRpcRequest {
+	readonly action: string;
+	readonly params?: Record<string, unknown>;
+}
+
+interface IBridgeIpcResponse {
+	readonly id: string;
+	readonly ok: boolean;
+	readonly result?: unknown;
+	readonly error?: string;
+}
+
+interface IPendingRequest {
+	readonly resolve: (value: unknown) => void;
+	readonly reject: (reason: Error) => void;
+	readonly timer: ReturnType<typeof setTimeout>;
+}
+
+export class ApotheosysBridgeMainService extends Disposable {
+	private readonly token: string;
+	private readonly bridgeFilePath: string;
+	private readonly pending = new Map<string, IPendingRequest>();
+	private readonly server: http.Server;
+	private readonly ipcListener: (event: IpcMainEvent, response: IBridgeIpcResponse) => void;
+	private url: string | undefined;
+
+	constructor(
+		@ILogService private readonly logService: ILogService
+	) {
+		super();
+
+		this.token = crypto.randomBytes(32).toString('hex');
+		this.bridgeFilePath = path.join(os.homedir(), '.apotheosys-ide', 'bridge.json');
+
+		this.ipcListener = (_event: IpcMainEvent, response: IBridgeIpcResponse) => {
+			if (!response || typeof response.id !== 'string') {
+				return;
+			}
+			const entry = this.pending.get(response.id);
+			if (!entry) {
+				return;
+			}
+			this.pending.delete(response.id);
+			clearTimeout(entry.timer);
+			if (response.ok) {
+				entry.resolve(response.result);
+			} else {
+				entry.reject(new Error(response.error || 'Erro ao executar acao no workbench'));
+			}
+		};
+
+		validatedIpcMain.on(APOTHEOSYS_IDE_RESPONSE_CHANNEL, this.ipcListener);
+
+		this.server = http.createServer((req, res) => {
+			void this.handleHttpRequest(req, res);
+		});
+
+		this.server.on('error', err => {
+			this.logService.error('[ApotheosysBridgeMainService] erro no servidor HTTP:', err);
+		});
+
+		this.server.listen(0, '127.0.0.1', () => {
+			const address = this.server.address();
+			if (!address || typeof address === 'string') {
+				return;
+			}
+			this.url = `http://127.0.0.1:${address.port}`;
+			process.env['APO_IDE_NATIVE_URL'] = this.url;
+			process.env['APO_IDE_NATIVE_TOKEN'] = this.token;
+			this.writeBridgeInfo(this.url);
+			this.logService.info(`[ApotheosysBridgeMainService] ativo em ${this.url}`);
+		});
+	}
+
+	private writeBridgeInfo(url: string): void {
+		try {
+			const dir = path.dirname(this.bridgeFilePath);
+			fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+			const payload = JSON.stringify({
+				url,
+				token: this.token,
+				pid: process.pid,
+				startedAt: Date.now()
+			}, null, 2);
+			fs.writeFileSync(this.bridgeFilePath, payload, { encoding: 'utf8', mode: 0o600 });
+		} catch (err) {
+			this.logService.error('[ApotheosysBridgeMainService] falha ao gravar bridge.json:', err);
+		}
+	}
+
+	private removeBridgeInfo(): void {
+		try {
+			if (!fs.existsSync(this.bridgeFilePath)) {
+				return;
+			}
+			const raw = fs.readFileSync(this.bridgeFilePath, 'utf8');
+			const parsed = JSON.parse(raw) as { pid?: number };
+			if (parsed.pid === process.pid) {
+				fs.unlinkSync(this.bridgeFilePath);
+			}
+		} catch {
+			try {
+				fs.unlinkSync(this.bridgeFilePath);
+			} catch {
+				return;
+			}
+		}
+	}
+
+	private isAuthorized(req: http.IncomingMessage): boolean {
+		const header = req.headers['authorization'];
+		if (typeof header !== 'string' || !header.startsWith('Bearer ')) {
+			return false;
+		}
+		const provided = Buffer.from(header.slice(7), 'utf8');
+		const expected = Buffer.from(this.token, 'utf8');
+		if (provided.length !== expected.length) {
+			return false;
+		}
+		return crypto.timingSafeEqual(provided, expected);
+	}
+
+	private readRequestBody(req: http.IncomingMessage): Promise<string> {
+		return new Promise((resolve, reject) => {
+			const chunks: Buffer[] = [];
+			let totalBytes = 0;
+
+			req.on('data', (chunk: Buffer) => {
+				totalBytes += chunk.length;
+				if (totalBytes > MAX_BODY_BYTES) {
+					req.destroy();
+					reject(new Error('PAYLOAD_TOO_LARGE'));
+					return;
+				}
+				chunks.push(chunk);
+			});
+
+			req.on('end', () => {
+				resolve(Buffer.concat(chunks).toString('utf8'));
+			});
+
+			req.on('error', err => {
+				reject(err);
+			});
+		});
+	}
+
+	private sendJson(res: http.ServerResponse, statusCode: number, body: unknown): void {
+		const data = JSON.stringify(body);
+		res.writeHead(statusCode, {
+			'Content-Type': 'application/json; charset=utf-8',
+			'Content-Length': Buffer.byteLength(data)
+		});
+		res.end(data);
+	}
+
+	private async handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+		if (!this.isAuthorized(req)) {
+			this.sendJson(res, 401, { ok: false, error: 'Nao autorizado' });
+			return;
+		}
+
+		const reqUrl = req.url || '/';
+		if (req.method !== 'POST' || reqUrl !== '/rpc') {
+			this.sendJson(res, 404, { ok: false, error: 'Endpoint nao encontrado' });
+			return;
+		}
+
+		let rawBody: string;
+		try {
+			rawBody = await this.readRequestBody(req);
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			const status = message === 'PAYLOAD_TOO_LARGE' ? 413 : 400;
+			this.sendJson(res, status, { ok: false, error: message });
+			return;
+		}
+
+		let parsed: IBridgeRpcRequest;
+		try {
+			parsed = JSON.parse(rawBody) as IBridgeRpcRequest;
+		} catch {
+			this.sendJson(res, 400, { ok: false, error: 'JSON invalido' });
+			return;
+		}
+
+		if (!parsed || typeof parsed.action !== 'string' || !parsed.action.startsWith('ide_')) {
+			this.sendJson(res, 400, { ok: false, error: 'Acao ide_* obrigatoria' });
+			return;
+		}
+
+		try {
+			const params = (parsed.params && typeof parsed.params === 'object') ? parsed.params : {};
+			const result = parsed.action === 'ide_window'
+				? this.handleWindowAction(params)
+				: await this.forwardToRenderer(parsed.action, params);
+			this.sendJson(res, 200, { ok: true, result });
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			this.sendJson(res, 500, { ok: false, error: message });
+		}
+	}
+
+	private resolveTargetWindow(params: Record<string, unknown>): BrowserWindow | undefined {
+		if (typeof params['windowId'] === 'number') {
+			const exact = BrowserWindow.fromId(params['windowId']);
+			if (exact && !exact.isDestroyed()) {
+				return exact;
+			}
+		}
+		const focused = BrowserWindow.getFocusedWindow();
+		if (focused && !focused.isDestroyed()) {
+			return focused;
+		}
+		return BrowserWindow.getAllWindows().find(w => !w.isDestroyed());
+	}
+
+	private serializeWindow(win: BrowserWindow): Record<string, unknown> {
+		return {
+			id: win.id,
+			title: win.getTitle(),
+			focused: win.isFocused(),
+			visible: win.isVisible(),
+			maximized: win.isMaximized(),
+			minimized: win.isMinimized(),
+			fullScreen: win.isFullScreen(),
+			bounds: win.getBounds(),
+			zoomLevel: win.webContents.getZoomLevel()
+		};
+	}
+
+	private handleWindowAction(params: Record<string, unknown>): unknown {
+		const op = String(params['op'] ?? params['command'] ?? 'list');
+
+		if (op === 'list') {
+			return {
+				windows: BrowserWindow.getAllWindows()
+					.filter(w => !w.isDestroyed())
+					.map(w => this.serializeWindow(w))
+			};
+		}
+
+		const win = this.resolveTargetWindow(params);
+		if (!win) {
+			throw new Error('Nenhuma janela ativa encontrada');
+		}
+
+		switch (op) {
+			case 'focus': {
+				if (win.isMinimized()) {
+					win.restore();
+				}
+				win.show();
+				win.focus();
+				return this.serializeWindow(win);
+			}
+			case 'bounds': {
+				const current = win.getBounds();
+				const nextBounds = (params['bounds'] && typeof params['bounds'] === 'object')
+					? (params['bounds'] as Record<string, unknown>)
+					: params;
+				const hasUpdate = typeof nextBounds['x'] === 'number'
+					|| typeof nextBounds['y'] === 'number'
+					|| typeof nextBounds['width'] === 'number'
+					|| typeof nextBounds['height'] === 'number';
+				if (hasUpdate) {
+					win.setBounds({
+						x: typeof nextBounds['x'] === 'number' ? nextBounds['x'] : current.x,
+						y: typeof nextBounds['y'] === 'number' ? nextBounds['y'] : current.y,
+						width: typeof nextBounds['width'] === 'number' ? nextBounds['width'] : current.width,
+						height: typeof nextBounds['height'] === 'number' ? nextBounds['height'] : current.height
+					});
+				}
+				return { id: win.id, bounds: win.getBounds() };
+			}
+			case 'zoom': {
+				if (typeof params['level'] === 'number') {
+					win.webContents.setZoomLevel(params['level']);
+				} else if (typeof params['delta'] === 'number') {
+					win.webContents.setZoomLevel(win.webContents.getZoomLevel() + params['delta']);
+				}
+				return { id: win.id, zoomLevel: win.webContents.getZoomLevel() };
+			}
+			case 'devtools': {
+				const isOpen = win.webContents.isDevToolsOpened();
+				if (params['open'] === true) {
+					if (!isOpen) {
+						win.webContents.openDevTools();
+					}
+				} else if (params['open'] === false) {
+					if (isOpen) {
+						win.webContents.closeDevTools();
+					}
+				} else if (isOpen) {
+					win.webContents.closeDevTools();
+				} else {
+					win.webContents.openDevTools();
+				}
+				return { id: win.id, devToolsOpened: win.webContents.isDevToolsOpened() };
+			}
+			case 'maximize': {
+				if (win.isMaximized() && params['toggle'] === true) {
+					win.unmaximize();
+				} else {
+					win.maximize();
+				}
+				return this.serializeWindow(win);
+			}
+			case 'minimize': {
+				win.minimize();
+				return this.serializeWindow(win);
+			}
+			default:
+				throw new Error(`Operacao de janela desconhecida: ${op}`);
+		}
+	}
+
+	private forwardToRenderer(action: string, params: Record<string, unknown>): Promise<unknown> {
+		const win = this.resolveTargetWindow(params);
+		if (!win) {
+			return Promise.reject(new Error('Nenhuma janela do workbench disponivel'));
+		}
+
+		const id = crypto.randomBytes(12).toString('hex');
+		return new Promise((resolve, reject) => {
+			const timer = setTimeout(() => {
+				this.pending.delete(id);
+				reject(new Error(`Timeout ao aguardar resposta do workbench para ${action}`));
+			}, REQUEST_TIMEOUT_MS);
+
+			this.pending.set(id, { resolve, reject, timer });
+
+			try {
+				win.webContents.send(APOTHEOSYS_IDE_REQUEST_CHANNEL, { id, action, params });
+			} catch (err) {
+				clearTimeout(timer);
+				this.pending.delete(id);
+				reject(err instanceof Error ? err : new Error(String(err)));
+			}
+		});
+	}
+
+	override dispose(): void {
+		validatedIpcMain.removeListener(APOTHEOSYS_IDE_RESPONSE_CHANNEL, this.ipcListener);
+		for (const [, entry] of this.pending) {
+			clearTimeout(entry.timer);
+			entry.reject(new Error('Servico encerrado'));
+		}
+		this.pending.clear();
+		try {
+			this.server.close();
+		} catch {
+		}
+		this.removeBridgeInfo();
+		super.dispose();
+	}
+}

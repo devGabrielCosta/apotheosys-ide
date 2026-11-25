@@ -1,0 +1,416 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const os = require('os');
+const { buildCodexArgs, codexMcpArgs, eventUpdates, CodexEngine, blocksToText } = require('../engines/codex');
+const { buildClaudeArgs } = require('../engines/claude');
+const { GeminiEngine } = require('../engines/gemini');
+const { createEngine, normalizeMcp, toClaudeMcpConfig, toAcpMcpServers, instanceOptions, toEvent, EngineRunner } = require('../engines/index');
+const { UnifiedEngine, classify, forcedEngine, encodeResume, decodeResume, modelsFromChoices, routingText } = require('../engines/unified');
+const { quotaOf, pickFallback, quotaStatus } = require('../limits');
+const { unifiedChoice } = require('../providers');
+const { orchestratorPrompt } = require('../orchestrator/prompt');
+
+const DASH_RE = /[\u2013\u2014]/;
+const SERVERS = [
+  { name: 'apotheosys', command: 'C:\\Program Files\\nodejs\\node.exe', args: ['C:\\ext\\mcp\\apotheosys-server.mjs'], env: { APO_CWD: 'C:\\proj', APO_ACCESS: 'auto' } },
+  { name: 'apotheosys-ide', command: 'node', args: ['ide.mjs'], env: [{ name: 'APO_IDE_URL', value: 'http://127.0.0.1:9' }, { name: 'APO_IDE_TOKEN', value: 'tok-fake' }] },
+];
+
+function silent() {}
+
+function fakeInstanceFactory(log) {
+  return (opts) => {
+    const inst = {
+      opts,
+      sessionId: opts.resume || null,
+      started: 0,
+      cancelled: 0,
+      disposed: 0,
+      exited: false,
+      script: null,
+      async start() {
+        inst.started++;
+      },
+      async prompt(blocks) {
+        log.push({ opts, blocks });
+        if (inst.script) return inst.script(inst, blocks);
+        opts.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'olá ' } });
+        opts.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 't1', name: 'Read', kind: 'read', status: 'pending' });
+        opts.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'mundo' } });
+        inst.sessionId = inst.sessionId || 'sess-1';
+        return { stopReason: 'end_turn', usage: { input: 1, output: 2 } };
+      },
+      cancel() {
+        inst.cancelled++;
+      },
+      async setAutonomy(a) {
+        opts.autonomy = a;
+      },
+      async setModel() {},
+      dispose() {
+        inst.disposed++;
+        opts.onExit('fechado');
+      },
+    };
+    return inst;
+  };
+}
+
+function fakeMember(id, behavior) {
+  const m = {
+    id,
+    sessionId: null,
+    calls: [],
+    async run(req) {
+      m.calls.push(req);
+      const out = await behavior(req, m);
+      if (out && out.sessionId) m.sessionId = out.sessionId;
+      return out;
+    },
+    dispose() {
+      m.disposed = true;
+    },
+  };
+  return m;
+}
+
+function answer(id, text) {
+  return async (req) => {
+    req.onEvent({ engine: id, type: 'text', text, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text }, engine: id } });
+    return { engine: id, text, stopReason: 'end_turn', usage: { input: 1, output: 1 }, sessionId: `${id}-s` };
+  };
+}
+
+function limitErr(id, msg) {
+  return async () => {
+    const e = new Error(msg || 'You have hit your usage limit');
+    e.limit = true;
+    e.engine = id;
+    throw e;
+  };
+}
+
+test('codex: monta args com sandbox, modelo, esforço, cwd, MCP em TOML e resume antes do stdin', () => {
+  const { args, env, sandbox } = buildCodexArgs({ model: 'gpt-6-codex', effort: 'high', mode: 'auto', autonomy: 'auto', cwd: 'C:\\proj', mcpServers: normalizeMcp(SERVERS), resume: 'thread-9' });
+  assert.equal(sandbox, 'workspace-write');
+  assert.deepEqual(args.slice(0, 3), ['exec', '--json', '--skip-git-repo-check']);
+  assert.ok(args.includes('-s') && args[args.indexOf('-s') + 1] === 'workspace-write');
+  assert.equal(args[args.indexOf('-m') + 1], 'gpt-6-codex');
+  assert.ok(args.includes('model_reasoning_effort="high"'));
+  assert.equal(args[args.indexOf('-C') + 1], 'C:\\proj');
+  assert.ok(args.includes('mcp_servers.apotheosys.command="C:\\\\Program Files\\\\nodejs\\\\node.exe"'));
+  assert.ok(args.includes('mcp_servers.apotheosys.args=["C:\\\\ext\\\\mcp\\\\apotheosys-server.mjs"]'));
+  assert.ok(args.some((a) => a.startsWith('mcp_servers.apotheosys.env=') && a.includes('"APO_CWD" = "C:\\\\proj"')));
+  assert.ok(args.includes('mcp_servers.apotheosys-ide.env_vars=["APO_IDE_TOKEN"]'));
+  assert.equal(args.some((a) => a.includes('tok-fake')), false);
+  assert.equal(env.APO_IDE_TOKEN, 'tok-fake');
+  assert.deepEqual(args.slice(-3), ['resume', 'thread-9', '-']);
+});
+
+test('codex: planejar e ask ficam só leitura, full libera tudo, valores perigosos são recusados', () => {
+  assert.equal(buildCodexArgs({ mode: 'full', autonomy: 'planejar' }).sandbox, 'read-only');
+  assert.equal(buildCodexArgs({ mode: 'ask', autonomy: 'auto' }).sandbox, 'read-only');
+  const full = buildCodexArgs({ mode: 'full', autonomy: 'auto' });
+  assert.ok(full.args.includes('--dangerously-bypass-approvals-and-sandbox'));
+  assert.equal(full.args.includes('-s'), false);
+  assert.throws(() => buildCodexArgs({ model: '--evil' }), /inválido/);
+  assert.throws(() => buildCodexArgs({ effort: 'turbo' }), /Esforço/);
+  assert.deepEqual(codexMcpArgs([{ name: 'nome ruim', command: 'x' }]).args, []);
+});
+
+test('codex: converte eventos JSONL em atualizações no formato do chat', () => {
+  const cmd = eventUpdates({ type: 'item.started', item: { id: 'i1', type: 'command_execution', command: 'npm test', status: 'in_progress' } });
+  assert.equal(cmd[0].sessionUpdate, 'tool_call');
+  assert.equal(cmd[0].kind, 'execute');
+  const done = eventUpdates({ type: 'item.completed', item: { id: 'i1', type: 'command_execution', command: 'npm test', exit_code: 1, aggregated_output: 'falhou' } });
+  assert.equal(done[0].status, 'failed');
+  assert.equal(done[0].rawOutput.output, 'falhou');
+  const msg = eventUpdates({ type: 'item.completed', item: { id: 'i2', type: 'agent_message', text: 'pronto' } });
+  assert.deepEqual(msg[0], { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'pronto' } });
+  const mcp = eventUpdates({ type: 'item.started', item: { id: 'i3', type: 'mcp_tool_call', server: 'claude', tool: 'ask_claude', arguments: { prompt: 'revise' } } });
+  assert.equal(mcp[0].kind, 'claude');
+  assert.equal(mcp[0].name, 'mcp__claude__ask_claude');
+  const plan = eventUpdates({ type: 'item.updated', item: { id: 'i4', type: 'todo_list', items: [{ text: 'a', completed: true }, { text: 'b', completed: false }] } });
+  assert.deepEqual(plan[0].entries.map((e) => e.status), ['completed', 'pending']);
+  assert.equal(blocksToText([{ type: 'text', text: 'oi' }, { type: 'resource_link', name: 'a.js' }]), 'oi\n\n[Arquivo aberto no editor: a.js]');
+});
+
+test('codex: guarda thread_id, uso e falha do turno sem rodar o CLI', () => {
+  const updates = [];
+  const eng = new CodexEngine({ exe: 'codex', log: silent, onUpdate: (u) => updates.push(u), onExit: silent, autonomy: 'auto' });
+  const turn = {};
+  eng.handle(turn, { type: 'thread.started', thread_id: 'th-1' });
+  eng.handle(turn, { type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 5, cached_input_tokens: 4 } });
+  eng.handle(turn, { type: 'turn.failed', error: { message: "You've hit your usage limit" } });
+  assert.equal(eng.sessionId, 'th-1');
+  assert.equal(turn.usage.input_tokens, 10);
+  assert.match(turn.failure, /usage limit/);
+  assert.equal(updates[0].sessionUpdate, 'usage_update');
+  assert.equal(eng.kind, 'gpt');
+});
+
+test('claude: monta args de streaming com MCP em arquivo, resume e esforço', () => {
+  const args = buildClaudeArgs({ model: 'opus', effort: 'high', resume: 'abc', autonomy: 'auto', systemPrompt: 'sp', tools: ['Read'], allowedTools: ['mcp__apotheosys'], addDirs: [os.tmpdir()] }, '/tmp/apo-mcp-x.json');
+  assert.ok(args.includes('stream-json'));
+  assert.equal(args[args.indexOf('--model') + 1], 'opus');
+  assert.equal(args[args.indexOf('--permission-mode') + 1], 'auto');
+  assert.equal(args[args.indexOf('--mcp-config') + 1], '/tmp/apo-mcp-x.json');
+  assert.equal(args[args.indexOf('--resume') + 1], 'abc');
+  assert.equal(args[args.indexOf('--effort') + 1], 'high');
+  assert.equal(args[args.indexOf('--add-dir') + 1], os.tmpdir());
+  assert.equal(args[args.indexOf('--allowedTools') + 1], 'mcp__apotheosys');
+  assert.throws(() => buildClaudeArgs({}), /model/);
+  assert.throws(() => buildClaudeArgs({ model: 'opus', resume: '-x' }), /resume/);
+});
+
+test('contrato: converte MCP para Claude, ACP (agy) e instancia cada CLI com o formato certo', () => {
+  const list = normalizeMcp(SERVERS);
+  assert.deepEqual(list[1].env, { APO_IDE_URL: 'http://127.0.0.1:9', APO_IDE_TOKEN: 'tok-fake' });
+  const cfg = toClaudeMcpConfig(list);
+  assert.equal(cfg.mcpServers['apotheosys-ide'].type, 'stdio');
+  assert.deepEqual(normalizeMcp(cfg).map((s) => s.name), ['apotheosys', 'apotheosys-ide']);
+  const acp = toAcpMcpServers(list);
+  assert.deepEqual(acp[0].env[0], { name: 'APO_CWD', value: 'C:\\proj' });
+
+  const claude = instanceOptions('claude', { mcpServers: SERVERS, web: true }, {}, {});
+  assert.equal(claude.model, 'sonnet');
+  assert.deepEqual(claude.allowedTools, ['mcp__apotheosys', 'mcp__apotheosys-ide']);
+  assert.ok(claude.tools.includes('WebFetch'));
+  const agy = instanceOptions('agy', { mcpServers: SERVERS, model: 'gemini-4-pro', effort: 'high', systemPrompt: 'regras' }, {}, {});
+  assert.equal(agy.model, 'gemini-4-pro-high');
+  const g = new GeminiEngine({ ...agy, cwd: 'C:\\proj', log: silent });
+  const params = g.sessionParams();
+  assert.equal(params.mcpServers.length, 2);
+  assert.equal(params._meta.antigravity.systemPrompt.append, 'regras');
+  assert.deepEqual(g.args, ['acp']);
+  const codex = instanceOptions('codex', { mcpServers: SERVERS, permissionMode: 'edits' }, {}, {});
+  assert.equal(codex.mode, 'edits');
+  assert.equal(codex.mcpServers.length, 2);
+});
+
+test('contrato: createEngine resolve apelidos e recusa engine desconhecido', () => {
+  assert.equal(createEngine('gpt').id, 'codex');
+  assert.equal(createEngine('gemini').id, 'agy');
+  assert.equal(createEngine('claude').quota, 'claude');
+  assert.ok(createEngine('unified', { available: ['claude'] }) instanceof UnifiedEngine);
+  assert.throws(() => createEngine('xyz'), /desconhecido/);
+  assert.equal(toEvent({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'a' } }, 'claude').engine, 'claude');
+});
+
+test('contrato: run emite eventos com engine, reaproveita a sessão e reabre com resume quando muda a config', async () => {
+  const log = [];
+  const factory = fakeInstanceFactory(log);
+  const runner = new EngineRunner('agy', { factory });
+  const events = [];
+  const r1 = await runner.run({ prompt: 'oi', cwd: 'C:\\p', model: 'gemini-a', onEvent: (e) => events.push(e), context: '[contexto]' });
+  assert.equal(r1.text, 'olá mundo');
+  assert.equal(r1.sessionId, 'sess-1');
+  assert.equal(r1.engine, 'agy');
+  assert.ok(events.every((e) => e.engine === 'agy'));
+  assert.deepEqual(events.map((e) => e.type), ['text', 'tool', 'text', 'done']);
+  assert.equal(events[1].update.engine, 'agy');
+  assert.equal(log[0].blocks[0].text, '[contexto]');
+  await runner.run({ prompt: 'de novo', cwd: 'C:\\p', model: 'gemini-a' });
+  assert.equal(log[0].opts, log[1].opts);
+  await runner.run({ prompt: 'outro modelo', cwd: 'C:\\p', model: 'gemini-b' });
+  assert.notEqual(log[1].opts, log[2].opts);
+  assert.equal(log[2].opts.resume, 'sess-1');
+});
+
+test('contrato: erro de limite vira err.limit e o sinal de abortar cancela o turno', async () => {
+  const log = [];
+  const factory = fakeInstanceFactory(log);
+  const runner = new EngineRunner('claude', { factory });
+  await runner.ensure({ cwd: 'x' });
+  runner.live.script = async () => {
+    throw new Error('Claude: usage limit reached');
+  };
+  const events = [];
+  await assert.rejects(runner.run({ prompt: 'a', cwd: 'x', onEvent: (e) => events.push(e) }), (e) => e.limit === true && e.engine === 'claude');
+  assert.equal(events.pop().type, 'error');
+
+  runner.live.script = async (inst) => {
+    inst.opts.onUpdate({ sessionUpdate: 'rate_limits', status: 'rejected', windows: {} });
+    throw new Error('O Claude encerrou (código 1)');
+  };
+  await assert.rejects(runner.run({ prompt: 'a', cwd: 'x' }), (e) => e.limit === true);
+
+  const ctrl = new AbortController();
+  runner.live.script = (inst) =>
+    new Promise((resolve) => {
+      ctrl.signal.addEventListener('abort', () => resolve({ stopReason: 'cancelled' }));
+      setTimeout(() => ctrl.abort(), 5);
+    });
+  const res = await runner.run({ prompt: 'a', cwd: 'x', signal: ctrl.signal });
+  assert.equal(res.stopReason, 'cancelled');
+  assert.equal(runner.live.cancelled, 1);
+});
+
+test('roteador: classifica camadas e respeita @menção', () => {
+  assert.equal(classify('onde fica a função de login?').tier, 'rapido');
+  assert.equal(classify('implemente o cadastro com validação').tier, 'construcao');
+  assert.equal(classify('faça a revisão final do diff e diga os riscos de segurança').tier, 'critico');
+  assert.equal(classify('oi').tier, 'rapido');
+  assert.equal(forcedEngine('@gpt corrija isso'), 'codex');
+  assert.equal(forcedEngine('sem menção'), null);
+  assert.equal(routingText([{ type: 'text', text: '[Apotheosys: nota]' }, { type: 'text', text: 'pedido real' }]), 'pedido real');
+});
+
+test('roteador: escolhe o engine da camada entre os conectados e com limite', async () => {
+  const members = { claude: fakeMember('claude', answer('claude', 'c')), codex: fakeMember('codex', answer('codex', 'x')), agy: fakeMember('agy', answer('agy', 'g')) };
+  let exhausted = new Set();
+  const u = new UnifiedEngine({ members, available: ['claude', 'gpt', 'gemini'], statusOf: (id) => ({ exhausted: exhausted.has(id) }), onUpdate: silent });
+  await u.start();
+  assert.equal((await u.run({ prompt: 'resuma o README' })).engine, 'agy');
+  assert.equal((await u.run({ prompt: 'refatore o módulo de pagamentos' })).engine, 'claude');
+  assert.equal(members.claude.calls[0].model, 'sonnet');
+  const crit = await u.run({ prompt: 'decisão de arquitetura: monolito ou serviços?' });
+  assert.equal(crit.engine, 'claude');
+  assert.equal(members.claude.calls[1].model, 'opus');
+  exhausted = new Set(['claude']);
+  assert.equal((await u.run({ prompt: 'implemente a busca' })).engine, 'codex');
+  assert.equal((await u.run({ prompt: '@gemini implemente a busca' })).engine, 'agy');
+  await u.setModel('codex');
+  assert.equal((await u.run({ prompt: 'resuma' })).engine, 'codex');
+});
+
+test('failover: limite em um engine passa para o próximo, avisa e evita o engine travado', async () => {
+  const updates = [];
+  const limits = [];
+  const members = { claude: fakeMember('claude', limitErr('claude')), codex: fakeMember('codex', answer('codex', 'feito pelo codex')), agy: fakeMember('agy', answer('agy', 'g')) };
+  const u = new UnifiedEngine({ members, available: ['claude', 'codex', 'agy'], onUpdate: (x) => updates.push(x), onLimit: (id, quota) => limits.push([id, quota]) });
+  const r = await u.run({ prompt: 'corrija o bug do login' });
+  assert.equal(r.engine, 'codex');
+  assert.deepEqual(r.tried.map((t) => t.engine), ['claude']);
+  assert.deepEqual(limits, [['claude', 'claude']]);
+  const sel = updates.filter((x) => x.sessionUpdate === 'engine_selected');
+  assert.deepEqual(sel.map((x) => x.engine), ['claude', 'codex']);
+  assert.equal(sel[1].failoverFrom, 'claude');
+  assert.equal(sel[1].failoverReason, 'limite de uso');
+  assert.ok(updates.filter((x) => x.sessionUpdate === 'agent_message_chunk').every((x) => x.engine === 'codex'));
+  await u.run({ prompt: 'corrija outro bug' });
+  assert.equal(members.claude.calls.length, 1);
+});
+
+test('failover: falha comum também troca e repassa o que a IA anterior já tinha dito', async () => {
+  const members = {
+    claude: fakeMember('claude', async () => {
+      const e = new Error('O Claude encerrou (código 1)');
+      e.partial = 'comecei a mexer em auth.js';
+      throw e;
+    }),
+    codex: fakeMember('codex', answer('codex', 'terminei')),
+  };
+  const u = new UnifiedEngine({ members, available: ['claude', 'codex'] });
+  const r = await u.run({ prompt: 'implemente o logout' });
+  assert.equal(r.engine, 'codex');
+  assert.match(members.codex.calls[0].context, /parou no meio/);
+  assert.match(members.codex.calls[0].context, /comecei a mexer em auth\.js/);
+});
+
+test('failover: todos no limite gera erro claro; sem IA conectada o start falha', async () => {
+  const members = { claude: fakeMember('claude', limitErr('claude')), codex: fakeMember('codex', limitErr('codex')) };
+  const u = new UnifiedEngine({ members, available: ['claude', 'codex'] });
+  await assert.rejects(u.run({ prompt: 'implemente x' }), (e) => e.allExhausted === true && /limite/.test(e.message));
+  await assert.rejects(u.run({ prompt: 'implemente y' }), (e) => e.allExhausted === true);
+  await assert.rejects(new UnifiedEngine({ available: [] }).start(), /Nenhuma IA/);
+});
+
+test('contexto compartilhado: cada engine recebe só o que os outros fizeram desde a última vez', async () => {
+  const members = { claude: fakeMember('claude', answer('claude', 'resposta do claude')), agy: fakeMember('agy', answer('agy', 'resumo do agy')) };
+  const u = new UnifiedEngine({ members, available: ['claude', 'agy'], systemPrompt: (id) => `sp-${id}` });
+  await u.run({ prompt: 'implemente o cache' });
+  assert.equal(members.claude.calls[0].context, null);
+  assert.equal(members.claude.calls[0].systemPrompt, 'sp-claude');
+  await u.run({ prompt: 'resuma o que mudou' });
+  const ctx = members.agy.calls[0].context;
+  assert.match(ctx, /Usuário: implemente o cache/);
+  assert.match(ctx, /Claude: resposta do claude/);
+  await u.run({ prompt: 'implemente a invalidação' });
+  const back = members.claude.calls[1].context;
+  assert.match(back, /Antigravity: resumo do agy/);
+  assert.equal(/resposta do claude/.test(back), false);
+  assert.equal(DASH_RE.test(ctx + back), false);
+});
+
+test('sessão: id composto guarda a sessão de cada engine e volta no resume', async () => {
+  const enc = encodeResume({ claude: 'c1', codex: 'x1', bogus: 'z' });
+  assert.match(enc, /^unified:/);
+  assert.deepEqual(decodeResume(enc), { claude: 'c1', codex: 'x1' });
+  assert.deepEqual(decodeResume('outra-coisa'), {});
+  const created = [];
+  const u = new UnifiedEngine({
+    resume: enc,
+    available: ['claude'],
+    createMember: (id, o) => {
+      created.push([id, o.resume]);
+      return fakeMember(id, answer(id, 'ok'));
+    },
+  });
+  await u.run({ prompt: 'oi' });
+  assert.deepEqual(created, [['claude', 'c1']]);
+  assert.deepEqual(decodeResume(u.sessionId), { claude: 'claude-s', codex: 'x1' });
+  let exits = 0;
+  const v = new UnifiedEngine({ members: { claude: fakeMember('claude', answer('claude', 'a')) }, available: ['claude'], onExit: () => exits++ });
+  await v.run({ prompt: 'a' });
+  v.dispose();
+  v.dispose();
+  assert.equal(exits, 1);
+  assert.equal(v.members.claude.disposed, true);
+});
+
+test('cancelar: abortar o turno unificado não faz failover', async () => {
+  let release;
+  const members = {
+    claude: fakeMember('claude', (req) => new Promise((resolve, reject) => {
+      release = () => reject(new Error('interrompido'));
+      req.signal.addEventListener('abort', () => release());
+    })),
+    codex: fakeMember('codex', answer('codex', 'nao deveria')),
+  };
+  const u = new UnifiedEngine({ members, available: ['claude', 'codex'] });
+  const p = u.prompt([{ type: 'text', text: 'implemente algo grande' }]);
+  setTimeout(() => u.cancel(), 5);
+  const r = await p;
+  assert.equal(r.stopReason, 'cancelled');
+  assert.equal(members.codex.calls.length, 0);
+});
+
+test('modelos por camada saem das escolhas detectadas de cada provedor', () => {
+  const m = modelsFromChoices([
+    { value: 'gemini:gemini-4-flash', efforts: ['low', 'high'], defaultEffort: 'high' },
+    { value: 'gemini:gemini-4-pro', efforts: ['low', 'medium', 'high'], defaultEffort: 'high' },
+    { value: 'gpt:gpt-6-mini', efforts: ['low', 'medium'], defaultEffort: 'medium' },
+    { value: 'gpt:gpt-6-codex', efforts: ['medium', 'high'], defaultEffort: 'medium' },
+  ]);
+  assert.deepEqual(m.agy.rapido, { model: 'gemini-4-flash', effort: 'low' });
+  assert.equal(m.agy.construcao.model, 'gemini-4-pro');
+  assert.equal(m.codex.rapido.model, 'gpt-6-mini');
+  assert.equal(m.codex.construcao.model, 'gpt-6-codex');
+  assert.equal(m.codex.critico.effort, 'high');
+
+  const h = modelsFromChoices([
+    { value: 'gemini:gemini-4-flash', efforts: ['low', 'high'], defaultEffort: 'high' },
+    { value: 'gemini:gemini-4-hydrogen', efforts: ['low', 'medium', 'high'], defaultEffort: 'high' },
+  ]);
+  assert.equal(h.agy.construcao.model, 'gemini-4-hydrogen');
+  assert.equal(h.agy.critico.model, 'gemini-4-hydrogen');
+});
+
+test('limites, escolha unificada e prompt multi-IA do modo unificado', () => {
+  assert.equal(quotaOf('unified:auto'), 'unified');
+  assert.equal(pickFallback('unified:auto', [{ value: 'claude:opus' }], () => ({ exhausted: false })), null);
+  assert.equal(quotaStatus('unified', { subUsage: {}, live: {}, forced: {}, threshold: 0.95 }).exhausted, false);
+  assert.equal(unifiedChoice([]), null);
+  assert.equal(unifiedChoice(['claude', 'gpt']).value, 'unified:auto');
+  const p = orchestratorPrompt({ cwd: 'C:/p', lead: 'unified', member: 'codex', helpers: { claude: true, gemini: true } });
+  assert.match(p, /## Modo unificado/);
+  assert.match(p, /Codex/);
+  assert.match(p, /ask_claude/);
+  assert.match(p, /ask_gemini/);
+  assert.equal(/ask_gpt/.test(p), false);
+  assert.equal(DASH_RE.test(p), false);
+  const normal = orchestratorPrompt({ cwd: 'C:/p', lead: 'gemini', helpers: { claude: true } });
+  assert.equal(/Modo unificado/.test(normal), false);
+});
