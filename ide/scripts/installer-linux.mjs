@@ -92,7 +92,7 @@ const destTar = path.join(distDir, tarName);
 fs.rmSync(destTar, { force: true });
 
 console.log(`Compactando tarball portatil (${tarName})...`);
-runOrExit(spawnSync('tar', ['--force-local', '-czf', destTar, '-C', ideDir, `VSCode-linux-${arch}`], { stdio: 'inherit', shell: false }));
+runOrExit(spawnSync('tar', ['-czf', `dist/${tarName}`, `VSCode-linux-${arch}`], { cwd: ideDir, stdio: 'inherit', shell: false }));
 
 if (!fs.existsSync(destTar)) {
 	console.error(`Tarball esperado nao encontrado em ${destTar}`);
