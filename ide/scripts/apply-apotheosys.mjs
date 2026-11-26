@@ -48,6 +48,14 @@ function copyNativeSources() {
 			dest: path.join(vscodeDir, 'src', 'vs', 'platform', 'apotheosys', 'electron-main', 'apotheosysBridgeMainService.ts')
 		},
 		{
+			src: path.join(ideDir, 'src', 'apotheosys-platform', 'apotheosysBrowserExtensions.ts'),
+			dest: path.join(vscodeDir, 'src', 'vs', 'platform', 'apotheosys', 'electron-main', 'apotheosysBrowserExtensions.ts')
+		},
+		{
+			src: path.join(ideDir, 'src', 'apotheosys-platform', 'apotheosysBrowserProfiles.ts'),
+			dest: path.join(vscodeDir, 'src', 'vs', 'platform', 'apotheosys', 'electron-main', 'apotheosysBrowserProfiles.ts')
+		},
+		{
 			src: path.join(ideDir, 'src', 'apotheosys-workbench', 'apotheosysIde.contribution.ts'),
 			dest: path.join(vscodeDir, 'src', 'vs', 'workbench', 'contrib', 'apotheosys', 'browser', 'apotheosysIde.contribution.ts')
 		},
@@ -133,6 +141,56 @@ function patchElectronMainApp() {
 	}
 
 	return { filePath, status: changed ? 'aplicado' : 'ja aplicado' };
+}
+
+function patchBrowserSession() {
+	const filePath = path.join(vscodeDir, 'src', 'vs', 'platform', 'browserView', 'electron-main', 'browserSession.ts');
+	assertExists(filePath, 'browserView/electron-main/browserSession.ts');
+
+	let content = fs.readFileSync(filePath, 'utf8');
+	const eol = detectEol(content);
+	let changed = false;
+
+	const importLines = [
+		`import { loadApotheosysBrowserExtensions } from '../../apotheosys/electron-main/apotheosysBrowserExtensions.js';`,
+		`import { getActiveBrowserProfileStoragePath } from '../../apotheosys/electron-main/apotheosysBrowserProfiles.js';`
+	];
+	const importAnchor = `import { ISandboxNetworkRestrictions } from '../../sandbox/common/sandboxSettingsResolutionHelper.js';`;
+	for (const importLine of importLines) {
+		if (content.includes(importLine)) {
+			continue;
+		}
+		if (!content.includes(importAnchor)) {
+			throw new Error(`Ancora de import nao encontrada em ${filePath}`);
+		}
+		content = content.replace(importAnchor, `${importAnchor}${eol}${importLine}`);
+		changed = true;
+	}
+
+	const profileAnchor = `		const electronSession = session.fromPartition('persist:vscode-browser');\n		return BrowserSession._bySession.get(electronSession)\n			?? instantiationService.createInstance(BrowserSession, 'global', electronSession, BrowserViewStorageScope.Global, undefined, undefined);`.replace(/\n/g, eol);
+	const profileReplacement = `		const profilePath = getActiveBrowserProfileStoragePath();\n		const electronSession = profilePath ? session.fromPath(profilePath) : session.fromPartition('persist:vscode-browser');\n		const id = profilePath ? \`global:\${profilePath}\` : 'global';\n		return BrowserSession._bySession.get(electronSession)\n			?? instantiationService.createInstance(BrowserSession, id, electronSession, BrowserViewStorageScope.Global, undefined, undefined);`.replace(/\n/g, eol);
+	if (!content.includes('getActiveBrowserProfileStoragePath()') || content.includes(profileAnchor)) {
+		if (!content.includes(profileAnchor)) {
+			throw new Error(`Ancora do perfil global nao encontrada em ${filePath}`);
+		}
+		content = content.replace(profileAnchor, profileReplacement);
+		changed = true;
+	}
+
+	const configureAnchor = `	private configure(): void {${eol}		this._permissions.configure(this.electronSession);`;
+	const configureReplacement = `	private configure(): void {${eol}		void loadApotheosysBrowserExtensions(this.electronSession, this.storageScope === BrowserViewStorageScope.Agent);${eol}		this._permissions.configure(this.electronSession);`;
+	if (!content.includes('loadApotheosysBrowserExtensions(this.electronSession')) {
+		if (!content.includes(configureAnchor)) {
+			throw new Error(`Ancora de configure() nao encontrada em ${filePath}`);
+		}
+		content = content.replace(configureAnchor, configureReplacement);
+		changed = true;
+	}
+
+	if (changed) {
+		fs.writeFileSync(filePath, content, 'utf8');
+	}
+	return changed ? 'aplicado' : 'ja aplicado';
 }
 
 function copyExtensionBuiltin() {
@@ -420,6 +478,7 @@ function main() {
 	const dropTargetPatch = patchEditorDropTarget();
 	const auxBarPatch = patchAuxiliaryBarPart();
 	const sideBarPatch = patchSidebarPart();
+	const browserSessionPatch = patchBrowserSession();
 	const extResult = copyExtensionBuiltin();
 	const icoAsset = applyIcons();
 	const themeDir = copyThemeBuiltin();
@@ -435,6 +494,7 @@ function main() {
 	console.log(`- editorDropTarget.ts: ${dropTargetPatch}`);
 	console.log(`- auxiliaryBarPart.ts: ${auxBarPatch}`);
 	console.log(`- sidebarPart.ts: ${sideBarPatch}`);
+	console.log(`- browserSession.ts: ${browserSessionPatch}`);
 	console.log(`- extensao built-in copiada: ${extResult.copiedFiles} arquivos em extensions/apotheosys`);
 	console.log(`- tema built-in: ${path.relative(vscodeDir, themeDir)}`);
 	console.log(`- build com pouca memoria: ${lowMemoryPatch}`);

@@ -1772,7 +1772,7 @@
   let mentions = [];
   let popMode = null;
   let mentionStart = -1;
-  const MENTION_KIND = { agent: 'Agente', ia: 'IA', skill: 'Skill' };
+  const MENTION_KIND = { agent: 'Agente', ia: 'IA', skill: 'Skill', tool: 'Navegador' };
 
   function hidePopup() {
     slashEl.hidden = true;

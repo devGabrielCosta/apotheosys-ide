@@ -48,6 +48,11 @@
           "id": "apotheosys-hub",
           "title": "Apotheosys",
           "icon": "media/icon.svg"
+        },
+        {
+          "id": "apotheosys-browser",
+          "title": "Navegador",
+          "icon": "media/browser.svg"
         }
       ]
     },
@@ -100,6 +105,13 @@
           "id": "apotheosys.panels",
           "name": "Painéis",
           "visibility": "collapsed"
+        }
+      ],
+      "apotheosys-browser": [
+        {
+          "type": "webview",
+          "id": "apotheosys.browser",
+          "name": "Navegador"
         }
       ]
     },
@@ -191,6 +203,11 @@
         "command": "apotheosys.gitGraph",
         "title": "Apotheosys: Abrir Git Graph",
         "icon": "$(git-merge)"
+      },
+      {
+        "command": "apotheosys.browser.open",
+        "title": "Apotheosys: Abrir navegador",
+        "icon": "$(globe)"
       }
     ],
     "menus": {
@@ -441,6 +458,41 @@
           },
           "default": [],
           "description": "Skills desligadas no Apotheosys."
+        },
+        "apotheosys.browser.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Conecta as IAs a um Chrome real (ferramentas browser_* e menção @browser no chat)."
+        },
+        "apotheosys.browser.target": {
+          "type": "string",
+          "enum": [
+            "ide",
+            "chrome",
+            "chrome-isolado"
+          ],
+          "enumDescriptions": [
+            "Na Apotheosys IDE, abas do navegador integrado no painel central. Fora dela, o seu Chrome.",
+            "Sempre o seu Chrome de verdade, com os seus logins (ative uma vez em chrome://inspect/#remote-debugging).",
+            "Um Chrome separado com perfil próprio da Apotheosys (~/.apotheosys/chrome-profile)."
+          ],
+          "default": "ide",
+          "description": "Onde as IAs abrem as páginas quando usam @browser."
+        },
+        "apotheosys.browser.chromePath": {
+          "type": "string",
+          "default": "",
+          "description": "Caminho do Chrome, Edge, Chromium ou Brave. Vazio = procura sozinho."
+        },
+        "apotheosys.browser.port": {
+          "type": "number",
+          "default": 9333,
+          "description": "Porta de depuração do Chrome isolado (modo chrome-isolado)."
+        },
+        "apotheosys.browser.connectUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Conectar a um navegador já aberto com --remote-debugging-port, ex.: http://127.0.0.1:9222. Vazio = a Apotheosys abre o próprio."
         },
         "apotheosys.nodePath": {
           "type": "string",

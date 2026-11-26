@@ -14,6 +14,8 @@ const READ_ONLY_TOOLS = new Set([
   "ide_config_get",
 ]);
 
+const EXTENSION_FIRST = new Set(["ide_terminal_create", "ide_terminal_run"]);
+
 const CONDITIONAL_READ_TOOLS = new Set([
   "ide_debug_breakpoints",
   "ide_command",
@@ -177,7 +179,7 @@ const ALL_TOOLS = [
       properties: {
         name: { type: "string", description: "Nome do terminal." },
         cwd: { type: "string", description: "Diretório de trabalho inicial." },
-        show: { type: "boolean", description: "true para exibir o terminal (padrão true)." },
+        show: { type: "boolean", description: "true para exibir o terminal. Padrão: roda escondido, sem abrir o painel." },
         command: { type: "string", description: "Comando opcional para executar ao criar." },
       },
     },
@@ -189,9 +191,9 @@ const ALL_TOOLS = [
       type: "object",
       properties: {
         command: { type: "string", description: "Comando a executar no terminal." },
-        name: { type: "string", description: "Nome do terminal alvo (usa o ativo ou cria um novo se omitido)." },
+        name: { type: "string", description: "Nome do terminal alvo (padrão: o terminal escondido \"Apotheosys\")." },
         cwd: { type: "string", description: "Diretório caso um novo terminal precise ser criado." },
-        show: { type: "boolean", description: "true para exibir o terminal." },
+        show: { type: "boolean", description: "true para exibir o terminal. Padrão: roda escondido, sem abrir o painel nem usar o terminal do usuário." },
         timeoutMs: { type: "number", description: "Tempo máximo em milissegundos para captura (padrão 30000)." },
       },
       required: ["command"],
@@ -633,6 +635,7 @@ async function call(name, args) {
     return text(err.message, true);
   }
   let bridges = discoverBridges();
+  if (EXTENSION_FIRST.has(name)) bridges = [...bridges.filter((b) => b.kind === "extension"), ...bridges.filter((b) => b.kind !== "extension")];
   if (req.extensionOnly) bridges = bridges.filter((b) => b.kind === "extension");
   if (req.nativeOnly) bridges = bridges.filter((b) => b.kind === "native");
   if (!bridges.length) {

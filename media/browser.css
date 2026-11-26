@@ -1,0 +1,82 @@
+.br-go {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.br-url {
+  flex: 1;
+  min-width: 0;
+  background: var(--input-bg);
+  color: var(--fg);
+  border: 1px solid var(--input-border);
+  border-radius: 4px;
+  padding: 3px 8px;
+  font: inherit;
+}
+.br-url:focus {
+  outline: 1px solid var(--focus);
+  outline-offset: -1px;
+}
+.br-actions {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.br-actions .btn {
+  flex: 1;
+}
+.br-hint {
+  color: var(--muted);
+  font-size: 0.88em;
+  margin-bottom: 12px;
+}
+.br-sec {
+  color: var(--muted);
+  font-size: 0.82em;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 6px 0 4px;
+  border-top: 1px solid var(--border);
+}
+.br-list {
+  display: flex;
+  flex-direction: column;
+}
+.br-item {
+  display: flex;
+  align-items: center;
+  border-radius: 4px;
+}
+.br-item:hover {
+  background: var(--soft);
+}
+.br-link {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 3px 6px;
+}
+.br-x {
+  visibility: hidden;
+  padding: 0 6px;
+  color: var(--muted);
+}
+.br-item:hover .br-x {
+  visibility: visible;
+}
+.br-link.sel {
+  color: var(--apo-green);
+  font-weight: 600;
+}
+.br-dim {
+  color: var(--muted);
+  font-size: 0.85em;
+}
+.br-profiles {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 4px;
+}

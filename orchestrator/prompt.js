@@ -146,6 +146,18 @@ function ideControlSection(ideControl) {
   );
 }
 
+function browserSection(browser) {
+  if (!browser) return '';
+  return (
+    '\n## Navegador conectado (servidor "apotheosys-browser")\n' +
+    'Você controla um navegador real e visível para o usuário: na Apotheosys IDE são as abas do navegador integrado, dentro do editor; fora dela, o Chrome do próprio usuário, com os logins dele (na primeira conexão o Chrome pede para ele permitir). Use quando o usuário escrever @browser ou pedir para abrir, testar ou ler um site:\n' +
+    '- Abrir e trocar: `browser_status`, `browser_new_tab`, `browser_tabs`, `browser_select_tab`, `browser_close_tab`, `browser_navigate` (url, "back", "forward" ou "reload").\n' +
+    '- Ler: `browser_snapshot` devolve o texto e os elementos numerados [n]; `browser_screenshot` tira print.\n' +
+    '- Agir: `browser_click` e `browser_type` pelo número [n] do último snapshot, `browser_press_key`, `browser_scroll`, `browser_wait` e `browser_eval`.\n' +
+    '- Depois de cada ação que muda a página, rode `browser_snapshot` de novo antes de usar os números. Nunca digite senhas que você inventou; se o site pedir login, peça para o usuário entrar na aba do navegador. No Chrome do usuário, confirme com ele antes de comprar, pagar, enviar mensagens, publicar ou apagar qualquer coisa.\n'
+  );
+}
+
 function secretsSection() {
   return (
     '\n## Segredos\n' +
@@ -215,7 +227,7 @@ function projectOrchestratorSection(singlePerProject) {
   );
 }
 
-function orchestratorPrompt({ cwd, lead: rawLead, member, helpers: rawHelpers = {}, access, kb, repos, repoMap, routing, verify, ideControl, singlePerProject }) {
+function orchestratorPrompt({ cwd, lead: rawLead, member, helpers: rawHelpers = {}, access, kb, repos, repoMap, routing, verify, ideControl, browser, singlePerProject }) {
   const unified = rawLead === 'unified';
   const lead = unified ? MEMBER_LEAD[member] || 'claude' : rawLead;
   const helpers = rawHelpers || {};
@@ -308,7 +320,7 @@ Um "não encontrei" com o que foi tentado é uma resposta válida; varrer o disc
 Nunca mande o agente procurar fora da pasta do projeto, a não ser que a tarefa peça.
 
 ${toolHygieneSection()}${editParallelSection(repos, lead, geminiCanEdit)}
-${unified ? unifiedSection(lead) : ''}${projectOrchestratorSection(singlePerProject)}${subagentsSection(lead)}${verifySection(verify, repoMap, hasGit)}${accessSection(access)}${knowledgeSection(kb, access)}${ideControlSection(ideControl)}${selfImproveSection(access, ideControl, kb)}${secretsSection()}
+${unified ? unifiedSection(lead) : ''}${projectOrchestratorSection(singlePerProject)}${subagentsSection(lead)}${verifySection(verify, repoMap, hasGit)}${accessSection(access)}${knowledgeSection(kb, access)}${ideControlSection(ideControl)}${browserSection(browser)}${selfImproveSection(access, ideControl, kb)}${secretsSection()}
 ## Autonomia
 O usuário escolhe na aba e o valor chega no início da mensagem como [autonomia: X]. Vale até mudar.
 - perguntar: antes de criar agentes, mostre o plano em até 4 linhas (quem, motor, objetivo) e

@@ -1573,6 +1573,10 @@ a.loc {
   color: var(--apo-green);
   border-color: color-mix(in srgb, var(--apo-green) 45%, transparent);
 }
+.mk-tool {
+  color: var(--apo-blue);
+  border-color: color-mix(in srgb, var(--apo-blue) 45%, transparent);
+}
 .io-label {
   font-size: 0.78em;
   text-transform: uppercase;

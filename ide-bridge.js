@@ -135,6 +135,23 @@ function readJsonBody(req) {
   });
 }
 
+function waitShellIntegration(term, ms) {
+  if (term.shellIntegration || typeof vscode.window.onDidChangeTerminalShellIntegration !== 'function') return Promise.resolve();
+  return new Promise((resolve) => {
+    let sub = null;
+    const timer = setTimeout(() => {
+      if (sub) sub.dispose();
+      resolve();
+    }, ms);
+    sub = vscode.window.onDidChangeTerminalShellIntegration((ev) => {
+      if (ev.terminal !== term) return;
+      clearTimeout(timer);
+      sub.dispose();
+      resolve();
+    });
+  });
+}
+
 class IdeBridge {
   constructor(opts) {
     const cfg = opts || {};
@@ -956,8 +973,8 @@ class IdeBridge {
   actionTerminalCreate(params) {
     const name = String(params.name || 'Apotheosys');
     const cwd = params.cwd ? this.resolveFilePath(params.cwd) : this.getCwd();
-    const term = vscode.window.createTerminal({ name, cwd });
-    const shown = params.show !== false;
+    const shown = params.show === true;
+    const term = vscode.window.createTerminal({ name, cwd, hideFromUser: !shown });
     if (shown) term.show(true);
     if (params.command) term.sendText(String(params.command), true);
     return {
@@ -972,18 +989,16 @@ class IdeBridge {
     const command = String(params.command || '').trim();
     if (!command) throw new Error('Informe "command" para executar no terminal.');
     const timeoutMs = clamp(Number(params.timeoutMs) || DEFAULT_RUN_TIMEOUT_MS, 1000, 120000);
-    let term = null;
-    if (params.name) {
-      const target = String(params.name).toLowerCase();
-      term = vscode.window.terminals.find((t) => t.name === params.name) || vscode.window.terminals.find((t) => t.name.toLowerCase() === target);
-    } else {
-      term = vscode.window.activeTerminal || null;
-    }
+    const shown = params.show === true;
+    const wanted = String(params.name || 'Apotheosys');
+    const target = wanted.toLowerCase();
+    let term = vscode.window.terminals.find((t) => t.name === wanted) || vscode.window.terminals.find((t) => t.name.toLowerCase() === target) || null;
     if (!term) {
       const cwd = params.cwd ? this.resolveFilePath(params.cwd) : this.getCwd();
-      term = vscode.window.createTerminal({ name: String(params.name || 'Apotheosys'), cwd });
+      term = vscode.window.createTerminal({ name: wanted, cwd, hideFromUser: !shown });
     }
-    if (params.show !== false) term.show(true);
+    if (shown) term.show(true);
+    await waitShellIntegration(term, 8000);
 
     if (term.shellIntegration && typeof term.shellIntegration.executeCommand === 'function') {
       const execution = term.shellIntegration.executeCommand(command);

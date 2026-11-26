@@ -688,12 +688,13 @@ class ApotheosysIdeContribution extends Disposable implements IWorkbenchContribu
 		const executable = typeof params['shellPath'] === 'string' ? params['shellPath'] : undefined;
 		const args = Array.isArray(params['shellArgs']) ? params['shellArgs'].map(String) : undefined;
 
+		const visible = params['show'] === true || params['reveal'] === true;
 		const instance = await this.terminalService.createTerminal({
-			config: { name, executable, args, cwd },
+			config: { name, executable, args, cwd, hideFromUser: !visible },
 			cwd
 		});
 
-		if (params['reveal'] !== false) {
+		if (visible) {
 			await this.terminalService.revealTerminal(instance, params['focus'] !== true);
 		}
 
@@ -708,17 +709,18 @@ class ApotheosysIdeContribution extends Disposable implements IWorkbenchContribu
 			throw new Error('Parametro command obrigatorio');
 		}
 
-		let instance = this.findTerminal(params);
+		const visible = params['show'] === true || params['reveal'] === true;
+		const name = typeof params['name'] === 'string' ? params['name'] : 'Apotheosys';
+		let instance = this.findTerminal({ ...params, name });
 		if (!instance) {
 			const cwd = typeof params['cwd'] === 'string' ? params['cwd'] : undefined;
-			const name = typeof params['name'] === 'string' ? params['name'] : undefined;
 			instance = await this.terminalService.createTerminal({
-				config: { name, cwd },
+				config: { name, cwd, hideFromUser: !visible },
 				cwd
 			});
 		}
 
-		if (params['reveal'] !== false) {
+		if (visible) {
 			await this.terminalService.revealTerminal(instance, params['focus'] !== true);
 		}
 

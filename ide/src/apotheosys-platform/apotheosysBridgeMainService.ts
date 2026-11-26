@@ -1,18 +1,173 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as http from 'http';
+import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import { BrowserWindow, IpcMainEvent } from 'electron';
-import { Disposable } from '../../../base/common/lifecycle.js';
+import { Disposable, DisposableStore } from '../../../base/common/lifecycle.js';
 import { validatedIpcMain } from '../../../base/parts/ipc/electron-main/ipcMain.js';
 import { ILogService } from '../../log/common/log.js';
+import { IBrowserViewGroupMainService } from '../../browserView/electron-main/browserViewGroupMainService.js';
+import { getAgentBrowserViewCreationDefaults } from '../../browserView/common/browserView.js';
+import { CDPRequest } from '../../browserView/common/cdp/types.js';
 
 export const APOTHEOSYS_IDE_REQUEST_CHANNEL = 'vscode:apotheosys-ide-request';
 export const APOTHEOSYS_IDE_RESPONSE_CHANNEL = 'vscode:apotheosys-ide-response';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const CDP_SESSION_ID = 'apotheosys';
+const MAX_WS_BUFFER_BYTES = 64 * 1024 * 1024;
+
+function wsFrame(op: number, payload: Buffer): Buffer {
+	const len = payload.length;
+	let header: Buffer;
+	if (len < 126) {
+		header = Buffer.from([0x80 | op, len]);
+	} else if (len < 65536) {
+		header = Buffer.alloc(4);
+		header[0] = 0x80 | op;
+		header[1] = 126;
+		header.writeUInt16BE(len, 2);
+	} else {
+		header = Buffer.alloc(10);
+		header[0] = 0x80 | op;
+		header[1] = 127;
+		header.writeBigUInt64BE(BigInt(len), 2);
+	}
+	return Buffer.concat([header, payload]);
+}
+
+class WsServerConnection {
+	private chunks: Buffer[] = [];
+	private size = 0;
+	private frags: Buffer[] = [];
+	private closed = false;
+
+	constructor(
+		private readonly socket: net.Socket,
+		head: Buffer,
+		private readonly onText: (text: string) => void,
+		private readonly onClose: () => void
+	) {
+		socket.setNoDelay(true);
+		socket.on('data', (d: Buffer) => this.push(d));
+		const end = () => this.finish();
+		socket.on('close', end);
+		socket.on('end', end);
+		socket.on('error', end);
+		if (head && head.length) {
+			this.push(Buffer.from(head));
+		}
+	}
+
+	private push(d: Buffer): void {
+		this.chunks.push(d);
+		this.size += d.length;
+		if (this.size > MAX_WS_BUFFER_BYTES) {
+			this.close();
+			return;
+		}
+		this.parse();
+	}
+
+	private parse(): void {
+		for (; ;) {
+			if (this.closed || this.size < 2) {
+				return;
+			}
+			if (this.chunks.length > 1) {
+				this.chunks = [Buffer.concat(this.chunks)];
+			}
+			const buf = this.chunks[0];
+			const fin = (buf[0] & 0x80) !== 0;
+			const op = buf[0] & 0x0f;
+			const masked = (buf[1] & 0x80) !== 0;
+			let len = buf[1] & 0x7f;
+			let off = 2;
+			if (len === 126) {
+				if (buf.length < 4) {
+					return;
+				}
+				len = buf.readUInt16BE(2);
+				off = 4;
+			} else if (len === 127) {
+				if (buf.length < 10) {
+					return;
+				}
+				len = Number(buf.readBigUInt64BE(2));
+				off = 10;
+			}
+			if (!masked) {
+				this.close();
+				return;
+			}
+			if (buf.length < off + 4 + len) {
+				return;
+			}
+			const mask = buf.subarray(off, off + 4);
+			const payload = Buffer.from(buf.subarray(off + 4, off + 4 + len));
+			for (let i = 0; i < payload.length; i++) {
+				payload[i] ^= mask[i & 3];
+			}
+			const rest = buf.subarray(off + 4 + len);
+			this.chunks = rest.length ? [rest] : [];
+			this.size = rest.length;
+			if (op === 0x8) {
+				this.close();
+				return;
+			}
+			if (op === 0x9) {
+				this.write(0xa, payload);
+				continue;
+			}
+			if (op === 0xa) {
+				continue;
+			}
+			this.frags.push(payload);
+			if (fin) {
+				const text = Buffer.concat(this.frags).toString('utf8');
+				this.frags = [];
+				this.onText(text);
+			}
+		}
+	}
+
+	private write(op: number, payload: Buffer): void {
+		if (this.closed || this.socket.destroyed) {
+			return;
+		}
+		this.socket.write(wsFrame(op, payload));
+	}
+
+	send(text: string): void {
+		this.write(0x1, Buffer.from(text, 'utf8'));
+	}
+
+	close(): void {
+		if (!this.closed && !this.socket.destroyed) {
+			try {
+				this.socket.write(wsFrame(0x8, Buffer.alloc(0)));
+			} catch {
+			}
+		}
+		try {
+			this.socket.end();
+		} catch {
+		}
+		this.finish();
+	}
+
+	private finish(): void {
+		if (this.closed) {
+			return;
+		}
+		this.closed = true;
+		this.onClose();
+	}
+}
 
 interface IBridgeRpcRequest {
 	readonly action: string;
@@ -39,9 +194,11 @@ export class ApotheosysBridgeMainService extends Disposable {
 	private readonly server: http.Server;
 	private readonly ipcListener: (event: IpcMainEvent, response: IBridgeIpcResponse) => void;
 	private url: string | undefined;
+	private readonly cdpConnections = new Set<WsServerConnection>();
 
 	constructor(
-		@ILogService private readonly logService: ILogService
+		@ILogService private readonly logService: ILogService,
+		@IBrowserViewGroupMainService private readonly browserViewGroupMainService: IBrowserViewGroupMainService
 	) {
 		super();
 
@@ -71,6 +228,10 @@ export class ApotheosysBridgeMainService extends Disposable {
 			void this.handleHttpRequest(req, res);
 		});
 
+		this.server.on('upgrade', (req: http.IncomingMessage, socket: net.Socket, head: Buffer) => {
+			void this.handleCdpUpgrade(req, socket, head);
+		});
+
 		this.server.on('error', err => {
 			this.logService.error('[ApotheosysBridgeMainService] erro no servidor HTTP:', err);
 		});
@@ -83,6 +244,7 @@ export class ApotheosysBridgeMainService extends Disposable {
 			this.url = `http://127.0.0.1:${address.port}`;
 			process.env['APO_IDE_NATIVE_URL'] = this.url;
 			process.env['APO_IDE_NATIVE_TOKEN'] = this.token;
+			process.env['APO_IDE_BROWSER_URL'] = `${this.url}/cdp/${this.token}`;
 			this.writeBridgeInfo(this.url);
 			this.logService.info(`[ApotheosysBridgeMainService] ativo em ${this.url}`);
 		});
@@ -170,7 +332,90 @@ export class ApotheosysBridgeMainService extends Disposable {
 		res.end(data);
 	}
 
+	private cdpRoute(rawUrl: string | undefined): string | undefined {
+		const match = /^\/cdp\/([0-9a-f]+)(\/[^?]*)?/.exec(rawUrl || '');
+		if (!match) {
+			return undefined;
+		}
+		const provided = Buffer.from(match[1], 'utf8');
+		const expected = Buffer.from(this.token, 'utf8');
+		if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) {
+			return undefined;
+		}
+		return (match[2] || '/').replace(/\/+$/, '') || '/';
+	}
+
+	private handleCdpHttp(route: string, res: http.ServerResponse): void {
+		if (route === '/json/version') {
+			this.sendJson(res, 200, {
+				'Browser': 'Apotheosys IDE (navegador integrado)',
+				'Protocol-Version': '1.3',
+				'webSocketDebuggerUrl': `${(this.url || '').replace(/^http/, 'ws')}/cdp/${this.token}/ws`
+			});
+			return;
+		}
+		this.sendJson(res, 404, { ok: false, error: 'Endpoint CDP nao encontrado' });
+	}
+
+	private async handleCdpUpgrade(req: http.IncomingMessage, socket: net.Socket, head: Buffer): Promise<void> {
+		const route = this.cdpRoute(req.url);
+		const key = req.headers['sec-websocket-key'];
+		if (route !== '/ws' || typeof key !== 'string') {
+			socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n');
+			return;
+		}
+		const win = this.resolveTargetWindow({});
+		if (!win) {
+			socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n');
+			return;
+		}
+		let groupId: string;
+		try {
+			groupId = await this.browserViewGroupMainService.createGroup(
+				{ audience: { type: 'agent', sessionId: CDP_SESSION_ID } },
+				{
+					host: { windowId: win.id },
+					...getAgentBrowserViewCreationDefaults(CDP_SESSION_ID, CDP_SESSION_ID)
+				}
+			);
+		} catch (err) {
+			this.logService.error('[ApotheosysBridgeMainService] falha ao criar grupo do navegador integrado:', err);
+			socket.end('HTTP/1.1 500 Internal Server Error\r\n\r\n');
+			return;
+		}
+		const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
+		socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+		const store = new DisposableStore();
+		const connection: WsServerConnection = new WsServerConnection(socket, head, text => {
+			let message: CDPRequest;
+			try {
+				message = JSON.parse(text) as CDPRequest;
+			} catch {
+				return;
+			}
+			if (!message || typeof message.id !== 'number' || typeof message.method !== 'string') {
+				return;
+			}
+			this.browserViewGroupMainService.sendCDPMessage(groupId, message).catch(err => {
+				const error = { code: -32000, message: err instanceof Error ? err.message : String(err) };
+				connection.send(JSON.stringify({ id: message.id, error, sessionId: message.sessionId }));
+			});
+		}, () => {
+			this.cdpConnections.delete(connection);
+			store.dispose();
+			this.browserViewGroupMainService.destroyGroup(groupId).catch(() => undefined);
+		});
+		this.cdpConnections.add(connection);
+		store.add(this.browserViewGroupMainService.onDynamicCDPMessage(groupId)(msg => connection.send(JSON.stringify(msg))));
+		store.add(this.browserViewGroupMainService.onDynamicDidDestroy(groupId)(() => connection.close()));
+	}
+
 	private async handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+		const cdpRoute = this.cdpRoute(req.url);
+		if (cdpRoute) {
+			this.handleCdpHttp(cdpRoute, res);
+			return;
+		}
 		if (!this.isAuthorized(req)) {
 			this.sendJson(res, 401, { ok: false, error: 'Nao autorizado' });
 			return;
@@ -363,6 +608,9 @@ export class ApotheosysBridgeMainService extends Disposable {
 			entry.reject(new Error('Servico encerrado'));
 		}
 		this.pending.clear();
+		for (const connection of [...this.cdpConnections]) {
+			connection.close();
+		}
 		try {
 			this.server.close();
 		} catch {

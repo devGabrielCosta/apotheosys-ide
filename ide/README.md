@@ -10,7 +10,7 @@ Fork proprio do Code-OSS com controle nativo integrado no processo Electron Main
 - `ide/src/apotheosys-workbench/apotheosysLayouts.contribution.ts` e `media/apotheosysLayouts.css`: presets de layout nativos, barra superior unica de abas do chat estilo navegador e arraste nativo de abas (`_apotheosys.tabDrag`) para editor central, splits, snap zones e janelas flutuantes.
 - `ide/src/apotheosys-theme/`: tema escuro padrao `Apotheosys Dark` copiado como extensao built-in.
 - `ide/src/launcher/ApotheosysLauncher.cs` e `ide/assets/apotheosys.ico`: lancador Windows e icone oficial da IDE.
-- `ide/scripts/`: scripts de automacao para verificar ambiente, clonar Code-OSS, aplicar patches, rodar em dev, empacotar, atualizar bundle incrementalmente e gerar o instalador Windows.
+- `ide/scripts/`: scripts de automacao para verificar ambiente, clonar Code-OSS, aplicar patches, rodar em dev, empacotar, atualizar bundle incrementalmente e gerar os instaladores Windows (`.exe`) e Linux (tarball).
 
 ## Como usar
 
@@ -55,6 +55,14 @@ node ide/scripts/refresh.mjs
 ```bash
 node ide/scripts/installer.mjs
 ```
+
+8. Gerar o pacote Linux (tarball portatil `ide/dist/ApotheosysIDE-linux-x64.tar.gz`). O script empacota `ide/VSCode-linux-x64` e compacta com `tar`; funciona a partir do Windows porque o Electron de Linux e baixado pelo gulp. Pacotes nativos `.deb`/`.rpm` precisam de ferramentas Linux (`dpkg`, `rpmbuild`) e so saem rodando num Linux ou container.
+
+```bash
+node ide/scripts/installer-linux.mjs
+```
+
+Para instalar no Linux: extraia o tarball e rode o binario na raiz da pasta extraida.
 
 ## Seguranca do Bridge Nativo
 

@@ -27,6 +27,7 @@ const { IdeBridge } = require('./ide-bridge');
 const { registerInlineEdit } = require('./inline-edit');
 const { UiRegistry, openPanelTab } = require('./ui-registry');
 const { registerSideViews } = require('./side-views');
+const { registerBrowserView } = require('./browser-view');
 const proc = require('./lib/proc');
 
 let VaultCtor = null;
@@ -34,7 +35,7 @@ try {
   ({ Vault: VaultCtor } = require('./vault'));
 } catch {}
 
-const RESERVED_MCPS = new Set(['apotheosys', 'apotheosys-ide', 'claude', 'gemini', 'gpt']);
+const RESERVED_MCPS = new Set(['apotheosys', 'apotheosys-ide', 'apotheosys-browser', 'claude', 'gemini', 'gpt']);
 const IDE_PLAN_TOOLS = [
   'ide_state',
   'ide_editor_read',
@@ -2652,6 +2653,7 @@ class ApotheosysProvider {
       routing,
       verify,
       ideControl: true,
+      browser: config().get('browser.enabled', true) !== false,
       singlePerProject: this.singlePerProjectEnabled(),
     });
     this.lastSystemPromptLen = systemPrompt.length;
@@ -2689,6 +2691,15 @@ class ApotheosysProvider {
       file: 'ide-control-server.mjs',
       env: ideEnv,
     };
+    const browserOn = c.get('browser.enabled', true) !== false;
+    const browserEnv = { APO_ACCESS: bridgeAccess.level, APO_BROWSER_PORT: String(Number(c.get('browser.port', 9333)) || 9333) };
+    if (c.get('browser.chromePath')) browserEnv.APO_CHROME_PATH = String(c.get('browser.chromePath'));
+    if (c.get('browser.connectUrl')) browserEnv.APO_BROWSER_URL = String(c.get('browser.connectUrl'));
+    else if (c.get('browser.target', 'ide') === 'ide' && process.env.APO_IDE_BROWSER_URL) browserEnv.APO_BROWSER_URL = process.env.APO_IDE_BROWSER_URL;
+    browserEnv.APO_BROWSER_MODE = c.get('browser.target', 'ide') === 'chrome-isolado' ? 'own' : 'user';
+    const browserServer = { file: 'browser-server.mjs', env: browserEnv };
+    const browserTools = browserOn ? ['mcp__apotheosys-browser'] : [];
+    const ownServers = () => [['apotheosys', apoServer], ['apotheosys-ide', ideServer], ...(browserOn ? [['apotheosys-browser', browserServer]] : [])];
     const ideTools = (bridgeAccess.level === 'plan' ? IDE_PLAN_TOOLS : IDE_ALL_TOOLS).map((t) => `mcp__apotheosys-ide__${t}`);
     const apoTools = [
       'memory_search',
@@ -2729,7 +2740,7 @@ class ApotheosysProvider {
     const mcpPath = (f) => path.join(this.context.extensionPath, 'mcp', f);
     const rt = nodeRuntime();
     const toAcpList = (leadKind) => [
-      ...[...bridgeIdsFor(leadKind).map((id) => [id, bridges[id]]), ['apotheosys', apoServer], ['apotheosys-ide', ideServer]].map(([name, b]) => ({
+      ...[...bridgeIdsFor(leadKind).map((id) => [id, bridges[id]]), ...ownServers()].map(([name, b]) => ({
         name,
         command: rt.command,
         args: [mcpPath(b.file)],
@@ -2743,7 +2754,7 @@ class ApotheosysProvider {
       })),
     ];
     const toPlainList = (leadKind) =>
-      [...bridgeIdsFor(leadKind).map((id) => [id, bridges[id]]), ['apotheosys', apoServer], ['apotheosys-ide', ideServer]]
+      [...bridgeIdsFor(leadKind).map((id) => [id, bridges[id]]), ...ownServers()]
         .map(([name, b]) => ({ name, command: rt.command, args: [mcpPath(b.file)], env: { ...rt.env, ...b.env } }))
         .concat(customMcps.map((s) => ({ name: s.name, command: s.command, args: Array.isArray(s.args) ? s.args.map(String) : [], env: s.env && typeof s.env === 'object' ? { ...s.env } : {} })));
     const acpServers = toAcpList(kind);
@@ -2777,11 +2788,12 @@ class ApotheosysProvider {
             routing,
             verify,
             ideControl: true,
+            browser: config().get('browser.enabled', true) !== false,
             singlePerProject: this.singlePerProjectEnabled(),
           }),
         resume: resumeFrom && resumeFrom.sessionId,
         mcpServers: (id) => toPlainList(leadOf[id] || id),
-        allowedTools: (id) => (id === 'claude' ? [...bridgeIdsFor('claude').map((b) => `mcp__${b}__ask_${b}`), ...apoTools, ...ideTools, ...customMcps.map((s) => `mcp__${s.name}`)] : undefined),
+        allowedTools: (id) => (id === 'claude' ? [...bridgeIdsFor('claude').map((b) => `mcp__${b}__ask_${b}`), ...apoTools, ...ideTools, ...browserTools, ...customMcps.map((s) => `mcp__${s.name}`)] : undefined),
         available: () => this.unifiedMembers(),
         statusOf: (id) => this.quota(QUOTA_OF[id]),
         onLimit: (id, quotaKey) => this.forceExhausted(quotaKey, 'deu erro de limite', this.quota(quotaKey).until || null),
@@ -2819,6 +2831,7 @@ class ApotheosysProvider {
       });
       mcpServers.apotheosys = { type: 'stdio', command: rt.command, args: [mcpPath(apoServer.file)], env: { ...rt.env, ...apoServer.env } };
       mcpServers['apotheosys-ide'] = { type: 'stdio', command: rt.command, args: [mcpPath(ideServer.file)], env: { ...rt.env, ...ideServer.env } };
+      if (browserOn) mcpServers['apotheosys-browser'] = { type: 'stdio', command: rt.command, args: [mcpPath(browserServer.file)], env: { ...rt.env, ...browserServer.env } };
       customMcps.forEach((s) => {
         if (mcpServers[s.name]) return;
         mcpServers[s.name] = {
@@ -2838,7 +2851,7 @@ class ApotheosysProvider {
         baseTotals: resumeFrom && resumeFrom.totals,
         exe: c.get('claudePath'),
         mcpConfig: { mcpServers },
-        allowedTools: [...bridgeIds.map((id) => `mcp__${id}__ask_${id}`), ...apoTools, ...ideTools],
+        allowedTools: [...bridgeIds.map((id) => `mcp__${id}__ask_${id}`), ...apoTools, ...ideTools, ...browserTools],
         tools,
       });
     }
@@ -3132,6 +3145,7 @@ class ApotheosysProvider {
     ['claude', 'gemini', 'gpt'].forEach((id) => {
       if (this.helperAvailable(id)) list.push({ kind: 'ia', name: id, description: `Usar o ${PROVIDERS[id].name} como agente` });
     });
+    if (config().get('browser.enabled', true) !== false) list.push({ kind: 'tool', name: 'browser', description: 'Controlar o navegador (abrir aba, navegar, ler, clicar, digitar, print)' });
     if (k.skillsOn) this.skills.list(kbCwd, k.disabledSkills).filter((s) => s.enabled).forEach((s) => list.push({ kind: 'skill', name: s.name, description: s.description }));
     return list;
   }
@@ -3157,6 +3171,8 @@ class ApotheosysProvider {
         if (!this.helperAvailable(it.name)) return;
         const self = lead === it.name;
         lines.push(`- @${it.name}: o usuário quer o ${PROVIDERS[it.name].name} trabalhando nisso. ${self ? 'Você é ele: faça você mesmo ou com seus próprios agentes.' : `Delegue com ask_${it.name}.`}`);
+      } else if (it.kind === 'tool' && it.name === 'browser') {
+        lines.push('- @browser: o usuário quer que você use o navegador conectado (servidor "apotheosys-browser"). Comece com browser_status ou browser_new_tab, leia com browser_snapshot e aja com browser_click, browser_type e browser_navigate. Faça você mesmo, sem delegar.');
       } else lines.push(`- @${it.name}: use a skill "${it.name}" (carregue com skill_load e siga).`);
     });
     return lines.length ? `[Apotheosys, menções do usuário nesta mensagem (obrigatório respeitar):\n${lines.join('\n')}]` : null;
@@ -4444,6 +4460,7 @@ function activate(context) {
     return fn(target).catch((e) => target.postError(e));
   };
   provider.sideViews = registerSideViews(provider, context);
+  registerBrowserView(context);
   const gitContent = new GitContentProvider();
   const gitStatusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 90);
   gitStatusBar.text = '$(git-merge) Git Graph';
