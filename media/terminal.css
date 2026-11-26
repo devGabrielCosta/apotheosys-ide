@@ -1,0 +1,29 @@
+.tm-shells {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.tm-shell {
+  flex: 1 1 auto;
+}
+.tm-row {
+  align-items: center;
+}
+.tm-acts {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  visibility: hidden;
+}
+.tm-row:hover .tm-acts {
+  visibility: visible;
+}
+.tm-ic {
+  padding: 0 5px;
+  color: var(--muted);
+  font-size: 0.95em;
+}
+.tm-ic:hover {
+  color: var(--fg);
+}

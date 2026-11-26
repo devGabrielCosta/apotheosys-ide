@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { serve, text, accessLevel } from "./lib/server.mjs";
+import { serve, text, accessLevel, readNativeBridgeFile } from "./lib/server.mjs";
 import { Cdp, wsConnect, findChrome, userDataDir, readActivePort, KEYS, snapshotScript, locateScript } from "./lib/cdp.mjs";
 
 const READ_ONLY = new Set(["browser_status", "browser_tabs", "browser_snapshot", "browser_screenshot"]);
@@ -99,6 +99,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function browserBase() {
   if (process.env.APO_BROWSER_URL) return process.env.APO_BROWSER_URL.replace(/\/+$/, "");
+  if (process.env.APO_BROWSER_MODE === "ide") {
+    const bridge = readNativeBridgeFile();
+    if (bridge) return `${bridge.url.replace(/\/+$/, "")}/cdp/${bridge.token}`;
+    return "";
+  }
   const port = Number(process.env.APO_BROWSER_PORT) || 9333;
   return `http://127.0.0.1:${port}`;
 }
@@ -175,8 +180,14 @@ async function connect() {
       ({ ws, info } = await connectUserChrome());
     } else {
       const base = browserBase();
+      if (!base) {
+        throw new Error("Não consegui localizar a ponte da Apotheosys IDE. Reinicie a janela ou mude apotheosys.browser.target para chrome.");
+      }
       info = await version(base);
       if (!info) {
+        if (process.env.APO_BROWSER_MODE === "ide") {
+          throw new Error("Não consegui falar com o navegador integrado da Apotheosys IDE.");
+        }
         if (process.env.APO_BROWSER_URL) throw new Error(`Não consegui falar com o navegador em ${base}.`);
         state.exe = launch(base);
         for (let i = 0; i < 40 && !info; i++) {

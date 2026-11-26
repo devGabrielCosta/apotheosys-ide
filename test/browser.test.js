@@ -214,3 +214,69 @@ test('prompt do orquestrador explica o navegador quando ligado', () => {
   assert.doesNotMatch(off, /apotheosys-browser/);
   assert.doesNotMatch(on, /[–—]/);
 });
+
+test('modo ide lê bridge.json sem expor token no env nem em mensagens de erro', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const token = 'deadbeefcafebabe0123456789abcdef';
+  const server = http.createServer((req, res) => {
+    if (req.url === `/cdp/${token}/json/version`) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ Browser: 'Apotheosys IDE (teste)', webSocketDebuggerUrl: `ws://127.0.0.1:${server.address().port}/cdp/${token}/ws` }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  server.on('upgrade', (req, socket) => {
+    if (req.url !== `/cdp/${token}/ws`) {
+      socket.destroy();
+      return;
+    }
+    const accept = crypto.createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    const st = { buf: Buffer.alloc(0) };
+    socket.on('data', (d) =>
+      decodeClientFrames(st, d, (raw) => {
+        const msg = JSON.parse(raw);
+        let result = {};
+        if (msg.method === 'Target.getTargets') {
+          result = { targetInfos: [{ targetId: 'TAB12345678', type: 'page', title: 'IDE', url: 'https://example.com' }] };
+        }
+        socket.write(encodeServerFrame(JSON.stringify({ id: msg.id, result, sessionId: msg.sessionId })));
+      })
+    );
+    socket.on('error', () => {});
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'apo-browser-bridge-'));
+  const bridgeDir = path.join(home, '.apotheosys-ide');
+  fs.mkdirSync(bridgeDir, { recursive: true });
+  const bridgeFile = path.join(bridgeDir, 'bridge.json');
+  fs.writeFileSync(
+    bridgeFile,
+    JSON.stringify({ url: `http://127.0.0.1:${server.address().port}`, token, pid: process.pid })
+  );
+
+  const mcpOk = startMcp({ APO_ACCESS: 'auto', APO_BROWSER_MODE: 'ide', HOME: home, USERPROFILE: home, APO_BROWSER_URL: '' });
+  try {
+    const status = await mcpOk.call('browser_status');
+    assert.equal(status.isError, false, status.content[0].text);
+    assert.match(status.content[0].text, /Apotheosys IDE \(teste\)/);
+    assert.doesNotMatch(status.content[0].text, new RegExp(token));
+  } finally {
+    mcpOk.stop();
+    await new Promise((r) => { server.closeAllConnections?.(); server.close(r); });
+  }
+
+  const mcpDown = startMcp({ APO_ACCESS: 'auto', APO_BROWSER_MODE: 'ide', HOME: home, USERPROFILE: home, APO_BROWSER_URL: '' });
+  try {
+    const fail = await mcpDown.call('browser_status');
+    assert.equal(fail.isError, true);
+    assert.doesNotMatch(fail.content[0].text, new RegExp(token));
+    assert.doesNotMatch(fail.content[0].text, /\/cdp\//);
+  } finally {
+    mcpDown.stop();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

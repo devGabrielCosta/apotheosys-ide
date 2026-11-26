@@ -1,7 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { serve, text, accessLevel } from "./lib/server.mjs";
+import { serve, text, accessLevel, readNativeBridgeFile } from "./lib/server.mjs";
 
 const RPC_TIMEOUT_MS = 30000;
 
@@ -452,34 +449,6 @@ const SHORTCUT_COMMANDS = new Set(["docker", "aws", "kubectl", "git", "gh"]);
 const EXTENSION_ONLY_ACTIONS = new Set(["secret.list", "secret.request", "secret.delete", "exec.secure", "ui.list", "ui.upsertPanel", "ui.removePanel", "ui.openPanel"]);
 const USER_PROMPT_TIMEOUT_MS = 10 * 60 * 1000;
 
-function isPidAlive(pid) {
-  const n = Number(pid);
-  if (!Number.isInteger(n) || n <= 0) return false;
-  try {
-    process.kill(n, 0);
-    return true;
-  } catch (err) {
-    return !!(err && err.code === "EPERM");
-  }
-}
-
-function readNativeBridgeFile() {
-  const bridgeFile = join(homedir(), ".apotheosys-ide", "bridge.json");
-  if (!existsSync(bridgeFile)) return null;
-  try {
-    const raw = readFileSync(bridgeFile, "utf8");
-    const data = JSON.parse(raw);
-    if (!data || typeof data !== "object") return null;
-    if (!isPidAlive(data.pid)) return null;
-    const url = data.url || (data.port ? `http://127.0.0.1:${data.port}` : null);
-    const token = data.token ? String(data.token) : null;
-    if (!url || !token) return null;
-    return { url: String(url), token, kind: "native" };
-  } catch {
-    return null;
-  }
-}
-
 function discoverBridges() {
   const candidates = [];
   if (process.env.APO_IDE_NATIVE_URL && process.env.APO_IDE_NATIVE_TOKEN) {
@@ -488,7 +457,7 @@ function discoverBridges() {
       token: String(process.env.APO_IDE_NATIVE_TOKEN),
       kind: "native",
     });
-  } else {
+  } else if (process.env.APO_IDE_NATIVE !== "0") {
     const fromFile = readNativeBridgeFile();
     if (fromFile) candidates.push(fromFile);
   }

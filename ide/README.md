@@ -70,3 +70,4 @@ Para instalar no Linux: extraia o tarball e rode o binario na raiz da pasta extr
 - Gera token efemero de 32 bytes em runtime com `crypto.randomBytes(32).toString('hex')` e valida com `crypto.timingSafeEqual`.
 - Limita o corpo de `POST /rpc` a 2 MB e aplica timeout de 30 segundos por requisicao ao Workbench.
 - Grava `~/.apotheosys-ide/bridge.json` com modo `0600` e remove o arquivo no encerramento da IDE.
+- Nao exporta tokens nem URLs autenticadas para o `process.env` global (evitando heranca por terminais e subprocessos); os servidores MCP leem `~/.apotheosys-ide/bridge.json` diretamente.

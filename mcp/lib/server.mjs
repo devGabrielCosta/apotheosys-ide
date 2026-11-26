@@ -1,6 +1,6 @@
 import { createRequire } from "node:module";
-import { existsSync, realpathSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 
 const require = createRequire(import.meta.url);
@@ -82,6 +82,34 @@ export function resolveCwd(cwd) {
 export function accessLevel() {
   const a = process.env.APO_ACCESS || "plan";
   return ["plan", "ask", "edits", "auto", "full"].includes(a) ? a : "plan";
+}
+
+function isPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return !!(err && err.code === "EPERM");
+  }
+}
+
+export function readNativeBridgeFile() {
+  const bridgeFile = join(homedir(), ".apotheosys-ide", "bridge.json");
+  if (!existsSync(bridgeFile)) return null;
+  try {
+    const raw = readFileSync(bridgeFile, "utf8");
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== "object") return null;
+    if (!isPidAlive(data.pid)) return null;
+    const url = data.url || (data.port ? `http://127.0.0.1:${data.port}` : null);
+    const token = data.token ? String(data.token) : null;
+    if (!url || !token) return null;
+    return { url: String(url), token, kind: "native" };
+  } catch {
+    return null;
+  }
 }
 
 function createRingBuffer(limit) {

@@ -28,6 +28,7 @@ const { registerInlineEdit } = require('./inline-edit');
 const { UiRegistry, openPanelTab } = require('./ui-registry');
 const { registerSideViews } = require('./side-views');
 const { registerBrowserView } = require('./browser-view');
+const { registerTerminalView } = require('./terminal-view');
 const proc = require('./lib/proc');
 
 let VaultCtor = null;
@@ -2680,6 +2681,7 @@ class ApotheosysProvider {
     const ideEnv = {
       APO_ACCESS: bridgeAccess.level,
       APO_CWD: cwd,
+      APO_IDE_NATIVE: isApotheosysIde() ? '1' : '0',
     };
     if (bridgeInfo && bridgeInfo.url && bridgeInfo.token) {
       ideEnv.APO_IDE_URL = bridgeInfo.url;
@@ -2694,9 +2696,10 @@ class ApotheosysProvider {
     const browserOn = c.get('browser.enabled', true) !== false;
     const browserEnv = { APO_ACCESS: bridgeAccess.level, APO_BROWSER_PORT: String(Number(c.get('browser.port', 9333)) || 9333) };
     if (c.get('browser.chromePath')) browserEnv.APO_CHROME_PATH = String(c.get('browser.chromePath'));
+    const browserTarget = c.get('browser.target', 'ide');
     if (c.get('browser.connectUrl')) browserEnv.APO_BROWSER_URL = String(c.get('browser.connectUrl'));
-    else if (c.get('browser.target', 'ide') === 'ide' && process.env.APO_IDE_BROWSER_URL) browserEnv.APO_BROWSER_URL = process.env.APO_IDE_BROWSER_URL;
-    browserEnv.APO_BROWSER_MODE = c.get('browser.target', 'ide') === 'chrome-isolado' ? 'own' : 'user';
+    else if (browserTarget === 'ide' && process.env.APO_IDE_BROWSER_URL) browserEnv.APO_BROWSER_URL = process.env.APO_IDE_BROWSER_URL;
+    browserEnv.APO_BROWSER_MODE = browserTarget === 'chrome-isolado' ? 'own' : browserTarget === 'ide' && isApotheosysIde() ? 'ide' : 'user';
     const browserServer = { file: 'browser-server.mjs', env: browserEnv };
     const browserTools = browserOn ? ['mcp__apotheosys-browser'] : [];
     const ownServers = () => [['apotheosys', apoServer], ['apotheosys-ide', ideServer], ...(browserOn ? [['apotheosys-browser', browserServer]] : [])];
@@ -4461,6 +4464,7 @@ function activate(context) {
   };
   provider.sideViews = registerSideViews(provider, context);
   registerBrowserView(context);
+  registerTerminalView(context);
   const gitContent = new GitContentProvider();
   const gitStatusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 90);
   gitStatusBar.text = '$(git-merge) Git Graph';

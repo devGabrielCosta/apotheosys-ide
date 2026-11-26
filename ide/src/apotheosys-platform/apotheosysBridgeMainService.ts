@@ -242,9 +242,6 @@ export class ApotheosysBridgeMainService extends Disposable {
 				return;
 			}
 			this.url = `http://127.0.0.1:${address.port}`;
-			process.env['APO_IDE_NATIVE_URL'] = this.url;
-			process.env['APO_IDE_NATIVE_TOKEN'] = this.token;
-			process.env['APO_IDE_BROWSER_URL'] = `${this.url}/cdp/${this.token}`;
 			this.writeBridgeInfo(this.url);
 			this.logService.info(`[ApotheosysBridgeMainService] ativo em ${this.url}`);
 		});

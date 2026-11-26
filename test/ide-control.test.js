@@ -484,3 +484,49 @@ test('sanitizeSchema corrige arrays sem items, items vazio, campo sem type e add
     },
   });
 });
+
+test('ide-control-server lê bridge.json sem precisar de tokens em env e respeita APO_IDE_NATIVE=0', async () => {
+  const nativeBridge = await startMockBridge((action) => ({ source: 'native-file', action }));
+  const extBridge = await startMockBridge((action) => ({ source: 'extension', action }));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'apo-bridge-home-'));
+  const bridgeDir = path.join(home, '.apotheosys-ide');
+  fs.mkdirSync(bridgeDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(bridgeDir, 'bridge.json'),
+    JSON.stringify({ url: nativeBridge.url, token: nativeBridge.token, pid: process.pid, startedAt: Date.now() })
+  );
+
+  const clientNative = createMcpClient({
+    APO_ACCESS: 'auto',
+    HOME: home,
+    USERPROFILE: home,
+    APO_IDE_URL: extBridge.url,
+    APO_IDE_TOKEN: extBridge.token,
+  });
+  const clientDisabled = createMcpClient({
+    APO_ACCESS: 'auto',
+    APO_IDE_NATIVE: '0',
+    HOME: home,
+    USERPROFILE: home,
+    APO_IDE_URL: extBridge.url,
+    APO_IDE_TOKEN: extBridge.token,
+  });
+  try {
+    const res1 = await clientNative.send('tools/call', { name: 'ide_window', arguments: { action: 'info' } });
+    assert.equal(res1.result.isError, false);
+    assert.equal(JSON.parse(res1.result.content[0].text).source, 'native-file');
+    assert.equal(nativeBridge.requests.length, 1);
+    assert.equal(extBridge.requests.length, 0);
+
+    const res2 = await clientDisabled.send('tools/call', { name: 'ide_window', arguments: { action: 'info' } });
+    assert.equal(res2.result.isError, false);
+    assert.equal(JSON.parse(res2.result.content[0].text).source, 'extension');
+    assert.equal(extBridge.requests.length, 1);
+  } finally {
+    await clientNative.close();
+    await clientDisabled.close();
+    await nativeBridge.close();
+    await extBridge.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

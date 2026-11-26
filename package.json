@@ -53,6 +53,11 @@
           "id": "apotheosys-browser",
           "title": "Navegador",
           "icon": "media/browser.svg"
+        },
+        {
+          "id": "apotheosys-terminal",
+          "title": "Terminal",
+          "icon": "media/terminal.svg"
         }
       ]
     },
@@ -112,6 +117,13 @@
           "type": "webview",
           "id": "apotheosys.browser",
           "name": "Navegador"
+        }
+      ],
+      "apotheosys-terminal": [
+        {
+          "type": "webview",
+          "id": "apotheosys.terminal",
+          "name": "Terminal"
         }
       ]
     },
@@ -208,6 +220,11 @@
         "command": "apotheosys.browser.open",
         "title": "Apotheosys: Abrir navegador",
         "icon": "$(globe)"
+      },
+      {
+        "command": "apotheosys.terminal.focus",
+        "title": "Apotheosys: Abrir painel de Terminal",
+        "icon": "$(terminal)"
       }
     ],
     "menus": {
