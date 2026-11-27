@@ -57,7 +57,7 @@ Module._load = function (request, ...rest) {
 };
 const { _test } = require('../extension');
 Module._load = originalLoad;
-const { ApotheosysProvider, detectReposCached } = _test;
+const { ApotheosysProvider, detectReposCached, compactLimits } = _test;
 
 const { SessionStore } = require('../sessions');
 const { MemoryStore, readJson, writeJson } = require('../knowledge');
@@ -509,4 +509,14 @@ test('sweepOrphans apaga pasta órfã antiga cujo registro sumiu de um repo aces
     fs.rmSync(base, { recursive: true, force: true });
     fs.rmSync(repo, { recursive: true, force: true });
   }
+});
+
+test('limites da compactação vêm da configuração, com padrões e faixas seguras', () => {
+  const cfg = (vals) => ({ get: (k, d) => (k in vals ? vals[k] : d) });
+  const def = compactLimits(cfg({}));
+  assert.deepEqual(def, { failoverTurns: 10, failoverPercent: 25, failoverChars: 250000, hardPercent: 75, maxChars: 600000 });
+  const custom = compactLimits(cfg({ 'compact.failoverTurns': 0, 'compact.hardPercent': 200, 'compact.maxChars': 'lixo' }));
+  assert.equal(custom.failoverTurns, 0);
+  assert.equal(custom.hardPercent, 95);
+  assert.equal(custom.maxChars, 600000);
 });

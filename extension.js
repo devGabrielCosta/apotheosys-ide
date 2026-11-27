@@ -255,11 +255,22 @@ function deterministicCompact(transcript) {
 }
 
 // Compactação logo depois do turno (ver postTurnCompactReason)
-const COMPACT_FAILOVER_TURNS = 10;
-const COMPACT_FAILOVER_PERCENT = 25;
-const COMPACT_FAILOVER_CHARS = 250000;
-const COMPACT_HARD_PERCENT = 75;
-const COMPACT_HARD_CHARS = 600000;
+// padrões; o usuário ajusta em apotheosys.compact.*
+function compactLimits(c) {
+  const num = (key, def, min, max) => {
+    const v = Number(c.get(key, def));
+    return Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : def;
+  };
+  const maxChars = num('compact.maxChars', 600000, 50000, 5000000);
+  return {
+    failoverTurns: Math.round(num('compact.failoverTurns', 10, 0, 200)),
+    failoverPercent: num('compact.failoverPercent', 25, 5, 95),
+    // depois de um failover o teto de tamanho cai para ~40% do teto normal (250 mil no padrão)
+    failoverChars: Math.round(maxChars / 2.4),
+    hardPercent: num('compact.hardPercent', 75, 10, 95),
+    maxChars,
+  };
+}
 
 // detectRepos varre até 2 níveis de pastas; o resultado muda raramente
 const REPOS_TTL_MS = 60000;
@@ -1928,6 +1939,7 @@ class ApotheosysProvider {
       enabled: c.get('compact.auto', true) !== false,
       idleMinutes: Math.max(1, Math.min(240, Number(c.get('compact.idleMinutes', 10)) || 10)),
       threshold: Math.max(10, Math.min(95, Number(c.get('compact.threshold', 50)) || 50)),
+      ...compactLimits(c),
     };
   }
 
@@ -1958,21 +1970,23 @@ class ApotheosysProvider {
   // Compactação logo depois do turno, sem esperar o usuário ficar ausente:
   // - depois de um failover a reserva começa do resumo e a conversa tende a crescer muito
   //   (cada pedido reprocessa o histórico todo), então compacta cedo;
-  // - em qualquer IA, quando o contexto passa de COMPACT_HARD_PERCENT.
+  // - em qualquer IA, quando o contexto passa de compact.hardPercent ou compact.maxChars.
   postTurnCompactReason() {
     const cfg = this.autoCompactConfig();
     if (!cfg.enabled || this.transcript.length < 8) return null;
     const percent = this.contextPercent();
     const failoverActive = !!(this.fallback && this.orchestrator !== this.preferred) || !!this.unifiedFailover;
+    const chars = this.estimateContextChars();
     if (
       failoverActive &&
-      (this.turnsSinceCompact >= COMPACT_FAILOVER_TURNS || percent >= COMPACT_FAILOVER_PERCENT || this.estimateContextChars() >= COMPACT_FAILOVER_CHARS)
+      cfg.failoverTurns > 0 &&
+      (this.turnsSinceCompact >= cfg.failoverTurns || percent >= cfg.failoverPercent || chars >= cfg.failoverChars)
     ) {
       return { reason: 'failover', percent };
     }
     // teto absoluto: em janelas enormes (Gemini, 1M) o percentual demora a subir, mas cada pedido
     // já reprocessa centenas de milhares de tokens
-    if (percent >= Math.max(COMPACT_HARD_PERCENT, cfg.threshold) || this.estimateContextChars() >= COMPACT_HARD_CHARS) return { reason: 'limit', percent };
+    if (percent >= Math.max(cfg.hardPercent, cfg.threshold) || chars >= cfg.maxChars) return { reason: 'limit', percent };
     return null;
   }
 
@@ -4808,4 +4822,4 @@ function deactivate() {
 }
 
 // _test: só para os testes de fluxo (test/core-geral.test.js); o VS Code usa activate/deactivate
-module.exports = { activate, deactivate, _test: { ApotheosysProvider, detectReposCached } };
+module.exports = { activate, deactivate, _test: { ApotheosysProvider, detectReposCached, compactLimits } };

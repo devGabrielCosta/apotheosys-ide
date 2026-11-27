@@ -608,6 +608,34 @@
           "maximum": 95,
           "description": "Uso mínimo do contexto (em %) para a compactação automática acontecer."
         },
+        "apotheosys.compact.failoverTurns": {
+          "type": "number",
+          "default": 10,
+          "minimum": 0,
+          "maximum": 200,
+          "description": "Depois que outra IA assume por falta de cota, compacta a cada tantos pedidos (cada pedido reprocessa o histórico todo). 0 desliga a compactação mais cedo após failover."
+        },
+        "apotheosys.compact.failoverPercent": {
+          "type": "number",
+          "default": 25,
+          "minimum": 5,
+          "maximum": 95,
+          "description": "Depois de um failover, compacta quando o contexto passa deste uso (em %)."
+        },
+        "apotheosys.compact.hardPercent": {
+          "type": "number",
+          "default": 75,
+          "minimum": 10,
+          "maximum": 95,
+          "description": "Em qualquer conversa, compacta logo após o turno quando o contexto passa deste uso (em %), sem esperar você ficar ausente."
+        },
+        "apotheosys.compact.maxChars": {
+          "type": "number",
+          "default": 600000,
+          "minimum": 50000,
+          "maximum": 5000000,
+          "description": "Tamanho máximo da conversa (em caracteres) antes de compactar logo após o turno, útil em janelas enormes como a do Gemini. Depois de um failover o teto cai para cerca de 40% deste valor."
+        },
         "apotheosys.checkpoints.enabled": {
           "type": "boolean",
           "default": true,
