@@ -32,6 +32,7 @@ const { registerTerminalView } = require('./terminal-view');
 const { checkAgyOnUpdate } = require('./agy-probe');
 const { InflightStore, resumePrompt } = require('./inflight');
 const { buildDiagnostics } = require('./diagnostics');
+const { QuotaForecast, forecastText } = require('./quota-forecast');
 const proc = require('./lib/proc');
 
 let VaultCtor = null;
@@ -500,6 +501,7 @@ class ApotheosysProvider {
 
   initShared(context) {
     this.output = withLogTail(vscode.window.createOutputChannel('Apotheosys'));
+    this.quotaForecast = new QuotaForecast();
     this.providers = {};
     this.detecting = null;
     this.loginPolls = {};
@@ -1295,6 +1297,7 @@ class ApotheosysProvider {
       return;
     }
     if (this.session && (msg.type === 'update' || msg.type === 'turnEnd' || msg.type === 'note')) this.store.record(this.session, msg);
+    if (msg.type === 'turnEnd' && this.session) this.checkSpendAlert();
     this.chatWebviews().forEach((wv) => wv.postMessage(msg));
     if (msg.type === 'busy' || msg.type === 'turnEnd' || msg.type === 'queue') this.syncWorkingGuard();
     if (this.bgHidden && msg.type === 'busy' && !msg.busy) setTimeout(() => this.dockHost().backgroundDone(this), 800);
@@ -1457,8 +1460,15 @@ class ApotheosysProvider {
         const five = wins.find((w) => w.key === 'five_hour');
         const week = wins.find((w) => w.key === 'seven_day');
         const label = key === 'agy3p' ? 'Claude/GPT via agy' : null;
-        if (five) out.push({ label: label ? `${label} · 5h` : 'Janela de 5h', utilization: five.utilization, exhausted: st.exhausted, until: untilText(st.until) });
-        if (week && !label) out.push({ label: 'Semana', utilization: week.utilization, exhausted: false });
+        // previsão pelo ritmo da última hora (amostras guardadas a cada leitura da Central)
+        const fc = (w) => {
+          if (!this.quotaForecast) return '';
+          const k = `${key}:${w.key}`;
+          this.quotaForecast.sample(k, w.utilization, w.resetsAt);
+          return forecastText(this.quotaForecast.forecast(k));
+        };
+        if (five) out.push({ label: label ? `${label} · 5h` : 'Janela de 5h', utilization: five.utilization, exhausted: st.exhausted, until: untilText(st.until), forecast: st.exhausted ? '' : fc(five) });
+        if (week && !label) out.push({ label: 'Semana', utilization: week.utilization, exhausted: false, forecast: fc(week) });
       });
       return out;
     };
@@ -1983,6 +1993,23 @@ class ApotheosysProvider {
     const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
     await vscode.window.showTextDocument(doc, { preview: false });
     vscode.window.showInformationMessage('Diagnóstico gerado, com segredos, e-mails e caminhos do usuário tirados. Confira antes de mandar para alguém.');
+  }
+
+  // Avisa uma vez a cada apotheosys.spend.alertTokens processados na conversa: conversa longa
+  // reprocessa o histórico a cada pedido e é o que mais come cota.
+  checkSpendAlert() {
+    const s = this.session;
+    const limit = Number(config().get('spend.alertTokens', 20000000));
+    if (!s || !s.spend || !(limit > 0)) return;
+    const level = Math.floor(s.spend.tokens / limit);
+    if (level < 1 || level <= (s.spendAlertLevel || 0)) return;
+    s.spendAlertLevel = level;
+    const perTurn = s.spend.turns ? Math.round(s.spend.tokens / s.spend.turns) : 0;
+    const fmtM = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1).replace('.', ',')} milhões` : `${Math.round(n / 1000)} mil`);
+    this.post({
+      type: 'note',
+      text: `Esta conversa já processou ${fmtM(s.spend.tokens)} de tokens (uns ${fmtM(perTurn)} por pedido, porque cada pedido relê o histórico). Compactar a conversa ou abrir uma nova faz a cota durar bem mais.`,
+    });
   }
 
   scheduleAgyProbe() {
@@ -3109,11 +3136,15 @@ class ApotheosysProvider {
     if (kind === 'unified') {
       const providerOf = { claude: 'claude', codex: 'gpt', agy: 'gemini' };
       const leadOf = { claude: 'claude', codex: 'gpt', agy: 'gemini' };
+      // prompt de cada IA montado uma vez e reaproveitado: se mudasse no meio (lista de repos, por
+      // exemplo), a IA reiniciaria com o cache de prompt frio e reprocessaria a conversa inteira
+      const promptOf = {};
       engine = new UnifiedEngine({
         ...common,
         model: this.orchestrator.split(':').slice(1).join(':') || 'auto',
         systemPrompt: (id) =>
-          orchestratorPrompt({
+          promptOf[id] ||
+          (promptOf[id] = orchestratorPrompt({
             cwd,
             lead: 'unified',
             member: id,
@@ -3127,7 +3158,7 @@ class ApotheosysProvider {
             ideControl: true,
             browser: config().get('browser.enabled', true) !== false,
             singlePerProject: this.singlePerProjectEnabled(),
-          }),
+          })),
         resume: resumeFrom && resumeFrom.sessionId,
         mcpServers: (id) => toPlainList(leadOf[id] || id),
         allowedTools: (id) => (id === 'claude' ? [...bridgeIdsFor('claude').map((b) => `mcp__${b}__ask_${b}`), ...apoTools, ...ideTools, ...browserTools, ...customMcps.map((s) => `mcp__${s.name}`)] : undefined),
@@ -3490,7 +3521,8 @@ class ApotheosysProvider {
     await this.ensureProviders();
     const build = () => {
       const c = config();
-      const order = ['claude', 'gemini', 'gpt'].sort((a, b) => Number(this.quota(a).exhausted) - Number(this.quota(b).exhausted));
+      // o flash do Gemini primeiro: é o mais barato para resumir e validar; quem estiver sem cota vai para o fim
+      const order = ['gemini', 'claude', 'gpt'].sort((a, b) => Number(this.quota(a).exhausted) - Number(this.quota(b).exhausted));
       return {
         claudeExe: this.connected('claude') ? PROVIDERS.claude.exe(c) : null,
         agyExe: this.connected('gemini') ? PROVIDERS.gemini.exe(c) : null,

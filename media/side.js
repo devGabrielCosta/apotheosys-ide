@@ -129,6 +129,7 @@
         const util = l.exhausted ? 1 : Math.min(1, Math.max(0, Number(l.utilization) || 0));
         const txt = U.quotaText ? U.quotaText(l) : l.exhausted ? 'esgotado' : Math.round(util * 100) + '%';
         h += `<div class="lim-row"><span>${esc(l.label)}</span><span class="${l.exhausted ? 'q-out' : ''}">${esc(txt)}</span></div><div class="ubar"><div class="ubar-fill${util > 0.8 ? ' warn' : util > 0.5 ? ' mid' : ''}" data-w="${Math.round(util * 1000) / 10}"></div></div>`;
+        if (l.forecast) h += `<div class="lim-fc${/acaba/.test(l.forecast) ? ' soon' : ''}">${esc(l.forecast)}</div>`;
       });
       h += '</div>';
     });

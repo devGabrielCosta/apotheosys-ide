@@ -577,6 +577,12 @@
           "maximum": 95,
           "description": "Uso mínimo do contexto (em %) para a compactação automática acontecer."
         },
+        "apotheosys.spend.alertTokens": {
+          "type": "number",
+          "default": 20000000,
+          "minimum": 0,
+          "description": "Avisa no chat cada vez que uma conversa passa deste total de tokens processados (entrada, cache e saída), sugerindo compactar ou abrir outra. 0 desliga."
+        },
         "apotheosys.gemini.probeOnUpdate": {
           "type": "boolean",
           "default": true,

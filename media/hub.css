@@ -430,3 +430,13 @@ body.hub-page {
 .acc-sub .ag-row {
   gap: 8px;
 }
+
+/* previsão de cota pelo ritmo de uso */
+.lim-fc {
+  margin-top: -2px;
+  color: var(--muted);
+  font-size: 0.8em;
+}
+.lim-fc.soon {
+  color: var(--vscode-editorWarning-foreground, var(--muted));
+}

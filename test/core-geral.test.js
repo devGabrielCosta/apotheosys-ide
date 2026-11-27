@@ -158,7 +158,7 @@ function makeProvider(engines) {
     await sleep(40);
     this.engine = engines[this.orchestrator];
   };
-  p.cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
+  p.cleanup = () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   return p;
 }
 
@@ -298,7 +298,7 @@ test('detectRepos fica em cache por cwd', () => {
     fs.mkdirSync(path.join(dir, 'sub', '.git'), { recursive: true });
     assert.equal(detectReposCached(dir), a);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -316,7 +316,7 @@ test('readJson devolve cópias independentes e o cache não é alterado por fora
     for (let i = 0; i < 50; i++) writeJson(path.join(dir, `x${i}.json`), { i });
     assert.deepEqual(readJson(f, null), { list: [1, 2] });
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -348,8 +348,8 @@ test('MemoryStore.search usa índice em cache, invalida em write e em mudança e
     assert.ok(!m.search(cwd, { query: 'pnpm' })[0].tags.includes('sujeira'));
     assert.ok(m.search(cwd, { query: 'pnpm' })[0].hits >= 1);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-    fs.rmSync(cwd, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -379,7 +379,7 @@ test('loadIndex só abre as sessões que divergem do índice', () => {
     assert.equal(out[ids[1]].title, 't1', 'a entrada que já existia não foi reprocessada');
     assert.ok(!out.fantasma, 'entrada sem arquivo sai');
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -399,7 +399,7 @@ test('SessionStore.save não regrava sessão sem mudança', () => {
     st.save(s);
     assert.ok(fs.statSync(f).mtimeMs > past.getTime() + 1000);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -424,8 +424,8 @@ test('checkpoint de turno sem alteração não ocupa vaga e a poda ordena pelo i
     assert.equal(left.length, 15);
     assert.ok(!left.includes(`cp_${base.toString(36)}_abcdef`), 'o mais antigo sai');
   } finally {
-    fs.rmSync(storage, { recursive: true, force: true });
-    fs.rmSync(work, { recursive: true, force: true });
+    fs.rmSync(storage, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -479,8 +479,8 @@ test('sweepOrphans remove só sobras limpas e antigas e nunca branch com commits
     assert.match(reasons[novo.branch], /criado há pouco/);
   } finally {
     await proc.run('git', ['worktree', 'prune'], { cwd: repo, timeoutMs: 5000 }).catch(() => {});
-    fs.rmSync(base, { recursive: true, force: true });
-    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -506,8 +506,8 @@ test('sweepOrphans apaga pasta órfã antiga cujo registro sumiu de um repo aces
     assert.deepEqual(r.orphanDirsRemoved, ['apo-wt-orfao-cccccc']);
     assert.ok(fs.existsSync(semPonteiro), 'sem .git não dá para provar que é nosso');
   } finally {
-    fs.rmSync(base, { recursive: true, force: true });
-    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -548,6 +548,23 @@ test('gasto de conversas antigas é recalculado uma vez a partir dos turnos salv
     assert.equal(store.list()[0].spend.tokens, 115);
     assert.equal(store.backfillSpend(0), false);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
+});
+
+test('alerta de conversa cara aparece uma vez a cada 20 milhões de tokens', () => {
+  const notes = [];
+  const fake = { session: { spend: { tokens: 5e6, turns: 5 } }, post: (m) => notes.push(m) };
+  const check = () => ApotheosysProvider.prototype.checkSpendAlert.call(fake);
+  check();
+  assert.equal(notes.length, 0);
+  fake.session.spend = { tokens: 21e6, turns: 10 };
+  check();
+  check();
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].text, /21,0 milhões/);
+  assert.match(notes[0].text, /2,1 milhões por pedido/);
+  fake.session.spend = { tokens: 41e6, turns: 20 };
+  check();
+  assert.equal(notes.length, 2);
 });

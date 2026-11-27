@@ -69,8 +69,48 @@ async function askClaude(exe, prompt) {
   return extractJson(outer.result);
 }
 
+// Tarefas rápidas (compactar, validar regra, etiquetar memória) vão para o flash mais barato da
+// conta, descoberto por "agy models" uma vez (os nomes mudam com o tempo, não dá para fixar).
+function pickFastModel(listing) {
+  const ids = String(listing || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim().split(/\s+/)[0])
+    .filter((id) => /^[\w.-]+$/.test(id || ''));
+  const flash = ids.filter((id) => /flash|lite/i.test(id));
+  return flash.find((id) => /-low$/.test(id)) || flash.find((id) => /-medium$/.test(id)) || flash[0] || null;
+}
+
+const fastModels = new Map();
+function geminiFastModel(exe) {
+  if (!fastModels.has(exe)) {
+    fastModels.set(
+      exe,
+      run(exe, ['models'], 30000)
+        .then((r) => pickFastModel(r.out))
+        .catch(() => null)
+    );
+  }
+  return fastModels.get(exe);
+}
+
+// O --mode plan do agy não impede escrita (testado no 1.5.18): nega escrita e terminal pelas
+// regras de permissão, mantendo o resto da configuração do usuário.
+function readOnlySettingsFile() {
+  let base = {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json'), 'utf8'));
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) base = raw;
+  } catch {}
+  const perms = base.permissions && typeof base.permissions === 'object' ? { ...base.permissions } : {};
+  const deny = Array.isArray(perms.deny) ? perms.deny.slice() : [];
+  ['write_file(*)', 'command(*)'].forEach((r) => !deny.includes(r) && deny.push(r));
+  const file = path.join(os.tmpdir(), `apotheosys-quick-settings-${crypto.randomUUID()}.json`);
+  fs.writeFileSync(file, JSON.stringify({ ...base, permissions: { ...perms, deny } }), { mode: 0o600 });
+  return file;
+}
+
 async function askGemini(exe, prompt, model) {
-  const chosen = model || process.env.APO_GEMINI_QUICK_MODEL || '';
+  const chosen = model || process.env.APO_GEMINI_QUICK_MODEL || (await geminiFastModel(exe)) || '';
   // via cmd.exe (shim .cmd) quebra de linha corta o argumento: manda o pedido num arquivo
   let spill = null;
   let body = prompt;
@@ -79,18 +119,22 @@ async function askGemini(exe, prompt, model) {
     fs.writeFileSync(spill, body, { mode: 0o600 });
     body = `O pedido completo esta no arquivo ${spill}. Leia o arquivo inteiro e responda o que ele pede.`;
   }
+  let settings = null;
   try {
-    const args = ['-p', body, '--output-format', 'text', '--mode', 'plan', '--print-timeout', '100s'];
+    settings = readOnlySettingsFile();
+    const args = ['-p', body, '--output-format', 'text', '--mode', 'plan', '--settings', settings, '--print-timeout', '100s'];
     if (chosen && !String(chosen).startsWith('-') && !/[\r\n\0]/.test(String(chosen))) args.push('--model', String(chosen));
     const r = await run(exe, args, 130000);
     const j = extractJson(r.out);
     if (!j && r.code !== 0) throw new Error((r.err || r.out || 'sem resposta').trim().slice(-300));
     return j;
   } finally {
-    if (spill)
+    [spill, settings].forEach((f) => {
+      if (!f) return;
       try {
-        fs.unlinkSync(spill);
+        fs.unlinkSync(f);
       } catch {}
+    });
   }
 }
 
@@ -216,4 +260,4 @@ Responda SOMENTE com JSON:
 {"nome": "...", "descricao": "...", "instrucoes": "..."}`;
 }
 
-module.exports = { quickAI, validateRulePrompt, tagMemoryPrompt, draftSkillPrompt, extractJson, rulesReviewPrompt, RULE_CATEGORIES };
+module.exports = { quickAI, validateRulePrompt, tagMemoryPrompt, draftSkillPrompt, extractJson, rulesReviewPrompt, RULE_CATEGORIES, pickFastModel };
