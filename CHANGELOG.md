@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.5.1
+
+- Corrige o chat da 2.5.0, que não carregava: a seção nova da aba Limites repetia o nome de uma função e o script inteiro do chat deixava de rodar.
+- Quem atualiza de uma versão anterior à 2.5.0 também vê as novidades na primeira abertura.
+- Os testes conferem a sintaxe de todos os scripts, inclusive os das webviews. O teste de interface agora espera o script do chat terminar de carregar, em vez de só ver a aba abrir.
+
 ## 2.5.0
 
 **Medir o gasto**
