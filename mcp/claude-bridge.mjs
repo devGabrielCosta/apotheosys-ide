@@ -5,6 +5,35 @@ const DEFAULT_TIMEOUT_S = clampTimeout(process.env.CLAUDE_TIMEOUT_S, 900);
 const MODELS = /^(opus|sonnet|haiku|fable|claude-[\w.-]+)$/i;
 const LIMIT = /usage limit|rate.?limit|limit (reached|exceeded)|reached your|hit your (usage |rate )?limit|quota (exceeded|exhausted|reached)|exceeded (your |the )?(current )?quota|(usage|credits?) exhausted|resource_exhausted|(status|http|error|code)\W{0,3}429|429 too many|too many requests|out of (credits|usage)/i;
 
+// Sessão reaproveitada: chamadas seguidas (mesmo cwd, modo, modelo e agente) continuam a mesma
+// sessão do Claude com --resume, lendo o histórico do cache em vez de recomeçar do zero.
+const REUSE_IDLE_MS = Math.max(0, Number(process.env.CLAUDE_REUSE_IDLE_S ?? 1800)) * 1000;
+const REUSE_MAX_TURNS = Math.max(1, Number(process.env.CLAUDE_REUSE_MAX_TURNS ?? 8));
+const sessions = new Map();
+
+function reusable(key, wantNew) {
+  const c = sessions.get(key);
+  if (wantNew || !c) return null;
+  if (Date.now() - c.at > REUSE_IDLE_MS || c.turns >= REUSE_MAX_TURNS) {
+    sessions.delete(key);
+    return null;
+  }
+  return c;
+}
+
+// --output-format json: { type: "result", result, session_id, is_error }
+function parseResult(raw) {
+  const s = String(raw || "").trim();
+  const start = s.indexOf("{");
+  if (start < 0) return null;
+  try {
+    const j = JSON.parse(s.slice(start));
+    return j && typeof j === "object" && ("result" in j || "session_id" in j) ? j : null;
+  } catch {
+    return null;
+  }
+}
+
 const TOOLS = [
   {
     name: "ask_claude",
@@ -20,6 +49,10 @@ const TOOLS = [
         mode: { type: "string", enum: ["plan", "edit"], description: "plan (padrão) só lê; edit pode editar arquivos." },
         model: { type: "string", description: "opus, sonnet (padrão) ou haiku." },
         agent: { type: "string", description: "Nome opcional de um agente de .claude/agents para assumir a tarefa." },
+        nova_conversa: {
+          type: "boolean",
+          description: "Por padrão chamadas seguidas continuam a mesma sessão do Claude (ele lembra o que já leu e gasta menos). Use true para uma tarefa sem relação com a anterior.",
+        },
         timeout_seconds: { type: "number", description: `Limite de tempo (máximo 3600). Padrão: ${DEFAULT_TIMEOUT_S}.` },
       },
       required: ["prompt"],
@@ -42,18 +75,41 @@ async function askClaude(a, ctx) {
     permission = access === "full" ? "bypassPermissions" : access === "auto" ? "auto" : "acceptEdits";
     tools = access === "full" || access === "auto" ? "Read,Edit,Write,Glob,Grep,Bash,PowerShell" : "Read,Edit,Write,Glob,Grep";
   }
-  const args = ["-p", "--output-format", "text", "--model", model, "--permission-mode", permission, "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--tools", tools];
-  validAddDirs().forEach((d) => args.push("--add-dir", d));
-  if (agent) args.push("--agent", agent);
+  const key = [cwd, permission, tools, model, agent || ""].join("|");
+  const prev = reusable(key, a.nova_conversa === true);
+  const argsFor = (resume) => {
+    const args = ["-p", "--output-format", "json", "--model", model, "--permission-mode", permission, "--strict-mcp-config", "--disable-slash-commands", "--tools", tools];
+    if (resume) args.push("--resume", resume);
+    validAddDirs().forEach((d) => args.push("--add-dir", d));
+    if (agent) args.push("--agent", agent);
+    return args;
+  };
   const tail = "\n\nNo final, responda só neste formato curto: RESUMO (até 5 linhas) · ARQUIVOS alterados · PENDÊNCIAS.";
   const note = a.mode === "edit" && !editing ? "\n\n[O usuário não liberou edição agora: só leia e proponha.]" : "";
-  ctx.progress("Claude trabalhando");
-  const r = await runChild(CLAUDE, args, { cwd, input: a.prompt + note + tail, timeoutMs: timeout * 1000, ctx });
+  ctx.progress(prev ? "Claude trabalhando (continuando a sessão)" : "Claude trabalhando");
+  const run = (resume) => runChild(CLAUDE, argsFor(resume), { cwd, input: a.prompt + note + tail, timeoutMs: timeout * 1000, ctx });
+  let r = await run(prev && prev.id);
+  let resumed = !!prev;
+  // sessão antiga sumiu ("No conversation found"): recomeça uma vez do zero em vez de falhar
+  if (prev && !r.cancelled && !r.timedOut && !r.spawnError && r.code !== 0 && !LIMIT.test(r.err + r.out)) {
+    sessions.delete(key);
+    resumed = false;
+    r = await run(null);
+  }
   if (r.cancelled) return text("Cancelado.", true);
   if (r.timedOut) return text(`Tempo esgotado (${timeout}s).\n${r.out}`.trim(), true);
   if (r.spawnError) return text(`Falha ao iniciar o Claude (${CLAUDE}): ${r.err}`, true);
-  const out = r.out.trim();
-  if (r.code === 0 && out) return text(out);
+  const json = parseResult(r.out);
+  if (json && json.session_id && /^[\w-]{8,80}$/.test(String(json.session_id))) {
+    sessions.set(key, { id: String(json.session_id), at: Date.now(), turns: resumed && prev ? prev.turns + 1 : 1 });
+  }
+  // sem JSON (versão antiga do claude ou saída inesperada) usa o texto cru
+  const out = (json ? String(json.result || "") : r.out).trim();
+  const failed = json ? json.is_error === true : false;
+  if (r.code === 0 && out && !failed) {
+    const cont = resumed ? "[continuei a sessão anterior com o Claude; use nova_conversa: true para uma tarefa nova]\n\n" : "";
+    return text(cont + out);
+  }
   const hint = LIMIT.test(r.err + out) ? "\n\nLIMITE: o Claude atingiu o limite de uso da conta. Delegue esta parte para outra IA conectada." : "";
   return text(`Claude saiu com código ${r.code}.\n${out}\n${r.err.trim().slice(-2000)}${hint}`.trim(), true);
 }

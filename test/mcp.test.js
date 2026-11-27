@@ -264,3 +264,29 @@ test('apotheosys-server expoe e executa worktree_create, worktree_list e worktre
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test('ask_claude continua a sessão em chamadas seguidas e recomeça se ela sumiu', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'apo-mcp-'));
+  if (process.platform === 'win32') fs.copyFileSync(process.execPath, path.join(dir, 'node.exe'));
+  const s = start('claude-bridge.mjs', { CLAUDE_PATH: fakeCmd(dir), APO_CWD: dir, APO_ACCESS: 'edits', FAKE_MODE: 'claudejson' });
+  const call = (args) => s.request('tools/call', { name: 'ask_claude', arguments: args }).then((r) => r.result);
+  const r1 = await call({ prompt: 'leia' });
+  assert.ok(!r1.isError, r1.content[0].text);
+  assert.doesNotMatch(r1.content[0].text, /--resume/);
+  assert.doesNotMatch(r1.content[0].text, /no-session-persistence/);
+  const r2 = await call({ prompt: 'agora edite' });
+  assert.match(r2.content[0].text, /"--resume","sess-abcdef12"/);
+  assert.match(r2.content[0].text, /continuei a sessão anterior/);
+  const r3 = await call({ prompt: 'outra coisa', nova_conversa: true });
+  assert.doesNotMatch(r3.content[0].text, /--resume/);
+  const r4 = await call({ prompt: 'com opus', model: 'opus' });
+  assert.doesNotMatch(r4.content[0].text, /--resume/);
+  s.child.kill();
+
+  const s2 = start('claude-bridge.mjs', { CLAUDE_PATH: fakeCmd(dir), APO_CWD: dir, APO_ACCESS: 'edits', FAKE_MODE: 'claudejson', FAKE_SESSION: 'sess-sumiu-00' });
+  await s2.request('tools/call', { name: 'ask_claude', arguments: { prompt: 'primeiro' } });
+  const again = (await s2.request('tools/call', { name: 'ask_claude', arguments: { prompt: 'segundo' } })).result;
+  assert.ok(!again.isError, again.content[0].text);
+  assert.doesNotMatch(again.content[0].text, /--resume/);
+  s2.child.kill();
+});

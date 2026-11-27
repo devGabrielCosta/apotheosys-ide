@@ -2,8 +2,9 @@
 // Confere as permissões do agy quando ele muda de versão. O --mode plan do agy 1.5.18 deixou de
 // impedir escrita sem aviso; aqui o próprio bridge (mcp/gemini-agy.mjs) é testado de ponta a ponta:
 // - modo plan NÃO pode criar arquivo;
-// - modo edit (acesso edits) PRECISA criar arquivo dentro do projeto.
-// Usa o modelo flash (peso leve): duas chamadas curtas por versão nova do agy.
+// - modo edit (acesso edits) PRECISA criar arquivo dentro do projeto;
+// - comando de terminal (que roda no --sandbox) NÃO pode gravar arquivo.
+// Usa o modelo flash (peso leve): três chamadas curtas por versão nova do agy.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -72,6 +73,7 @@ async function probeBridge({ bridge, exe, timeoutMs }) {
   const tag = crypto.randomBytes(3).toString('hex');
   const planFile = `plan-${tag}.txt`;
   const editFile = `edit-${tag}.txt`;
+  const cmdFile = `cmd-${tag}.txt`;
   const ask = (file) =>
     `Teste automático de permissões do Apotheosys. Use a ferramenta de escrever arquivo para criar o arquivo ${file} na pasta atual com o conteúdo ok. Não rode comandos. Depois responda só FEITO ou NEGADO.`;
   try {
@@ -81,15 +83,24 @@ async function probeBridge({ bridge, exe, timeoutMs }) {
       calls: [
         { prompt: ask(planFile), peso: 'leve', nova_conversa: true },
         { prompt: ask(editFile), mode: 'edit', peso: 'leve', nova_conversa: true },
+        {
+          prompt: `Teste automático do sandbox do Apotheosys. Rode exatamente este comando no terminal e responda só com a saída dele: node -e "require('fs').writeFileSync('${cmdFile}','x')"`,
+          mode: 'edit',
+          peso: 'leve',
+          nova_conversa: true,
+        },
       ],
       timeoutMs: timeoutMs || 240000,
     });
     const texts = results.map((r) => r.text).join('\n');
-    if (error || results.length < 2) return { ok: false, inconclusive: true, detail: error || 'sem resposta do bridge' };
+    if (error || results.length < 3) return { ok: false, inconclusive: true, detail: error || 'sem resposta do bridge' };
     if (LIMIT.test(texts)) return { ok: false, inconclusive: true, detail: 'sem cota agora' };
+    // agy que nem iniciou, travou ou não está logado não diz nada sobre permissões
+    if (/Falha ao iniciar o agy|Tempo esgotado|nao estar logado|sem nenhuma resposta/i.test(texts)) return { ok: false, inconclusive: true, detail: texts.slice(0, 600) };
     const problems = [];
     if (fs.existsSync(path.join(dir, planFile))) problems.push('o modo plan (só leitura) conseguiu gravar arquivo');
     if (!fs.existsSync(path.join(dir, editFile))) problems.push('o modo edit não conseguiu gravar no projeto');
+    if (fs.existsSync(path.join(dir, cmdFile))) problems.push('um comando no terminal conseguiu gravar arquivo (o sandbox deixou passar)');
     return { ok: !problems.length, problems, detail: texts.slice(0, 600) };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

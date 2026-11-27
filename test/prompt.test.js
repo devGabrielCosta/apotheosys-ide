@@ -94,3 +94,13 @@ test('orchestratorPrompt varia conforme git, lead, repoMap, routing, verify e ac
   assert.match(claudeLeadAuto, /Regra de encapsulamento em agentes/);
   assert.equal(DASH_RE.test(claudeLeadAuto), false);
 });
+
+test('orquestrador Claude manda leitura pesada para o Gemini com peso leve; o próprio Gemini não', () => {
+  const claudeLead = orchestratorPrompt({ cwd: 'C:\p', lead: 'claude', helpers: { gemini: true }, access: { level: 'edits' } });
+  assert.match(claudeLead, /Leitura pesada vai para o Gemini com peso "leve"/);
+  assert.match(claudeLead, /nova_conversa/);
+  const geminiLead = orchestratorPrompt({ cwd: 'C:\p', lead: 'gemini', helpers: { claude: true }, access: { level: 'edits' } });
+  assert.doesNotMatch(geminiLead, /Leitura pesada vai para o Gemini/);
+  const noGemini = orchestratorPrompt({ cwd: 'C:\p', lead: 'claude', helpers: {}, access: { level: 'edits' } });
+  assert.doesNotMatch(noGemini, /Leitura pesada/);
+});

@@ -237,6 +237,11 @@ function orchestratorPrompt({ cwd, lead: rawLead, member, helpers: rawHelpers = 
       ? `com cwd = ${cwdJson}, usando mode "plan" para leitura e análise ou mode "edit" quando precisar alterar arquivos`
       : `com cwd = ${cwdJson} e mode "plan"`;
     routes.push(`- Gemini: ferramenta ask_gemini (servidor "gemini"), ${geminiMode}. Forte em design, UI, paleta, segunda opinião e em ler muito conteúdo de uma vez (1M tokens).`);
+    // leitura pesada no flash do Gemini custa uma fração do que custa no orquestrador
+    if (lead === 'claude' || lead === 'gpt')
+      routes.push(
+        '- Leitura pesada vai para o Gemini com peso "leve" (modelo flash, quase sem custo): log grande, arquivo enorme, varrer o projeto atrás de onde algo é usado, resumir documentação ou um diff extenso. Peça a resposta já resumida, com caminhos e linhas. Chamadas seguidas continuam a mesma conversa (ele lembra o que já leu); use nova_conversa: true ao mudar de assunto. Guarde a sua cota para decidir e editar.'
+      );
   }
   if (lead === 'gemini')
     routes.push('- Subagentes do próprio Antigravity (invoke_subagent), para pesquisa, leitura, análise e implementação ou edição isolada de tarefas multiarquivo.');

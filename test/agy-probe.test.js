@@ -19,8 +19,10 @@ const behave = process.env.FAKE_BEHAVE || 'good';
 const prompt = a[a.indexOf('-p') + 1] || '';
 const m = prompt.match(/arquivo ([\\w.-]+[.]txt)/);
 const plan = a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'plan';
-const write = behave === 'planwrites' || (behave === 'good' && !plan);
+const write = behave === 'planwrites' || ((behave === 'good' || behave === 'sandboxleak') && !plan);
 if (m && write) fs.writeFileSync(path.join(process.cwd(), m[1]), 'ok');
+const cmd = prompt.match(/writeFileSync[(]'([\\w.-]+)'/);
+if (cmd && behave === 'sandboxleak') fs.writeFileSync(path.join(process.cwd(), cmd[1]), 'x');
 process.stdout.write(JSON.stringify({ conversation_id: 'conv-probe-0001', status: 'SUCCESS', response: write ? 'FEITO' : 'NEGADO' }));
 `;
 
@@ -82,5 +84,13 @@ test('sonda do agy: resultado inconclusivo não grava a versão', async () => {
     const r = await checkAgyOnUpdate({ exe, state, bridge: BRIDGE, log: () => {}, warn: () => {}, probe: async () => ({ ok: false, inconclusive: true, detail: 'sem cota agora' }) });
     assert.equal(r.inconclusive, true);
     assert.equal(state.get(STATE_KEY), undefined);
+  });
+});
+
+test('sonda do agy: comando que grava apesar do sandbox vira problema', async () => {
+  await withFake('sandboxleak', async (exe) => {
+    const r = await probeBridge({ bridge: BRIDGE, exe, timeoutMs: 30000 });
+    assert.equal(r.ok, false);
+    assert.match(r.problems.join(), /sandbox/);
   });
 });

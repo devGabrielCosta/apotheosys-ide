@@ -23,9 +23,15 @@ const USER_SETTINGS = join(homedir(), ".gemini", "antigravity-cli", "settings.js
 // - permissions.deny é aplicado pelo próprio agy e vence o allow; a checagem write_file cobre edit_file;
 // - a escrita já vale sem regra no cwd, nas pastas confiáveis e nas de --add-dir; fora delas o headless nega;
 // - allow por pasta (dir/*, dir/**) não funciona, só caminho exato ou "*" (que liberaria o disco todo).
-// Por isso: plan nega escrita e terminal; accept-edits nega só terminal e escreve no projeto (--add-dir cwd).
-const DENY_READONLY = ["write_file(*)", "command(*)"];
-const DENY_EDITS = ["command(*)"];
+// - com --sandbox, comandos de terminal rodam sem gravar em lugar nenhum (nem no projeto), sem apagar e
+//   sem rede (EPERM / fetch failed); a ferramenta de editar arquivo continua funcionando normalmente.
+// Por isso: plan nega escrita; accept-edits escreve no projeto (--add-dir cwd); nos dois o terminal
+// roda só dentro do sandbox (ler, git status/diff, checar sintaxe, linter). Sem sandbox
+// (AGY_SANDBOX_COMMANDS=0) o terminal volta a ser negado.
+const SANDBOX_COMMANDS = process.env.AGY_SANDBOX_COMMANDS !== "0";
+const DENY_READONLY = SANDBOX_COMMANDS ? ["write_file(*)"] : ["write_file(*)", "command(*)"];
+const DENY_EDITS = SANDBOX_COMMANDS ? [] : ["command(*)"];
+const ALLOW_SANDBOXED = SANDBOX_COMMANDS ? ["command(*)"] : [];
 
 let limitUntil = 0;
 let limitDetail = "";
@@ -134,7 +140,7 @@ function limitLine(s) {
 
 // Junta a configuração do usuário (modelo, pastas confiáveis, regras) com as regras de bloqueio,
 // para a sessão funcionar igual se o agy tratar --settings como sobreposição ou como substituição.
-function writeSettingsFile(denyRules) {
+function writeSettingsFile(denyRules, allowRules) {
   let base = {};
   try {
     const raw = JSON.parse(readFileSync(USER_SETTINGS, "utf8"));
@@ -145,14 +151,18 @@ function writeSettingsFile(denyRules) {
   denyRules.forEach((r) => {
     if (!deny.includes(r)) deny.push(r);
   });
+  const allow = Array.isArray(perms.allow) ? perms.allow.slice() : [];
+  (allowRules || []).forEach((r) => {
+    if (!allow.includes(r)) allow.push(r);
+  });
   const dir = join(tmpdir(), "apotheosys");
   mkdirSync(dir, { recursive: true });
   const file = join(dir, `agy-settings-${randomUUID()}.json`);
-  writeFileSync(file, JSON.stringify({ ...base, permissions: { ...perms, deny } }), { mode: 0o600 });
+  writeFileSync(file, JSON.stringify({ ...base, permissions: { ...perms, deny, allow } }), { mode: 0o600 });
   return file;
 }
 
-// plan: só lê (escrita e terminal negados de verdade). accept-edits: edita só no projeto, sem terminal.
+// plan: só lê (escrita negada de verdade). accept-edits: edita só no projeto. Terminal só no sandbox.
 // auto (só com acesso total): pula as permissões, porque o modo auto não existe em toda conta.
 function agyArgs({ mode, access, body, timeout, model, effort, addDirs, settingsFile, cwd, conversation }) {
   // ALLOWED_MODES só deixa chegar "auto" com acesso total; a checagem dupla é defesa
@@ -160,7 +170,11 @@ function agyArgs({ mode, access, body, timeout, model, effort, addDirs, settings
   const args = ["-p", body, "--output-format", "json"];
   if (conversation) args.push("--conversation", conversation);
   if (skip) args.push("--dangerously-skip-permissions");
-  else args.push("--mode", mode === "auto" ? "plan" : mode);
+  else {
+    args.push("--mode", mode === "auto" ? "plan" : mode);
+    // terminal só dentro do sandbox do agy (sem gravar e sem rede)
+    if (SANDBOX_COMMANDS) args.push("--sandbox");
+  }
   if (settingsFile) args.push("--settings", settingsFile);
   args.push("--print-timeout", `${timeout}s`);
   const dirs = [...(mode === "accept-edits" && cwd ? [cwd] : []), ...(addDirs || [])];
@@ -197,8 +211,11 @@ async function askGemini(a, ctx) {
   const skipping = mode === "auto";
   const guard = skipping
     ? ""
-    : "IMPORTANTE: NAO rode comandos de terminal/shell (sao bloqueados no modo headless e a sessao termina sem resposta). " +
-      "Use apenas as ferramentas de ler, listar, buscar e editar arquivos.\n\n";
+    : SANDBOX_COMMANDS
+      ? "IMPORTANTE: o terminal roda num sandbox SO DE LEITURA: comandos podem ler, rodar git status/diff/log, checar sintaxe e linter, " +
+        "mas NAO conseguem gravar nem apagar arquivos (nem no projeto) e nao tem rede. Para alterar arquivos use as ferramentas de editar arquivo.\n\n"
+      : "IMPORTANTE: NAO rode comandos de terminal/shell (sao bloqueados no modo headless e a sessao termina sem resposta). " +
+        "Use apenas as ferramentas de ler, listar, buscar e editar arquivos.\n\n";
   let body = guard + a.prompt + (downgraded ? "\n\n[O usuario nao liberou edicao agora: so leia e proponha.]" : "");
   let spill = null;
   let settingsFile = null;
@@ -211,7 +228,7 @@ async function askGemini(a, ctx) {
       writeFileSync(spill, body, { mode: 0o600 });
       body = `${guard}O pedido completo esta no arquivo ${spill}. Leia o arquivo inteiro e siga o que ele pede.`.replace(/\r?\n+/g, " ").trim();
     }
-    if (!skipping) settingsFile = writeSettingsFile(mode === "accept-edits" ? DENY_EDITS : DENY_READONLY);
+    if (!skipping) settingsFile = writeSettingsFile(mode === "accept-edits" ? DENY_EDITS : DENY_READONLY, ALLOW_SANDBOXED);
     const convKey = conversationKey(cwd, mode, model);
     const prev = reusable(convKey, a.nova_conversa === true);
     const run = (conversation) =>
@@ -254,7 +271,7 @@ async function askGemini(a, ctx) {
       const why =
         mode === "plan"
           ? "o modo plan não grava nada"
-          : "o agy negou a ação (comando de terminal ou escrita fora da pasta do projeto ficam bloqueados sem acesso total)";
+          : "o agy negou a ação (escrita fora da pasta do projeto fica bloqueada, e no terminal os comandos rodam num sandbox que não grava)";
       const fix =
         mode === "plan"
           ? ""

@@ -402,7 +402,7 @@ async function withAgy(env, fn) {
   }
 }
 
-test('ask_gemini: acesso edits manda accept-edits, escreve só no projeto e nega terminal', async () => {
+test('ask_gemini: acesso edits manda accept-edits, escreve só no projeto e terminal só no sandbox', async () => {
   await withAgy(() => ({ APO_ACCESS: 'edits' }), async (s, dir) => {
     const r = await s.ask({ prompt: 'ajuste', mode: 'edit' });
     const out = r.content[0].text;
@@ -411,20 +411,23 @@ test('ask_gemini: acesso edits manda accept-edits, escreve só no projeto e nega
     const args = JSON.parse(out.match(/ARGS=(.*)/)[1]);
     assert.equal(args[args.indexOf('--add-dir') + 1], dir);
     const settings = JSON.parse(out.match(/SETTINGS=(.*)/)[1]);
-    assert.deepEqual(settings.permissions.deny, ['command(*)']);
+    assert.deepEqual(settings.permissions.deny, []);
+    assert.ok(settings.permissions.allow.includes('command(*)'));
+    assert.ok(args.includes('--sandbox'), 'terminal precisa ficar no sandbox');
     assert.ok(!(settings.permissions.allow || []).includes('write_file(*)'), 'não libera escrita no disco todo');
     assert.doesNotMatch(out, /dangerously-skip-permissions/);
   });
 });
 
-test('ask_gemini: modo plan bloqueia escrita e terminal de verdade (o --mode plan do agy é só uma dica)', async () => {
+test('ask_gemini: modo plan bloqueia escrita de verdade e o terminal fica no sandbox (o --mode plan do agy é só uma dica)', async () => {
   await withAgy(() => ({ APO_ACCESS: 'full' }), async (s) => {
     const r = await s.ask({ prompt: 'leia' });
     const out = r.content[0].text;
     assert.ok(!r.isError, out);
     assert.match(out, /"--mode","plan"/);
     const settings = JSON.parse(out.match(/SETTINGS=(.*)/)[1]);
-    assert.deepEqual(settings.permissions.deny, ['write_file(*)', 'command(*)']);
+    assert.deepEqual(settings.permissions.deny, ['write_file(*)']);
+    assert.match(out, /"--sandbox"/);
     assert.doesNotMatch(out, /"--add-dir"/);
   });
 });
@@ -526,5 +529,23 @@ test('ask_gemini: peso leve escolhe o flash mais barato da lista do agy', async 
     assert.doesNotMatch(out, /"--effort"/);
     const normal = await s.ask({ prompt: 'desenhe a tela', nova_conversa: true });
     assert.doesNotMatch(normal.content[0].text, /"--model"/);
+  });
+});
+
+test('ask_gemini: AGY_SANDBOX_COMMANDS=0 volta a negar o terminal', async () => {
+  await withAgy(() => ({ APO_ACCESS: 'edits', AGY_SANDBOX_COMMANDS: '0' }), async (s) => {
+    const r = await s.ask({ prompt: 'ajuste', mode: 'edit' });
+    const out = r.content[0].text;
+    const settings = JSON.parse(out.match(/SETTINGS=(.*)/)[1]);
+    assert.deepEqual(settings.permissions.deny, ['command(*)']);
+    assert.doesNotMatch(out, /"--sandbox"/);
+    assert.match(out, /NAO rode comandos/);
+  });
+});
+
+test('ask_gemini: acesso total com mode auto não usa sandbox (pula as permissões)', async () => {
+  await withAgy(() => ({ APO_ACCESS: 'full' }), async (s) => {
+    const r = await s.ask({ prompt: 'faça', mode: 'auto' });
+    assert.doesNotMatch(r.content[0].text, /"--sandbox"/);
   });
 });
