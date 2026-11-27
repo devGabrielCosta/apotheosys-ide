@@ -1,6 +1,8 @@
 'use strict';
 const fs = require('fs');
-const path = require('path');
+const nodePath = require('path');
+// os caminhos do Windows são montados com path.win32 mesmo rodando em outro sistema (testes, CI no Linux)
+let path = nodePath;
 
 function firstExisting(candidates, exists) {
   for (const c of candidates) {
@@ -36,6 +38,7 @@ function detectShells(opts) {
   const platform = (opts && opts.platform) || process.platform;
   const exists = (opts && opts.exists) || ((p) => { try { return fs.existsSync(p); } catch { return false; } });
   const shells = [];
+  path = platform === 'win32' ? nodePath.win32 : nodePath.posix;
 
   if (platform === 'win32') {
     const windir = env.WINDIR || env.SystemRoot || 'C:\\Windows';

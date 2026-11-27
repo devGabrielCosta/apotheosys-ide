@@ -73,16 +73,21 @@ test('extensões: nome localizado __MSG__ resolve pelo _locales', () => {
   assert.equal(P.listExtensions()[0].name, 'Dark Reader');
 });
 
-test('importar do Chrome: varre User Data, pega a versão mais recente e ignora temas', () => {
+// no macOS o Chrome fica em ~/Library, que o teste não consegue redirecionar
+test('importar do Chrome: varre User Data, pega a versão mais recente e ignora temas', { skip: process.platform === 'darwin' }, () => {
   const home = freshHome();
   const prevLocal = process.env.LOCALAPPDATA;
+  const prevXdg = process.env.XDG_CONFIG_HOME;
   process.env.LOCALAPPDATA = home;
+  process.env.XDG_CONFIG_HOME = home;
+  // onde o Chrome guarda os perfis: Windows em LOCALAPPDATA, Linux em ~/.config
+  const userData = process.platform === 'win32' ? path.join(home, 'Google', 'Chrome', 'User Data') : path.join(home, 'google-chrome');
   try {
     const P = require('../browser-profiles');
-    const extRoot = path.join(home, 'Google', 'Chrome', 'User Data', 'Default', 'Extensions', 'abcdefghijklmno');
+    const extRoot = path.join(userData, 'Default', 'Extensions', 'abcdefghijklmno');
     writeExt(path.join(extRoot, '1.0.0_0'), 'Velha');
     const nova = writeExt(path.join(extRoot, '2.0.0_0'), 'Extensão Real');
-    const tema = path.join(home, 'Google', 'Chrome', 'User Data', 'Default', 'Extensions', 'themexxxxxxxxxx');
+    const tema = path.join(userData, 'Default', 'Extensions', 'themexxxxxxxxxx');
     writeExt(path.join(tema, '1.0_0'), 'Meu Tema Escuro', { theme: { colors: {} } });
     const found = P.findChromeExtensions();
     assert.equal(found.length, 1, JSON.stringify(found));
@@ -94,5 +99,7 @@ test('importar do Chrome: varre User Data, pega a versão mais recente e ignora 
   } finally {
     if (prevLocal === undefined) delete process.env.LOCALAPPDATA;
     else process.env.LOCALAPPDATA = prevLocal;
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
   }
 });

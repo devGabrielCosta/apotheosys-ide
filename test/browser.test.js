@@ -92,7 +92,11 @@ async function startFakeChrome() {
     res.writeHead(404);
     res.end();
   });
+  // sockets que viraram WebSocket não entram no closeAllConnections; no Linux ficam abertos e o close nunca termina
+  const upgraded = new Set();
   server.on('upgrade', (req, socket) => {
+    upgraded.add(socket);
+    socket.on('close', () => upgraded.delete(socket));
     const accept = crypto.createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
     const st = { buf: Buffer.alloc(0) };
@@ -105,7 +109,7 @@ async function startFakeChrome() {
     socket.on('error', () => {});
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  return { url: `http://127.0.0.1:${server.address().port}`, calls, close: () => new Promise((r) => { server.closeAllConnections?.(); server.close(r); }) };
+  return { url: `http://127.0.0.1:${server.address().port}`, calls, close: () => new Promise((r) => { upgraded.forEach((sk) => sk.destroy()); server.closeAllConnections?.(); server.close(r); }) };
 }
 
 function startMcp(env) {
@@ -228,7 +232,10 @@ test('modo ide lê bridge.json sem expor token no env nem em mensagens de erro',
     res.writeHead(404);
     res.end();
   });
+  const upgraded = new Set();
   server.on('upgrade', (req, socket) => {
+    upgraded.add(socket);
+    socket.on('close', () => upgraded.delete(socket));
     if (req.url !== `/cdp/${token}/ws`) {
       socket.destroy();
       return;
@@ -266,7 +273,7 @@ test('modo ide lê bridge.json sem expor token no env nem em mensagens de erro',
     assert.doesNotMatch(status.content[0].text, new RegExp(token));
   } finally {
     mcpOk.stop();
-    await new Promise((r) => { server.closeAllConnections?.(); server.close(r); });
+    await new Promise((r) => { upgraded.forEach((sk) => sk.destroy()); server.closeAllConnections?.(); server.close(r); });
   }
 
   const mcpDown = startMcp({ APO_ACCESS: 'auto', APO_BROWSER_MODE: 'ide', HOME: home, USERPROFILE: home, APO_BROWSER_URL: '' });
