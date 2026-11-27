@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveToolchain, runPnpm } from './toolchain.mjs';
+import { writeTarGz } from './tar-writer.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -92,7 +93,9 @@ const destTar = path.join(distDir, tarName);
 fs.rmSync(destTar, { force: true });
 
 console.log(`Compactando tarball portatil (${tarName})...`);
-runOrExit(spawnSync('tar', ['-czf', `dist/${tarName}`, `VSCode-linux-${arch}`], { cwd: ideDir, stdio: 'inherit', shell: false }));
+// o tar do Windows nao grava permissao de execucao; o writer marca ELF e scripts com #! como 755
+const { execCount } = await writeTarGz(ideDir, `VSCode-linux-${arch}`, destTar);
+console.log(`${execCount} arquivos executaveis marcados.`);
 
 if (!fs.existsSync(destTar)) {
 	console.error(`Tarball esperado nao encontrado em ${destTar}`);
