@@ -18,7 +18,8 @@
   ],
   "main": "./extension.js",
   "scripts": {
-    "test": "node test/run.js"
+    "test": "node test/run.js",
+    "test:ui": "node test/integration/run.js"
   },
   "activationEvents": [
     "onStartupFinished"
@@ -96,6 +97,10 @@
         "command": "apotheosys.focus",
         "title": "Apotheosys: Abrir na barra lateral",
         "icon": "$(layout-sidebar-right)"
+      },
+      {
+        "command": "apotheosys.diagnostics",
+        "title": "Apotheosys: Gerar diagnóstico"
       },
       {
         "command": "apotheosys.openInEditor",

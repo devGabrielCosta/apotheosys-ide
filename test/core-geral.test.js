@@ -533,3 +533,21 @@ test('sessão soma o gasto de cada turno por IA e o índice carrega o total', ()
   assert.equal(s.spend.byEngine.agy.turns, 1);
   assert.equal(metaOf(s).spend.tokens, 1065);
 });
+
+test('gasto de conversas antigas é recalculado uma vez a partir dos turnos salvos', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'apo-spend-'));
+  try {
+    const store = new SessionStore(dir);
+    const s = store.create({ cwd: dir });
+    s.events.push({ type: 'user', text: 'oi' }, { type: 'turnEnd', engine: 'claude', usage: { input: 10, output: 5, cacheRead: 100 } });
+    store.save(s);
+    // simula índice antigo, sem o campo spend
+    const idx = store.loadIndex();
+    delete idx[s.id].spend;
+    assert.equal(store.backfillSpend(0), true);
+    assert.equal(store.list()[0].spend.tokens, 115);
+    assert.equal(store.backfillSpend(0), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

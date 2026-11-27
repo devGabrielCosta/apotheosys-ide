@@ -31,6 +31,7 @@ const { registerBrowserView } = require('./browser-view');
 const { registerTerminalView } = require('./terminal-view');
 const { checkAgyOnUpdate } = require('./agy-probe');
 const { InflightStore, resumePrompt } = require('./inflight');
+const { buildDiagnostics } = require('./diagnostics');
 const proc = require('./lib/proc');
 
 let VaultCtor = null;
@@ -332,6 +333,21 @@ const SHARED_KEYS = [
 
 const TURN_EVENTS = new Set(['update', 'turnEnd', 'note', 'permission', 'permissionsCancelled', 'learnSuggestion', 'undoResult', 'error', 'verifyStatus', 'contextStats', 'worktrees', 'toolsmith']);
 
+// O canal de saída do VS Code não deixa ler o que foi escrito: guarda as últimas linhas em memória
+// para o diagnóstico (comando "Apotheosys: Gerar diagnóstico").
+const LOG_TAIL_LINES = 3000;
+function withLogTail(channel) {
+  const tail = [];
+  const orig = channel.appendLine.bind(channel);
+  channel.appendLine = (s) => {
+    String(s).split(/\r?\n/).forEach((l) => tail.push(l));
+    if (tail.length > LOG_TAIL_LINES) tail.splice(0, tail.length - LOG_TAIL_LINES);
+    return orig(s);
+  };
+  channel.tailText = () => tail.join('\n');
+  return channel;
+}
+
 class ApotheosysProvider {
   constructor(context, parent) {
     this.context = context;
@@ -483,7 +499,7 @@ class ApotheosysProvider {
   }
 
   initShared(context) {
-    this.output = vscode.window.createOutputChannel('Apotheosys');
+    this.output = withLogTail(vscode.window.createOutputChannel('Apotheosys'));
     this.providers = {};
     this.detecting = null;
     this.loginPolls = {};
@@ -1714,6 +1730,7 @@ class ApotheosysProvider {
     try {
       const since = Date.now() - 7 * 24 * 3600 * 1000;
       const cur = this.session && this.session.id;
+      this.store.backfillSpend(since);
       return this.store
         .list()
         .filter((x) => x.updated >= since && x.spend && x.spend.tokens > 0)
@@ -1917,6 +1934,55 @@ class ApotheosysProvider {
     }, 4000);
     if (t.unref) t.unref();
     this.disposables.push({ dispose: () => clearTimeout(t) });
+  }
+
+  async generateDiagnostics() {
+    // a detecção das IAs pode demorar (perfil novo, CLI lenta): o diagnóstico usa o que já se sabe
+    await Promise.race([this.ensureProviders().catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
+    const c = config();
+    const settings = {};
+    const all = c ? Object.keys(require('./package.json').contributes.configuration.properties || {}) : [];
+    all.forEach((full) => {
+      const key = full.replace(/^apotheosys\./, '');
+      settings[full] = c.get(key);
+    });
+    const exeOf = (id) => {
+      try {
+        return this.providers[id] && this.providers[id].status !== 'missing' ? PROVIDERS[id].exe(c) : null;
+      } catch {
+        return null;
+      }
+    };
+    const md = await buildDiagnostics({
+      ext: {
+        version: this.context.extension ? this.context.extension.packageJSON.version : '',
+        vscodeVersion: vscode.version,
+        platform: process.platform,
+        arch: process.arch,
+        node: process.version,
+      },
+      exes: { claude: exeOf('claude'), agy: exeOf('gemini'), codex: exeOf('gpt') },
+      run: (exe, args) => proc.run(exe, args, { timeoutMs: 8000 }),
+      // mesma lista (com cotas) que a Central mostra
+      providers: (() => {
+        try {
+          return this.hubState().providers || [];
+        } catch {
+          return [];
+        }
+      })(),
+      settings,
+      log: typeof this.output.tailText === 'function' ? this.output.tailText() : '',
+      sessions: this.store.list().slice(0, 10),
+      agyProbe: this.context.globalState.get('apotheosys.agyProbe') || null,
+      now: Date.now(),
+    });
+    const file = path.join(this.storageDir, `diagnostico-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.md`);
+    fs.mkdirSync(this.storageDir, { recursive: true });
+    fs.writeFileSync(file, md);
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
+    await vscode.window.showTextDocument(doc, { preview: false });
+    vscode.window.showInformationMessage('Diagnóstico gerado, com segredos, e-mails e caminhos do usuário tirados. Confira antes de mandar para alguém.');
   }
 
   scheduleAgyProbe() {
@@ -4879,6 +4945,9 @@ function activate(context) {
     gitStatusBar,
     vscode.commands.registerCommand('apotheosys.focus', () => vscode.commands.executeCommand(VIEW_ID + '.focus')),
     vscode.commands.registerCommand('apotheosys.gitGraph', () => provider.gitGraphPanel.show()),
+    vscode.commands.registerCommand('apotheosys.diagnostics', () =>
+      provider.generateDiagnostics().catch((e) => vscode.window.showErrorMessage(`Não consegui gerar o diagnóstico: ${e.message}`))
+    ),
     vscode.commands.registerCommand('apotheosys.openInEditor', (args) => {
       const chId = args && typeof args === 'object' ? String(args.channelId || '') : '';
       if (chId.startsWith('session:')) {

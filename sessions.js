@@ -245,6 +245,31 @@ class SessionStore {
   list() {
     return Object.values(this.loadIndex()).sort((a, b) => b.updated - a.updated);
   }
+
+  // Conversas salvas antes do registro de gasto não têm "spend" no índice: recalcula uma vez a
+  // partir dos turnEnd guardados nos eventos (só as atualizadas desde "since", para não abrir tudo).
+  // Depois fica gravado (null quando não há consumo), então cada arquivo é lido no máximo uma vez.
+  backfillSpend(since) {
+    const idx = this.loadIndex();
+    let changed = false;
+    for (const meta of Object.values(idx)) {
+      if (!meta || meta.updated < since || meta.spend !== undefined) continue;
+      const s = this.load(meta.id);
+      let spend = null;
+      if (s && Array.isArray(s.events)) {
+        if (s.spend && typeof s.spend === 'object') spend = s.spend;
+        else {
+          const tmp = {};
+          s.events.forEach((e) => e && e.type === 'turnEnd' && addSpend(tmp, e));
+          spend = tmp.spend || null;
+        }
+      }
+      meta.spend = spend;
+      changed = true;
+    }
+    if (changed) this.writeIndex();
+    return changed;
+  }
 }
 
 module.exports = { SessionStore, metaOf, addSpend };
