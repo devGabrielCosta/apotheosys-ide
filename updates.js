@@ -72,8 +72,12 @@ function changelogSection(text, version) {
 
 // Na ativação: registra a versão instalada e diz se acabou de atualizar.
 // saved: {version, since, previous}. Devolve {state, updatedFrom}.
-function noteVersion(saved, current, now) {
-  if (!saved || !saved.version) return { state: { version: current, since: now, previous: null }, updatedFrom: null };
+// existingUser: já havia estado da extensão (versão anterior à que passou a gravar a versão)
+function noteVersion(saved, current, now, existingUser = false) {
+  if (!saved || !saved.version) {
+    if (existingUser) return { state: { version: current, since: now, previous: 'anterior' }, updatedFrom: 'anterior' };
+    return { state: { version: current, since: now, previous: null }, updatedFrom: null };
+  }
   if (saved.version === current) return { state: saved, updatedFrom: null };
   const upgraded = compareVersions(saved.version, current) < 0;
   return { state: { version: current, since: now, previous: saved.version }, updatedFrom: upgraded ? saved.version : null };

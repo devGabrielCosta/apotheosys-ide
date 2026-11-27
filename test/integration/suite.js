@@ -51,6 +51,9 @@ const CASES = [
     'o chat abre na lateral',
     async () => {
       await vscode.commands.executeCommand('apotheosys.focus');
+      // a aba abrir não basta: o script do chat precisa rodar até o fim e mandar "ready"
+      const api = vscode.extensions.getExtension(EXT_ID).exports;
+      await waitFor(() => api && api.webviewsReady() > 0, 20000, 'o script do chat carregar (ready)');
     },
   ],
   [

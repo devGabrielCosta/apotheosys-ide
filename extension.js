@@ -2084,7 +2084,9 @@ class ApotheosysProvider {
   noteVersionOnActivate() {
     if (this.parent || !this.context.extension) return;
     const current = this.context.extension.packageJSON.version;
-    const { state, updatedFrom } = updates.noteVersion(this.context.globalState.get('apotheosys.versionSince'), current, Date.now());
+    const gs = this.context.globalState;
+    const existingUser = typeof gs.keys === 'function' && gs.keys().some((k) => k !== 'apotheosys.versionSince');
+    const { state, updatedFrom } = updates.noteVersion(gs.get('apotheosys.versionSince'), current, Date.now(), existingUser);
     this.context.globalState.update('apotheosys.versionSince', state);
     if (!updatedFrom) return;
     vscode.window.showInformationMessage(`Apotheosys atualizado para a ${current}.`, 'Ver novidades').then((p) => p && this.whatsNew(current));
@@ -5216,6 +5218,8 @@ function activate(context) {
     vscode.commands.registerCommand('apotheosys.usage', onActive((p) => p.openOverlay('usage'))),
     provider
   );
+  // para o teste de interface: quantos chats rodaram o script até mandar "ready"
+  return { webviewsReady: () => provider.readyWebviews.size };
 }
 
 function deactivate() {

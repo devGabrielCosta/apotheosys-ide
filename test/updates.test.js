@@ -39,6 +39,10 @@ test('noteVersion só avisa quando a versão sobe', () => {
   assert.equal(up.updatedFrom, '2.4.0');
   assert.deepEqual(up.state, { version: '2.5.0', since: 30, previous: '2.4.0' });
   assert.equal(u.noteVersion(up.state, '2.4.0', 40).updatedFrom, null);
+  // quem vem de uma versão que ainda não gravava a versão também vê as novidades
+  const legacy = u.noteVersion(undefined, '2.5.1', 50, true);
+  assert.equal(legacy.updatedFrom, 'anterior');
+  assert.equal(legacy.state.previous, 'anterior');
 });
 
 test('changelogSection pega só o trecho da versão', () => {
