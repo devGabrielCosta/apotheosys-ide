@@ -156,7 +156,7 @@ test('agy-subagents: leitura incremental por byteOffset e reset ao truncar arqui
     assert.equal(watcher.cache.get(subId).offset, fs.statSync(logFile).size);
   } finally {
     fs.readSync = origReadSync;
-    fs.rmSync(fakeHome, { recursive: true, force: true });
+    fs.rmSync(fakeHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -209,6 +209,6 @@ test('agy-subagents: diferencia subagente concluido (mesmo apos kill de limpeza)
     assert.equal(byId['sub-real-error'], 'failed');
   } finally {
     delete require.cache[require.resolve('../engines/agy-subagents')];
-    fs.rmSync(fakeHome, { recursive: true, force: true });
+    fs.rmSync(fakeHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

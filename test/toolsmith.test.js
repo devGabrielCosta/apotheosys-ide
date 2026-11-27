@@ -110,8 +110,8 @@ test('ToolStore: save, list, find, approve, remove, validacoes e autoApprove', (
     assert.equal(store.remove(projectCwd, 'auto-tool'), true);
     assert.equal(store.list(projectCwd).length, 0);
   } finally {
-    fs.rmSync(globalDir, { recursive: true, force: true });
-    fs.rmSync(projectCwd, { recursive: true, force: true });
+    fs.rmSync(globalDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(projectCwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -210,7 +210,7 @@ test('McpStore: add, list, approve, setEnabled, remove, nomes reservados e hash'
     assert.equal(store.remove(projectCwd, 'auto-mcp'), true);
     assert.equal(store.list(projectCwd).length, 0);
   } finally {
-    fs.rmSync(globalDir, { recursive: true, force: true });
-    fs.rmSync(projectCwd, { recursive: true, force: true });
+    fs.rmSync(globalDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(projectCwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

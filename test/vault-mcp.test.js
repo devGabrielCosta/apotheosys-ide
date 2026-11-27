@@ -66,7 +66,7 @@ function client(extraEnv) {
         const t = setTimeout(() => (child.kill(), r()), 1500);
         child.once('exit', () => (clearTimeout(t), r()));
       });
-      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     },
   };
 }

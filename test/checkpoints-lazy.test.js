@@ -78,8 +78,8 @@ test('CheckpointStore sem git sob demanda: capture sem blobs, noteFile idempoten
     assert.equal(fs.existsSync(path.dirname(createdNoted)), false);
     assert.equal(fs.existsSync(createdPlain), false);
   } finally {
-    fs.rmSync(storage, { recursive: true, force: true });
-    fs.rmSync(workDir, { recursive: true, force: true });
+    fs.rmSync(storage, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -117,9 +117,9 @@ test('CheckpointStore noteFile ignora caminhos fora de cwd e respeita MAX_FILE_B
     assert.equal(fin.ok, true);
     assert.equal(fin.changedCount, 0);
   } finally {
-    fs.rmSync(storage, { recursive: true, force: true });
-    fs.rmSync(workDir, { recursive: true, force: true });
-    fs.rmSync(outsideDir, { recursive: true, force: true });
+    fs.rmSync(storage, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(outsideDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -164,8 +164,8 @@ test('CheckpointStore sem git detecta alteração sem noteFile e undo desfaz o p
     assert.equal(fs.existsSync(createdFile), false);
     assert.equal(fs.readFileSync(termFile, 'utf8'), 'depois terminal com tamanho diferente\n');
   } finally {
-    fs.rmSync(storage, { recursive: true, force: true });
-    fs.rmSync(workDir, { recursive: true, force: true });
+    fs.rmSync(storage, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -213,7 +213,7 @@ test('CheckpointStore mantém compatibilidade de undo com checkpoint salvo no fo
     assert.equal(fs.readFileSync(existing, 'utf8'), 'conteúdo original legado\n');
     assert.equal(fs.existsSync(created), false);
   } finally {
-    fs.rmSync(storage, { recursive: true, force: true });
-    fs.rmSync(workDir, { recursive: true, force: true });
+    fs.rmSync(storage, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

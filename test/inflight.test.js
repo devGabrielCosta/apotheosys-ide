@@ -10,10 +10,21 @@ function tmp() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'apo-inflight-'));
 }
 
+// pid que com certeza não está rodando (no Linux os pids podem passar de 999999)
+function deadPid() {
+  for (let pid = 999999; ; pid += 7919) {
+    try {
+      process.kill(pid, 0);
+    } catch (e) {
+      if (e.code === 'ESRCH') return pid;
+    }
+  }
+}
+
 // simula um turno gravado por outro processo (a IDE que fechou): pid que não existe mais
 function crashed(store, id, extra) {
   const all = store.read();
-  all[id] = { sessionId: id, text: 'refatore o login', cwd: 'C:\\proj', files: [], startedAt: Date.now(), pid: 999999, ...extra };
+  all[id] = { sessionId: id, text: 'refatore o login', cwd: 'C:\\proj', files: [], startedAt: Date.now(), pid: deadPid(), ...extra };
   store.write(all);
 }
 
@@ -27,7 +38,7 @@ test('turno que terminou normalmente não aparece como interrompido', () => {
     s.clear('s1');
     assert.deepEqual(s.read(), {});
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -45,7 +56,7 @@ test('turno de uma IDE que fechou aparece, filtrado pelo projeto, e os velhos so
     assert.match(p, /refatore o login/);
     assert.match(p, /src\/login\.js/);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -60,7 +71,7 @@ test('arquivos alterados são gravados com intervalo, e force grava na hora', ()
     s.files('s1', ['a.js', 'b.js'], true);
     assert.deepEqual(s.read().s1.files, ['a.js', 'b.js']);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -71,6 +82,6 @@ test('turno de outra janela ainda viva não é oferecido para retomar', () => {
     crashed(s, 'viva', { pid: process.ppid || 1 });
     assert.equal(s.interrupted('C:\\proj').length, 0);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

@@ -74,11 +74,12 @@ test('servidor responde initialize, tools/list e erros de protocolo', async () =
   s.raw('isto não é json');
   s.raw('[1,2]');
   s.raw('null');
-  await wait(100);
-  assert.ok(s.notes.some((n) => n.error && n.error.code === -32700));
-  assert.ok(s.notes.some((n) => n.error && n.error.code === -32600));
+  // o servidor responde em ordem: quando a próxima requisição volta, as linhas inválidas já foram
+  // tratadas (antes era uma espera fixa de 100 ms, que falha em máquina lenta de CI)
   const unknown = await s.request('tools/call', { name: 'outra', arguments: {} });
   assert.equal(unknown.error.code, -32602);
+  assert.ok(s.notes.some((n) => n.error && n.error.code === -32700));
+  assert.ok(s.notes.some((n) => n.error && n.error.code === -32600));
   const nope = await s.request('metodo/qualquer');
   assert.equal(nope.error.code, -32601);
   s.child.kill();
@@ -203,7 +204,7 @@ test('gemini-agy com APO_ACCESS edits repassa --mode accept-edits para mode edit
       await new Promise((r) => s.child.once('close', r));
     }
     try {
-      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     } catch {}
   }
 });
@@ -260,8 +261,8 @@ test('apotheosys-server expoe e executa worktree_create, worktree_list e worktre
     if (createdId) {
       await new WorktreeManager(repoDir).discard(createdId).catch(() => {});
     }
-    fs.rmSync(storage, { recursive: true, force: true });
-    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(storage, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 

@@ -52,7 +52,7 @@ async function withFake(behave, fn) {
   } finally {
     if (prev === undefined) delete process.env.FAKE_BEHAVE;
     else process.env.FAKE_BEHAVE = prev;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 

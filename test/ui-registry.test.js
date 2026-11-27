@@ -28,7 +28,7 @@ test('upsert, list e remove persistem em disco', () => {
   assert.deepEqual(other.list(), []);
   reg.dispose();
   other.dispose();
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 test('rejeita id invalido e normaliza kind desconhecido', () => {
@@ -38,7 +38,7 @@ test('rejeita id invalido e normaliza kind desconhecido', () => {
   assert.throws(() => reg.upsertPanel({ title: 'sem id' }));
   assert.equal(reg.upsertPanel({ id: 'a', kind: 'nada' }).kind, 'markdown');
   reg.dispose();
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 test('mudanca externa no arquivo dispara onDidChange e aparece em list', () => {
@@ -56,7 +56,7 @@ test('mudanca externa no arquivo dispara onDidChange e aparece em list', () => {
   reg.upsertPanel({ id: 'outro', title: 'x' });
   assert.equal(fired, 1);
   reg.dispose();
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 test('arquivo corrompido vira lista vazia sem quebrar', () => {
@@ -66,7 +66,7 @@ test('arquivo corrompido vira lista vazia sem quebrar', () => {
   const reg = new UiRegistry(null, { file, noWatch: true });
   assert.deepEqual(reg.list(), []);
   reg.dispose();
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 test('watcher recarrega quando a IA escreve o arquivo', async () => {
@@ -78,7 +78,7 @@ test('watcher recarrega quando a IA escreve o arquivo', async () => {
   const got = await Promise.race([changed, timeout]);
   if (got !== 'timeout') assert.equal(got[0].id, 'w');
   reg.dispose();
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 test('sanitizeHtml remove scripts, handlers e urls perigosas', () => {

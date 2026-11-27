@@ -63,7 +63,7 @@ test('buildRepoMap e formatRepoMap em projeto Node/TS com pnpm', () => {
     assert.equal(formatRepoMap(null), '');
   } finally {
     clearRepoMapCache(dir);
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -86,7 +86,7 @@ test('classifica sizeTier entre small e medium', () => {
     assert.equal(mediumMap.approxFiles, 20);
   } finally {
     clearRepoMapCache(dir);
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -134,7 +134,7 @@ test('cache por mtime, invalidacao ao alterar package.json e clearRepoMapCache',
     assert.equal(afterClear.name, 'versao-tres');
   } finally {
     clearRepoMapCache(dir);
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -159,8 +159,8 @@ test('tsconfig.json sem chave scripts em package.json detecta typecheck', () => 
   } finally {
     clearRepoMapCache(dirNpm);
     clearRepoMapCache(dirPnpm);
-    fs.rmSync(dirNpm, { recursive: true, force: true });
-    fs.rmSync(dirPnpm, { recursive: true, force: true });
+    fs.rmSync(dirNpm, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(dirPnpm, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -176,6 +176,6 @@ test('isGit true ao apontar para subpasta src/ dentro de um repositorio git', ()
     assert.equal(map.isGit, true);
   } finally {
     clearRepoMapCache(subDir);
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

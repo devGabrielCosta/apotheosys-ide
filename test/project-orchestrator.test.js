@@ -66,8 +66,8 @@ test('multiplos chats locais no mesmo projeto compartilham um unico orquestrador
     assert.ok(ev2.some((e) => e.type === 'note' && e.text === 'Aviso do orquestrador'));
   } finally {
     hub.dispose();
-    fs.rmSync(regDir, { recursive: true, force: true });
-    fs.rmSync(projDir, { recursive: true, force: true });
+    fs.rmSync(regDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(projDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -140,9 +140,9 @@ test('duas janelas no mesmo projeto elegem um host e fazem failover automatico; 
     winA1.dispose();
     winA2.dispose();
     winB.dispose();
-    fs.rmSync(regDir, { recursive: true, force: true });
-    fs.rmSync(projA, { recursive: true, force: true });
-    fs.rmSync(projB, { recursive: true, force: true });
+    fs.rmSync(regDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(projA, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(projB, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -186,7 +186,7 @@ test('cancelar chat na fila nao cancela o chat ativo no orquestrador', async () 
     assert.equal(res1.stopReason, 'end_turn');
   } finally {
     hub.dispose();
-    fs.rmSync(regDir, { recursive: true, force: true });
-    fs.rmSync(projDir, { recursive: true, force: true });
+    fs.rmSync(regDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(projDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

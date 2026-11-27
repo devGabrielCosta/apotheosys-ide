@@ -62,8 +62,8 @@ test('CheckpointStore sem git: capture, finalize e undo', async () => {
     assert.equal(listed[0].changedCount, 3);
     assert.ok(listed[0].undoneAt);
   } finally {
-    fs.rmSync(storage, { recursive: true, force: true });
-    fs.rmSync(workDir, { recursive: true, force: true });
+    fs.rmSync(storage, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -110,8 +110,8 @@ test('CheckpointStore com git: capture, finalize e undo', async () => {
     assert.equal(fs.existsSync(created), false);
     assert.equal(fs.existsSync(path.dirname(created)), false);
   } finally {
-    fs.rmSync(storage, { recursive: true, force: true });
-    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(storage, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -159,8 +159,8 @@ test('CheckpointStore com git preserva mais de 40 arquivos untracked pre-existen
       assert.equal(fs.readFileSync(item.full, 'utf8'), item.content);
     }
   } finally {
-    fs.rmSync(storage, { recursive: true, force: true });
-    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(storage, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -214,8 +214,8 @@ test('CheckpointStore com git: rename com git mv e isolamento de prune entre wor
     assert.equal(fs.readFileSync(oldFile, 'utf8'), 'module.exports = 42;\n');
     assert.equal(fs.existsSync(newFile), false);
   } finally {
-    fs.rmSync(storage, { recursive: true, force: true });
-    fs.rmSync(repoA, { recursive: true, force: true });
-    fs.rmSync(workB, { recursive: true, force: true });
+    fs.rmSync(storage, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(repoA, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(workB, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

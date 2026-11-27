@@ -268,7 +268,7 @@ test('agy-subagents: espaça a checagem quando nada muda e volta ao ritmo rápid
     assert.equal(w.delay, 100);
     assert.equal(changes, 2);
   } finally {
-    fs.rmSync(brain, { recursive: true, force: true });
+    fs.rmSync(brain, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -290,7 +290,7 @@ test('agy-subagents: subagente terminado sai do cache de transcript e some quand
     assert.ok(!w.ended.has('pronto'));
     assert.ok(!w.regCache.has('pronto.json'));
   } finally {
-    fs.rmSync(brain, { recursive: true, force: true });
+    fs.rmSync(brain, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -306,7 +306,7 @@ test('agy-subagents: start de novo reinicia o ritmo rápido e stop limpa o timer
     w.stop();
     assert.ok(!w.running);
   } finally {
-    fs.rmSync(brain, { recursive: true, force: true });
+    fs.rmSync(brain, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -398,7 +398,7 @@ async function withAgy(env, fn) {
     await fn(s, dir);
   } finally {
     await s.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 

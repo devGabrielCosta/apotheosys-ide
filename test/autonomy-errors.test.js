@@ -118,7 +118,7 @@ test('shrink corta sessão enorme rápido e respeita o teto', () => {
   assert.ok(json.length <= 3 * 1024 * 1024, `tamanho ${json.length}`);
   assert.ok(Date.now() - t0 < 3000);
   assert.ok(s.events.some((e) => e.type === 'user'));
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 test('SkillsStore.list usa cache por mtime e enxerga mudanças', () => {
@@ -133,7 +133,7 @@ test('SkillsStore.list usa cache por mtime e enxerga mudanças', () => {
   assert.strictEqual(st.list(dir).find((x) => x.name === 'minha').description, 'versao dois');
   fs.rmSync(f);
   assert.ok(!st.list(dir).some((x) => x.name === 'minha'));
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 test('SessionStore remove .tmp órfão antigo e mantém o recente', () => {
@@ -147,7 +147,7 @@ test('SessionStore remove .tmp órfão antigo e mantém o recente', () => {
   new SessionStore(dir);
   assert.ok(!fs.existsSync(old));
   assert.ok(fs.existsSync(fresh));
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 test('server MCP descarta o resto de uma linha grande demais sem gerar Parse error', async () => {
@@ -160,7 +160,8 @@ test('server MCP descarta o resto de uma linha grande demais sem gerar Parse err
   p.stdin.write(big.slice(0, 4.5 * 1024 * 1024));
   await new Promise((r) => setTimeout(r, 300));
   p.stdin.write(big.slice(0, 1024 * 1024) + '\n' + JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) + '\n');
-  await new Promise((r) => setTimeout(r, 500));
+  // espera a resposta do ping (até 10 s) em vez de um tempo fixo, que falha em CI lento
+  for (let i = 0; i < 100 && !/"id":1\b/.test(out); i++) await new Promise((r) => setTimeout(r, 100));
   p.kill();
   const lines = out.trim().split('\n').map((l) => JSON.parse(l));
   assert.strictEqual(lines.filter((l) => l.error && /Parse error/.test(l.error.message)).length, 0);

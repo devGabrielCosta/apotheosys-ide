@@ -127,7 +127,7 @@ test('getGraphData, detalhes, comparacao e acoes git funcionam em repositorio re
     const cleanGraph = await gitData.getGraphData(dir, { limit: 50 });
     assert.equal(cleanGraph.status.totalChanges, 0);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -155,6 +155,6 @@ test('discoverRepos acha repositorios aninhados e repoForFile escolhe o mais int
     const top = gitData.repoForFile(repos, path.join(outer, 'README.md'));
     assert.equal(top && top.path, repos[0].path);
   } finally {
-    fs.rmSync(outer, { recursive: true, force: true });
+    fs.rmSync(outer, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

@@ -94,8 +94,8 @@ test('WorktreeManager: create, list, diff, apply, discard e rejeicao de nome inv
     const branchCheck = await git(repoDir, ['branch', '--list', wt2.branch]);
     assert.equal(branchCheck.out.trim(), '');
   } finally {
-    fs.rmSync(wtBase, { recursive: true, force: true });
-    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(wtBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -130,8 +130,8 @@ test('WorktreeManager: nova instancia detecta commits via merge-base no list()',
     const discarded = await mgr2.discard(wt.id);
     assert.equal(discarded.ok, true);
   } finally {
-    fs.rmSync(wtBase, { recursive: true, force: true });
-    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(wtBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -169,8 +169,8 @@ test('WorktreeManager: apply() com conflito falha sem corromper repo principal n
     const discarded = await mgr.discard(wt.id);
     assert.equal(discarded.ok, true);
   } finally {
-    fs.rmSync(wtBase, { recursive: true, force: true });
-    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(wtBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -191,7 +191,7 @@ test('WorktreeManager: cleanupAll no fechamento preserva worktree com trabalho e
     assert.ok(res.kept.some((k) => /alterações/.test(k.reason)));
     assert.equal(res.removed.length, 1);
   } finally {
-    fs.rmSync(repoDir, { recursive: true, force: true });
-    fs.rmSync(wtBase, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(wtBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

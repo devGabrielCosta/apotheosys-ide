@@ -148,7 +148,7 @@ function createMcpClient(extraEnv) {
         resolve();
       });
     });
-    fs.rmSync(emptyHome, { recursive: true, force: true });
+    fs.rmSync(emptyHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 
   return { send, close };
@@ -433,7 +433,7 @@ test('todos os servidores MCP expoem inputSchema valido para Gemini (arrays com 
       }
     }
   } finally {
-    fs.rmSync(storage, { recursive: true, force: true });
+    fs.rmSync(storage, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -527,6 +527,6 @@ test('ide-control-server lê bridge.json sem precisar de tokens em env e respeit
     await clientDisabled.close();
     await nativeBridge.close();
     await extBridge.close();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

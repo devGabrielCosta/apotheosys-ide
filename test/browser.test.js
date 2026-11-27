@@ -202,7 +202,7 @@ test('modo user conecta no Chrome do usuário pelo DevToolsActivePort', async ()
   } finally {
     mcp.stop();
     await fake.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -277,6 +277,6 @@ test('modo ide lê bridge.json sem expor token no env nem em mensagens de erro',
     assert.doesNotMatch(fail.content[0].text, /\/cdp\//);
   } finally {
     mcpDown.stop();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
