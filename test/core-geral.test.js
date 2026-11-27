@@ -568,3 +568,39 @@ test('alerta de conversa cara aparece uma vez a cada 20 milhões de tokens', () 
   check();
   assert.equal(notes.length, 2);
 });
+
+test('edição de subagente do Claude guarda o antes no checkpoint sem git', () => {
+  const { ClaudeEngine } = require('../engines/claude');
+  const dir = tmp('apo-core-subcp-');
+  try {
+    const file = path.join(dir, 'a.txt');
+    fs.writeFileSync(file, 'antes');
+    const eng = Object.create(ClaudeEngine.prototype);
+    const ups = [];
+    Object.assign(eng, { subModels: new Map(), hidden: new Set(), emit: (u) => ups.push(u) });
+    eng.onAssistant({ parent_tool_use_id: 'task1', message: { content: [
+      { type: 'tool_use', id: 't1', name: 'Edit', input: { file_path: file, old_string: 'antes', new_string: 'depois' } },
+      { type: 'tool_use', id: 't2', name: 'Read', input: { file_path: file } },
+    ] } });
+    assert.deepEqual(ups[0].subFiles, [file]);
+    assert.equal(ups[1].subFiles, undefined);
+
+    const noted = [];
+    const fake = { activeCheckpoint: { id: 'cp1', cwd: dir }, checkpoints: { noteFile: (...a) => noted.push(a) }, output: { appendLine() {} } };
+    ups.forEach((u) => ApotheosysProvider.prototype.noteCheckpointFiles.call(fake, u));
+    assert.deepEqual(noted, [['cp1', dir, file]]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('configurações da aba Limites: faixas e padrões, e as do package.json existem', () => {
+  const { clampSetting, NUM_SETTINGS, BOOL_SETTINGS } = _test;
+  assert.equal(clampSetting('lixo', NUM_SETTINGS['spend.alertTokens']), 20000000);
+  assert.equal(clampSetting(0, NUM_SETTINGS['spend.alertTokens']), 0);
+  assert.equal(clampSetting(999, NUM_SETTINGS['compact.hardPercent']), 95);
+  assert.equal(clampSetting(0, NUM_SETTINGS['verify.maxCycles']), 1);
+  const props = require('../package.json').contributes.configuration.properties;
+  for (const k of [...Object.keys(NUM_SETTINGS), ...BOOL_SETTINGS]) assert.ok(props[`apotheosys.${k}`], `falta apotheosys.${k} no package.json`);
+  for (const [k, [, , def]] of Object.entries(NUM_SETTINGS)) assert.equal(props[`apotheosys.${k}`].default, def, k);
+});

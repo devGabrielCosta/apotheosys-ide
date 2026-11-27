@@ -32,6 +32,8 @@ const { registerTerminalView } = require('./terminal-view');
 const { checkAgyOnUpdate } = require('./agy-probe');
 const { InflightStore, resumePrompt } = require('./inflight');
 const { buildDiagnostics } = require('./diagnostics');
+const { buildSpendReport, formatSpendReport } = require('./spend-report');
+const updates = require('./updates');
 const { QuotaForecast, forecastText } = require('./quota-forecast');
 const { RouterStats } = require('./router-learning');
 const proc = require('./lib/proc');
@@ -257,6 +259,24 @@ function deterministicCompact(transcript) {
     parts.push(`Último estado reportado: ${last}`);
   }
   return parts.join('\n');
+}
+
+// Configurações que a aba Limites do chat grava (setSetting): faixa [mín, máx, padrão] das numéricas
+const NUM_SETTINGS = {
+  'verify.maxCycles': [1, 5, 2],
+  'compact.idleMinutes': [1, 240, 10],
+  'compact.threshold': [10, 95, 50],
+  'compact.hardPercent': [10, 95, 75],
+  'compact.failoverTurns': [0, 200, 10],
+  'compact.failoverPercent': [5, 95, 25],
+  'compact.maxChars': [50000, 5000000, 600000],
+  'spend.alertTokens': [0, 1e10, 20000000],
+};
+const BOOL_SETTINGS = new Set(['routing.smart', 'verify.enabled', 'checkpoints.enabled', 'compact.auto', 'gemini.probeOnUpdate', 'updates.check']);
+
+function clampSetting(value, [min, max, def]) {
+  const v = Number(value);
+  return Number.isFinite(v) ? Math.max(min, Math.min(max, Math.round(v))) : def;
 }
 
 // Compactação logo depois do turno (ver postTurnCompactReason)
@@ -1905,8 +1925,11 @@ class ApotheosysProvider {
   // assim que a ferramenta aparece (tool_call chega antes de a edição rodar).
   noteCheckpointFiles(u) {
     const cp = this.activeCheckpoint;
-    if (!cp || !u || (u.kind && u.kind !== 'edit' && u.kind !== 'delete' && u.kind !== 'move')) return;
+    if (!cp || !u) return;
     const files = new Set();
+    // edições de subagentes chegam como atividade do nó pai (ver engines/claude.js)
+    (Array.isArray(u.subFiles) ? u.subFiles : []).forEach((f) => typeof f === 'string' && f && files.add(f));
+    if (!files.size && u.kind && u.kind !== 'edit' && u.kind !== 'delete' && u.kind !== 'move') return;
     (Array.isArray(u.locations) ? u.locations : []).forEach((l) => l && l.path && files.add(String(l.path)));
     const raw = u.rawInput && typeof u.rawInput === 'object' ? u.rawInput : null;
     if (raw) ['file_path', 'path', 'notebook_path', 'target_file'].forEach((k) => typeof raw[k] === 'string' && raw[k] && files.add(raw[k]));
@@ -1997,6 +2020,112 @@ class ApotheosysProvider {
     const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
     await vscode.window.showTextDocument(doc, { preview: false });
     vscode.window.showInformationMessage('Diagnóstico gerado, com segredos, e-mails e caminhos do usuário tirados. Confira antes de mandar para alguém.');
+  }
+
+  // Abre um markdown gerado pela extensão já na prévia
+  async openMarkdown(file, md) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, md);
+    const uri = vscode.Uri.file(file);
+    try {
+      await vscode.commands.executeCommand('markdown.showPreview', uri);
+    } catch {
+      await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(uri), { preview: false });
+    }
+  }
+
+  // Relatório de gasto: compara dois períodos para saber se a economia de contexto funcionou
+  async spendReport() {
+    const DAY = 24 * 3600 * 1000;
+    const now = Date.now();
+    const ver = this.context.globalState.get('apotheosys.versionSince');
+    const picks = [{ label: 'Últimos 7 dias contra os 7 anteriores', since: now - 14 * DAY, splitAt: now - 7 * DAY }];
+    if (ver && ver.since && ver.previous)
+      picks.push({ label: `Antes e depois da versão ${ver.version}`, description: `instalada em ${new Date(ver.since).toLocaleDateString('pt-BR')}`, since: ver.since - 14 * DAY, splitAt: ver.since });
+    picks.push({ label: 'Antes e depois de uma data...', ask: true });
+    const pick = await vscode.window.showQuickPick(picks, { title: 'Relatório de gasto', placeHolder: 'O que comparar?' });
+    if (!pick) return;
+    let { since, splitAt } = pick;
+    if (pick.ask) {
+      const txt = await vscode.window.showInputBox({
+        title: 'Relatório de gasto',
+        prompt: 'Data da mudança (AAAA-MM-DD). Compara os 14 dias antes com o que veio depois.',
+        validateInput: (v) => (/^\d{4}-\d{2}-\d{2}$/.test(v.trim()) && !isNaN(Date.parse(v.trim())) ? null : 'Use AAAA-MM-DD'),
+      });
+      if (!txt) return;
+      splitAt = new Date(`${txt.trim()}T00:00:00`).getTime();
+      since = splitAt - 14 * DAY;
+    }
+    const sessions = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Lendo as conversas...' }, async () =>
+      this.store
+        .list()
+        .filter((m) => m.updated >= since)
+        .map((m) => this.store.load(m.id))
+        .filter(Boolean)
+    );
+    const r = buildSpendReport(sessions, { since, splitAt, until: now });
+    const md = formatSpendReport(r, ENGINE_NAME);
+    await this.openMarkdown(path.join(this.storageDir, 'relatorio-gasto.md'), md);
+  }
+
+  // "O que há de novo": o trecho do CHANGELOG da versão instalada
+  async whatsNew(version) {
+    const v = version || (this.context.extension ? this.context.extension.packageJSON.version : '');
+    let text = '';
+    try {
+      text = fs.readFileSync(path.join(this.context.extensionPath, 'CHANGELOG.md'), 'utf8');
+    } catch {}
+    const sec = updates.changelogSection(text, v);
+    const md = `# O que há de novo no Apotheosys ${v}\n\n${sec || 'Esta versão não tem notas no CHANGELOG.'}\n`;
+    await this.openMarkdown(path.join(this.storageDir, `novidades-${v}.md`), md);
+  }
+
+  // Na ativação: registra a versão e, se acabou de atualizar, oferece as novidades uma vez
+  noteVersionOnActivate() {
+    if (this.parent || !this.context.extension) return;
+    const current = this.context.extension.packageJSON.version;
+    const { state, updatedFrom } = updates.noteVersion(this.context.globalState.get('apotheosys.versionSince'), current, Date.now());
+    this.context.globalState.update('apotheosys.versionSince', state);
+    if (!updatedFrom) return;
+    vscode.window.showInformationMessage(`Apotheosys atualizado para a ${current}.`, 'Ver novidades').then((p) => p && this.whatsNew(current));
+  }
+
+  // Uma vez por dia confere se saiu versão nova (tags do GitHub) e avisa, até o usuário ignorar aquela versão
+  scheduleUpdateCheck() {
+    if (this.parent || !this.context.extension) return;
+    const t = setTimeout(() => this.checkForUpdate(false).catch((e) => this.output.appendLine(`[versão] ${e.message}`)), 90000);
+    if (t.unref) t.unref();
+    this.disposables.push({ dispose: () => clearTimeout(t) });
+  }
+
+  async checkForUpdate(manual) {
+    const c = config();
+    if (!manual && c.get('updates.check', true) === false) return;
+    const st = this.context.globalState.get('apotheosys.updateCheck') || {};
+    if (!manual && !updates.shouldCheck(st, Date.now())) return;
+    const current = this.context.extension.packageJSON.version;
+    const latest = await updates.latestVersion({
+      repo: c.get('updates.repo', 'matheusplm/apotheosys-ide'),
+      run: (exe, args, o) => proc.run(exe, args, o),
+      fetchJson: async (url) => {
+        const res = await fetch(url, { headers: { 'User-Agent': 'apotheosys', Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(15000) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      },
+    });
+    await this.context.globalState.update('apotheosys.updateCheck', { ...st, lastCheck: Date.now(), latest: latest && latest.version });
+    if (!latest) {
+      if (manual) vscode.window.showWarningMessage('Não consegui ver a versão mais nova: o repositório pede acesso pelo git (chave SSH) ou está fora do ar.');
+      return;
+    }
+    if (updates.compareVersions(current, latest.version) >= 0) {
+      if (manual) vscode.window.showInformationMessage(`Você já está na versão mais nova (${current}).`);
+      return;
+    }
+    if (!manual && st.dismissed === latest.version) return;
+    const pick = await vscode.window.showInformationMessage(`Saiu o Apotheosys ${latest.version} (você está na ${current}).`, 'Ver a versão', 'Ignorar esta versão');
+    if (pick === 'Ver a versão') vscode.env.openExternal(vscode.Uri.parse(latest.url));
+    else if (pick === 'Ignorar esta versão') await this.context.globalState.update('apotheosys.updateCheck', { ...st, lastCheck: Date.now(), latest: latest.version, dismissed: latest.version });
   }
 
   // Avisa uma vez a cada apotheosys.spend.alertTokens processados na conversa: conversa longa
@@ -2409,17 +2538,10 @@ class ApotheosysProvider {
         await this.handleMcpAction(m);
         break;
       case 'setSetting': {
-        const allowed = new Set(['routing.smart', 'verify.enabled', 'verify.maxCycles', 'checkpoints.enabled', 'compact.auto', 'compact.idleMinutes', 'compact.threshold']);
         const key = String(m.key || '');
-        if (!allowed.has(key)) break;
-        const val =
-          key === 'verify.maxCycles'
-            ? Math.max(1, Math.min(5, Math.round(Number(m.value) || 2)))
-            : key === 'compact.idleMinutes'
-              ? Math.max(1, Math.min(240, Math.round(Number(m.value) || 10)))
-              : key === 'compact.threshold'
-                ? Math.max(10, Math.min(95, Math.round(Number(m.value) || 50)))
-                : !!m.value;
+        const range = NUM_SETTINGS[key];
+        if (!range && !BOOL_SETTINGS.has(key)) break;
+        const val = range ? clampSetting(m.value, range) : !!m.value;
         await config().update(key, val, vscode.ConfigurationTarget.Global);
         if (key === 'verify.enabled') clearRepoMapCache(workspaceCwd());
         this.postSettings();
@@ -2785,6 +2907,14 @@ class ApotheosysProvider {
       compactAuto: c.get('compact.auto', true) !== false,
       compactIdleMinutes: Math.max(1, Math.min(240, Number(c.get('compact.idleMinutes', 10)) || 10)),
       compactThreshold: Math.max(10, Math.min(95, Number(c.get('compact.threshold', 50)) || 50)),
+      // os limites finos da compactação, o alerta de gasto, a conferência do agy e o aviso de versão
+      compactHardPercent: clampSetting(c.get('compact.hardPercent', 75), NUM_SETTINGS['compact.hardPercent']),
+      compactFailoverTurns: clampSetting(c.get('compact.failoverTurns', 10), NUM_SETTINGS['compact.failoverTurns']),
+      compactFailoverPercent: clampSetting(c.get('compact.failoverPercent', 25), NUM_SETTINGS['compact.failoverPercent']),
+      compactMaxChars: clampSetting(c.get('compact.maxChars', 600000), NUM_SETTINGS['compact.maxChars']),
+      spendAlertTokens: clampSetting(c.get('spend.alertTokens', 20000000), NUM_SETTINGS['spend.alertTokens']),
+      probeOnUpdate: c.get('gemini.probeOnUpdate', true) !== false,
+      updatesCheck: c.get('updates.check', true) !== false,
     };
   }
 
@@ -3376,8 +3506,9 @@ class ApotheosysProvider {
       this.saveTimer = setTimeout(() => this.saveSession(), 4000);
     }
     if (u.sessionUpdate === 'agent_message_chunk' && u.content && u.content.type === 'text') this.turnText += u.content.text;
-    if (u.kind === 'edit' && Array.isArray(u.locations)) {
-      u.locations.forEach((l) => l && l.path && this.turnFiles.add(String(l.path)));
+    if ((u.kind === 'edit' && Array.isArray(u.locations)) || Array.isArray(u.subFiles)) {
+      (Array.isArray(u.locations) ? u.locations : []).forEach((l) => l && l.path && this.turnFiles.add(String(l.path)));
+      (u.subFiles || []).forEach((f) => this.turnFiles.add(String(f)));
       if (this.turnRunning && this.session && this.inflight) this.inflight.files(this.session.id, [...this.turnFiles]);
     }
     if (/^tool_call/.test(u.sessionUpdate || '')) this.noteCheckpointFiles(u);
@@ -5007,6 +5138,8 @@ function activate(context) {
   provider.scheduleWorktreeSweep();
   provider.scheduleAgyProbe();
   provider.scheduleInflightCheck();
+  provider.noteVersionOnActivate();
+  provider.scheduleUpdateCheck();
   provider
     .refreshProviders()
     .then(() => {
@@ -5037,6 +5170,13 @@ function activate(context) {
     vscode.commands.registerCommand('apotheosys.gitGraph', () => provider.gitGraphPanel.show()),
     vscode.commands.registerCommand('apotheosys.diagnostics', () =>
       provider.generateDiagnostics().catch((e) => vscode.window.showErrorMessage(`Não consegui gerar o diagnóstico: ${e.message}`))
+    ),
+    vscode.commands.registerCommand('apotheosys.spendReport', () =>
+      provider.spendReport().catch((e) => vscode.window.showErrorMessage(`Não consegui gerar o relatório de gasto: ${e.message}`))
+    ),
+    vscode.commands.registerCommand('apotheosys.whatsNew', () => provider.whatsNew().catch((e) => vscode.window.showErrorMessage(`Não consegui abrir as novidades: ${e.message}`))),
+    vscode.commands.registerCommand('apotheosys.checkForUpdate', () =>
+      provider.checkForUpdate(true).catch((e) => vscode.window.showErrorMessage(`Não consegui conferir a versão: ${e.message}`))
     ),
     vscode.commands.registerCommand('apotheosys.openInEditor', (args) => {
       const chId = args && typeof args === 'object' ? String(args.channelId || '') : '';
@@ -5086,4 +5226,4 @@ function deactivate() {
 }
 
 // _test: só para os testes de fluxo (test/core-geral.test.js); o VS Code usa activate/deactivate
-module.exports = { activate, deactivate, _test: { ApotheosysProvider, detectReposCached, compactLimits } };
+module.exports = { activate, deactivate, _test: { ApotheosysProvider, detectReposCached, compactLimits, clampSetting, NUM_SETTINGS, BOOL_SETTINGS } };

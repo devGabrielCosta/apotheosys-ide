@@ -119,7 +119,11 @@ class SessionStore {
       }
       s.events.push({ type: 'update', update: u });
     } else {
-      if (ev.type === 'turnEnd') addSpend(s, ev);
+      if (ev.type === 'turnEnd') {
+        addSpend(s, ev);
+        // hora do turno, para o relatório de gasto comparar antes e depois de uma data
+        if (ev.at == null) ev = { ...ev, at: Date.now() };
+      }
       s.events.push(ev);
     }
     s.updated = Date.now();

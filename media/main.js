@@ -2624,6 +2624,52 @@
       h += `<button type="button" class="seg-btn${compactThr === v ? ' on' : ''}" data-setting-num="compact.threshold" data-v="${v}"${compactAuto ? '' : ' disabled'}>${v}%</button>`;
     });
     h += '</div></div>';
+    h += '</div><div class="set-sec"><div class="set-title">Economia e avisos</div>';
+    const segRow = (key, cur, label, hint, opts, off) => {
+      let r = `<div class="set-row${off ? ' disabled' : ''}"><div class="set-text"><div class="set-label">${esc(label)}</div><div class="set-hint">${esc(hint)}</div></div><div class="seg">`;
+      opts.forEach(([v, txt]) => {
+        r += `<button type="button" class="seg-btn${Number(cur) === v ? ' on' : ''}" data-setting-num="${key}" data-v="${v}"${off ? ' disabled' : ''}>${esc(txt)}</button>`;
+      });
+      return r + '</div></div>';
+    };
+    h += segRow('spend.alertTokens', automationCfg.spendAlertTokens, 'Avisar quando a conversa passar de', 'Tokens processados na conversa (entrada, cache e saída) antes de sugerir compactar ou abrir outra.', [
+      [0, 'Nunca'],
+      [10000000, '10 mi'],
+      [20000000, '20 mi'],
+      [50000000, '50 mi'],
+      [100000000, '100 mi'],
+    ]);
+    h += segRow('compact.hardPercent', automationCfg.compactHardPercent, 'Compactar logo após o turno a partir de', 'Uso do contexto que compacta sem esperar você ficar ausente.', [
+      [60, '60%'],
+      [75, '75%'],
+      [85, '85%'],
+      [95, '95%'],
+    ]);
+    h += segRow('compact.maxChars', automationCfg.compactMaxChars, 'Tamanho máximo da conversa', 'Em caracteres. Útil nas janelas enormes do Gemini, onde o contexto quase nunca enche.', [
+      [300000, '300 mil'],
+      [600000, '600 mil'],
+      [1000000, '1 mi'],
+      [2000000, '2 mi'],
+    ]);
+    h += segRow('compact.failoverTurns', automationCfg.compactFailoverTurns, 'Depois de trocar de IA, compactar a cada', 'Pedidos até compactar quando outra IA assumiu por falta de cota.', [
+      [0, 'Nunca'],
+      [5, '5'],
+      [10, '10'],
+      [20, '20'],
+    ]);
+    h += segRow('compact.failoverPercent', automationCfg.compactFailoverPercent, 'Depois de trocar de IA, compactar a partir de', 'Uso do contexto que compacta depois de um failover.', [
+      [15, '15%'],
+      [25, '25%'],
+      [40, '40%'],
+      [60, '60%'],
+    ]);
+    h += settingToggleHtml(
+      'gemini.probeOnUpdate',
+      automationCfg.probeOnUpdate !== false,
+      'Conferir o Gemini quando o agy atualizar',
+      'Três chamadas curtas no flash confirmam que o modo plan só lê, o edit grava no projeto e os comandos rodam no sandbox.'
+    );
+    h += settingToggleHtml('updates.check', automationCfg.updatesCheck !== false, 'Avisar quando sair versão nova', 'Confere as versões publicadas no GitHub uma vez por dia.');
     h += '</div><div class="set-sec"><div class="set-title">Limites das assinaturas</div>';
     h += toggleHtml(
       'autoSwitch',
@@ -2761,14 +2807,30 @@
     }
     if (d.setting) {
       const next = d.on !== 'true';
-      const prop = { 'routing.smart': 'routingSmart', 'verify.enabled': 'verifyEnabled', 'checkpoints.enabled': 'checkpointsEnabled', 'compact.auto': 'compactAuto' }[d.setting];
+      const prop = {
+        'routing.smart': 'routingSmart',
+        'verify.enabled': 'verifyEnabled',
+        'checkpoints.enabled': 'checkpointsEnabled',
+        'compact.auto': 'compactAuto',
+        'gemini.probeOnUpdate': 'probeOnUpdate',
+        'updates.check': 'updatesCheck',
+      }[d.setting];
       if (prop) automationCfg = { ...automationCfg, [prop]: next };
       renderSettings();
       return post({ type: 'setSetting', key: d.setting, value: next });
     }
     if (d.settingNum) {
       const val = Number(d.v);
-      const numProp = { 'verify.maxCycles': 'verifyMaxCycles', 'compact.idleMinutes': 'compactIdleMinutes', 'compact.threshold': 'compactThreshold' }[d.settingNum];
+      const numProp = {
+        'verify.maxCycles': 'verifyMaxCycles',
+        'compact.idleMinutes': 'compactIdleMinutes',
+        'compact.threshold': 'compactThreshold',
+        'compact.hardPercent': 'compactHardPercent',
+        'compact.failoverTurns': 'compactFailoverTurns',
+        'compact.failoverPercent': 'compactFailoverPercent',
+        'compact.maxChars': 'compactMaxChars',
+        'spend.alertTokens': 'spendAlertTokens',
+      }[d.settingNum];
       if (numProp) automationCfg = { ...automationCfg, [numProp]: val };
       renderSettings();
       return post({ type: 'setSetting', key: d.settingNum, value: val });

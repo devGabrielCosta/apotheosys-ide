@@ -36,7 +36,7 @@ const CASES = [
     'os comandos principais estão registrados',
     async () => {
       const all = await vscode.commands.getCommands(true);
-      const want = ['apotheosys.focus', 'apotheosys.gitGraph', 'apotheosys.diagnostics', 'apotheosys.openInEditor', 'apotheosys.newChat', 'apotheosys.openSideViewTab', 'apotheosys.usage'];
+      const want = ['apotheosys.focus', 'apotheosys.gitGraph', 'apotheosys.diagnostics', 'apotheosys.spendReport', 'apotheosys.whatsNew', 'apotheosys.checkForUpdate', 'apotheosys.openInEditor', 'apotheosys.newChat', 'apotheosys.openSideViewTab', 'apotheosys.usage'];
       const missing = want.filter((c) => !all.includes(c));
       if (missing.length) throw new Error(`faltam: ${missing.join(', ')}`);
     },
@@ -94,6 +94,23 @@ const CASES = [
       try {
         fs.unlinkSync(doc.fileName);
       } catch {}
+    },
+  ],
+  [
+    'as novidades da versão abrem com o trecho do CHANGELOG',
+    async () => {
+      let cmdError = null;
+      vscode.commands.executeCommand('apotheosys.whatsNew').then(null, (e) => (cmdError = e));
+      const doc = await waitFor(
+        () => {
+          if (cmdError) throw new Error(`o comando falhou: ${cmdError && cmdError.stack ? cmdError.stack : cmdError}`);
+          return vscode.workspace.textDocuments.find((d) => /novidades-.*\.md$/.test(d.fileName));
+        },
+        30000,
+        'documento das novidades'
+      );
+      if (!/O que há de novo no Apotheosys \d/.test(doc.getText())) throw new Error('sem título');
+      if (/não tem notas no CHANGELOG/.test(doc.getText())) throw new Error('não achou o trecho do CHANGELOG');
     },
   ],
 ];

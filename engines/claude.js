@@ -329,7 +329,15 @@ class ClaudeEngine {
       if (b.type !== 'tool_use') continue;
       if (parent) {
         if (b.name === 'SubagentHandback') continue;
-        this.emit({ sessionUpdate: 'tool_call_update', toolCallId: parent, subActivity: { kind: kindOf(b.name), title: titleOf(b.name, b.input) } });
+        const subKind = kindOf(b.name);
+        const subIn = b.input || {};
+        const upd = { sessionUpdate: 'tool_call_update', toolCallId: parent, subActivity: { kind: subKind, title: titleOf(b.name, subIn) } };
+        // o tool_use do subagente chega antes de a edição rodar: o checkpoint guarda o "antes" do arquivo
+        if (subKind === 'edit') {
+          const files = [subIn.file_path, subIn.notebook_path].filter((f) => typeof f === 'string' && f);
+          if (files.length) upd.subFiles = files;
+        }
+        this.emit(upd);
         continue;
       }
       if (b.name === 'TodoWrite') {
