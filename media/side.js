@@ -230,15 +230,15 @@
 
   const SECTIONS = [
     ['agents', 'Agentes'],
-    ['ais', 'IAs'],
     ['config', 'Configuração'],
     ['skills', 'Skills e MCP'],
     ['vault', 'Cofre'],
     ['panels', 'Painéis'],
   ];
+  const SECTION_KINDS = new Set(SECTIONS.map(([k]) => k));
   const lastByKind = {};
   const saved = (vscode.getState && vscode.getState()) || {};
-  const openKinds = new Set(Array.isArray(saved.sideOpen) ? saved.sideOpen.filter((k) => RENDER[k]) : []);
+  const openKinds = new Set(Array.isArray(saved.sideOpen) ? saved.sideOpen.filter((k) => RENDER[k] && SECTION_KINDS.has(k)) : []);
 
   function syncOpen() {
     const cur = (vscode.getState && vscode.getState()) || {};

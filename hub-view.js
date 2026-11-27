@@ -130,6 +130,8 @@ class HubView {
         await focusChat();
         p.post({ type: 'showAccounts', tab: m.tab });
         return p.refreshProviders();
+      case 'connectOther':
+        return p.connectOtherAi();
       case 'login':
         return p.login(m.id);
       case 'toggleProvider':

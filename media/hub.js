@@ -8,7 +8,6 @@
   const U = window.ApoUtils || {};
   const esc = U.esc || ((s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]));
   const cssEsc = U.cssEsc || ((s) => String(s == null ? '' : s).replace(/([^\w-])/g, '\\$1'));
-  const EFF_LABEL = U.EFF_LABEL || { minimal: 'Mínimo', low: 'Baixo', medium: 'Médio', high: 'Alto', xhigh: 'Extra alto', max: 'Máximo' };
 
   function clampRatio(p) {
     const n = Number(p);
@@ -48,15 +47,7 @@
     }
     h += now;
 
-    const effText = s.effort ? (EFF_LABEL[s.effort] || s.effort).toLowerCase() : '';
-    h += '<div class="sec"><div class="sec-h">Orquestrador</div>';
-    h += `<div class="kv"><span>Modelo</span><b>${esc(s.orchestrator || '-')}${effText ? ` <i>${esc(effText)}</i>` : ''}</b></div>`;
-    h += `<div class="kv"><span>Autonomia</span><b>${esc(s.autonomy || '')}</b></div>`;
-    h += `<div class="kv"><span>Acesso</span><b class="${s.accessLevel === 'full' ? 'danger' : ''}">${esc(s.accessLabel || '')}</b></div>`;
-    if (s.fallback) h += `<div class="kv warn"><span>Reserva</span><b>${esc(s.fallback)}</b></div>`;
-    h += '</div>';
-
-    h += '<div class="sec"><div class="sec-h">IAs<span class="grow"></span><button type="button" class="linkbtn" data-key="accounts" data-a="accounts">gerenciar</button></div>';
+    h += '<div class="sec"><div class="sec-h">IAs<span class="grow"></span><button type="button" class="linkbtn" data-key="connectOther" data-a="connectOther">conectar outra</button><button type="button" class="linkbtn" data-key="accounts" data-a="accounts">gerenciar</button></div>';
     providers.forEach((p) => {
       const off = p.status === 'connected' && p.enabled === false;
       const stCls = off ? 'off' : esc(String(p.status || 'unknown').replace(/[^\w-]/g, ''));

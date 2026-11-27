@@ -1262,7 +1262,23 @@
       }
       h += '</div>';
     }
-    if (!usage.ctx && !lims.length && !t.turns) h += '<div class="us-hint">Mande a primeira mensagem para ver o uso.</div>';
+    const spend = Array.isArray(usage.spend) ? usage.spend : [];
+    if (spend.length) {
+      const max = spend[0].tokens || 1;
+      h += '<div class="us-sec"><div class="us-row"><b>Gasto por conversa</b><span>últimos 7 dias</span></div>';
+      spend.forEach((c) => {
+        const per = Object.entries(c.byEngine || {})
+          .sort((a, b) => b[1].tokens - a[1].tokens)
+          .map(([k, v]) => `${ENGINE_LABEL[k] || k} ${fmt(v.tokens)}`)
+          .join(' · ');
+        const turns = Number(c.turns) || 0;
+        h += `<div class="us-row" title="${esc(per)}"><span class="us-conv">${esc(c.title)}${c.current ? ' <i>(atual)</i>' : ''}</span><span>${fmt(c.tokens)}</span></div>`;
+        h += bar(c.tokens / max).replace('ubar-fill', 'ubar-fill model');
+        h += `<div class="us-hint">${esc(c.when)} · ${turns} ${turns === 1 ? 'turno' : 'turnos'}${per ? ' · ' + esc(per) : ''}</div>`;
+      });
+      h += '<div class="us-hint">Tokens processados (entrada, cache e saída). Conversa longa reprocessa o histórico a cada pedido: compactar ou abrir uma nova ajuda a cota durar.</div></div>';
+    }
+    if (!usage.ctx && !lims.length && !t.turns && !spend.length) h += '<div class="us-hint">Mande a primeira mensagem para ver o uso.</div>';
     const insOpen = usagePop.querySelector('.us-ins[open]');
     usagePop.innerHTML = h;
     if (insOpen) {
@@ -1626,6 +1642,18 @@
   });
 
   const ENGINE_LABEL = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity', gemini: 'Gemini', gpt: 'Codex' };
+  // modo unificado: o roteador avisa quem vai responder e por quê (engine_selected); o selo da IA
+  // mostra esse motivo para a escolha não ficar invisível
+  let pendingRoute = null;
+  function routeText(r) {
+    if (!r) return '';
+    if (r.failoverFrom) return `assumiu: ${ENGINE_LABEL[r.failoverFrom] || r.failoverFrom} ${r.failoverReason === 'limite de uso' ? 'atingiu o limite' : 'falhou'}`;
+    const parts = [];
+    if (r.tierName) parts.push(`tarefa ${r.tierName}`);
+    if (r.reason) parts.push(r.reason);
+    return parts.join(': ');
+  }
+
   function markEngine(u) {
     if (!u.engine || !/^(agent_message_chunk|tool_call)$/.test(u.sessionUpdate)) return;
     ensureTurn();
@@ -1633,10 +1661,20 @@
     turn._engine = u.engine;
     closeThought();
     cur = null;
-    turn.appendChild(el('div', 'engine-badge', esc(ENGINE_LABEL[u.engine] || u.engine)));
+    const route = pendingRoute && pendingRoute.engine === u.engine ? pendingRoute : null;
+    pendingRoute = null;
+    const why = routeText(route);
+    const model = route && route.model ? ` · ${route.model}${route.effort ? ' ' + route.effort : ''}` : '';
+    const badge = el('div', 'engine-badge', esc(ENGINE_LABEL[u.engine] || u.engine) + (why ? `<span class="eb-why"> · ${esc(why)}</span>` : ''));
+    if (why || model) badge.title = `${ENGINE_LABEL[u.engine] || u.engine}${model}${why ? ' · ' + why : ''}`;
+    turn.appendChild(badge);
   }
 
   function onUpdate(u) {
+    if (u.sessionUpdate === 'engine_selected') {
+      pendingRoute = u;
+      return;
+    }
     markEngine(u);
     if (pendingTurn && !busy && !/usage_update|available_commands_update|config_option_update|current_mode_update/.test(u.sessionUpdate)) bumpPending();
     switch (u.sessionUpdate) {
@@ -3396,6 +3434,7 @@
       case 'subUsage':
         usage.subs = m.usage || {};
         usage.loading = m.loading || [];
+        usage.spend = Array.isArray(m.spend) ? m.spend : [];
         renderUsage();
         break;
       case 'showAccounts':

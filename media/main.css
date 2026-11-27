@@ -113,6 +113,14 @@ kbd {
   border-radius: var(--radius);
   color: var(--muted);
   font-size: 0.8em;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.engine-badge .eb-why {
+  opacity: 0.85;
 }
 
 .note {
@@ -2718,4 +2726,11 @@ body.tab-dragging * {
 }
 .fn-model[hidden] {
   display: none;
+}
+
+.us-conv {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

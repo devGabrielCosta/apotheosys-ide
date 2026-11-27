@@ -114,6 +114,7 @@ body.hub-page {
 .sec-h {
   display: flex;
   align-items: center;
+  gap: 8px;
   font-size: 0.78em;
   text-transform: uppercase;
   letter-spacing: 0.06em;
