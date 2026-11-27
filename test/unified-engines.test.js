@@ -213,9 +213,10 @@ test('contrato: run emite eventos com engine, reaproveita a sessão e reabre com
   assert.equal(log[0].blocks[0].text, '[contexto]');
   await runner.run({ prompt: 'de novo', cwd: 'C:\\p', model: 'gemini-a' });
   assert.equal(log[0].opts, log[1].opts);
+  // trocar de modelo usa session/set_model com o processo vivo, sem reabrir a sessão
   await runner.run({ prompt: 'outro modelo', cwd: 'C:\\p', model: 'gemini-b' });
-  assert.notEqual(log[1].opts, log[2].opts);
-  assert.equal(log[2].opts.resume, 'sess-1');
+  assert.equal(log[1].opts, log[2].opts);
+  assert.equal(runner.lastModel, 'gemini-b');
 });
 
 test('contrato: erro de limite vira err.limit e o sinal de abortar cancela o turno', async () => {
@@ -413,4 +414,33 @@ test('limites, escolha unificada e prompt multi-IA do modo unificado', () => {
   assert.equal(DASH_RE.test(p), false);
   const normal = orchestratorPrompt({ cwd: 'C:/p', lead: 'gemini', helpers: { claude: true } });
   assert.equal(/Modo unificado/.test(normal), false);
+});
+
+test('Gemini: troca de modelo sem set_model no agy cai no jeito antigo e reabre com o modelo novo', async () => {
+  const log = [];
+  const base = fakeInstanceFactory(log);
+  const factory = (opts) => {
+    const inst = base(opts);
+    inst.setModel = async () => {
+      throw new Error('Method not found');
+    };
+    return inst;
+  };
+  const runner = new EngineRunner('agy', { factory });
+  await runner.run({ prompt: 'oi', cwd: 'C:\p', model: 'gemini-a' });
+  await runner.run({ prompt: 'troca', cwd: 'C:\p', model: 'gemini-b' });
+  assert.equal(log.length, 2);
+  assert.equal(log[1].opts.model, 'gemini-b');
+  assert.equal(runner.lastModel, 'gemini-b');
+});
+
+test('roteador explica quando a IA preferida ficou para trás por cota', () => {
+  const statusOf = (id) => (id === 'claude' ? { worst: 0.8 } : { worst: 0 });
+  const u = new UnifiedEngine({ cwd: 'x', available: ['claude', 'agy'], statusOf });
+  const plan = u.plan('implemente a função de exportar no arquivo api.js');
+  assert.equal(plan.tier, 'construcao');
+  assert.equal(plan.order[0].engine, 'agy');
+  assert.match(plan.order[0].why, /Claude com 80% da cota usada/);
+  const calm = new UnifiedEngine({ cwd: 'x', available: ['claude', 'agy'], statusOf: () => ({ worst: 0 }) });
+  assert.doesNotMatch(calm.plan('implemente a função de exportar no arquivo api.js').order[0].why, /cota/);
 });

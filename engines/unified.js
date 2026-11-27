@@ -205,6 +205,17 @@ class UnifiedEngine {
     if (this.pinned) push(this.pinned, 'fixado pelo usuário');
     this.balanced(tier, avail).forEach((id) => push(id, reason));
     avail.forEach((id) => push(id, 'reserva'));
+    // explica quando a IA preferida da tier ficou para trás (sem cota ou com menos folga)
+    const first = order[0];
+    if (first && !forced && !this.pinned) {
+      const preferred = PREFERENCE[tier].find((id) => avail.includes(id));
+      if (preferred && preferred !== first.engine) {
+        const st = this.opts.statusOf ? this.opts.statusOf(preferred) : null;
+        const pct = st && typeof st.worst === 'number' ? Math.round(st.worst * 100) : null;
+        const why = this.exhausted(preferred, now) || (st && st.exhausted) ? `${ENGINE_NAME[preferred]} sem cota` : pct != null ? `${ENGINE_NAME[preferred]} com ${pct}% da cota usada` : '';
+        if (why) first.why = `${first.why}; ${why}`;
+      }
+    }
     const plan = { tier, reason, forced, order, available: avail };
     this.lastPlan = plan;
     return plan;

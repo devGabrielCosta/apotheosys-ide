@@ -135,9 +135,19 @@ function effortRank(effort) {
 // O Claude troca de modelo com o processo vivo (set_model), então modelo e esforço não entram
 // na chave: respawnar perde o cache de prompt. O esforço do Claude só vai na linha de comando;
 // o ensure respawna só quando ele sobe (descer mantém o processo e o cache).
+// O Antigravity (ACP) também troca com session/set_model; no Gemini o esforço vem embutido no id
+// do modelo (gemini-x-high), então os dois saem da chave e vão juntos no set_model.
+const LIVE_MODEL = new Set(['claude', 'agy']);
+
+function liveModelOf(id, req) {
+  if (id === 'claude') return req.model || null;
+  if (id === 'agy') return agyModel(req.model, req.effort);
+  return null;
+}
+
 function runKey(id, req) {
   const mcp = normalizeMcp(req.mcpServers).map((s) => [s.name, s.command, s.args.join(' ')]);
-  const live = id === 'claude';
+  const live = LIVE_MODEL.has(id);
   const model = live ? null : req.model || null;
   const effort = live ? null : req.effort || null;
   return JSON.stringify([req.cwd || '', model, effort, mcp, String(req.systemPrompt || '').length, (req.addDirs || []).join('|'), !!req.web, (req.allowedTools || []).join(',')]);
@@ -254,14 +264,19 @@ class EngineRunner {
         await inst.setAutonomy(r.autonomy || 'perguntar', r.permissionMode || undefined);
         this.lastMode = mode;
       }
-      const wantModel = id === 'claude' ? r.model || null : null;
+      const wantModel = liveModelOf(id, r);
       if (wantModel && this.lastModel !== wantModel && inst.setModel) {
-        // se falhar, não marca como aplicado: a próxima tentativa repete e o log mostra o motivo
         try {
           await inst.setModel(wantModel);
           this.lastModel = wantModel;
         } catch (e) {
           if (this.deps.log) this.deps.log(`[${id}] não consegui trocar para o modelo ${wantModel}: ${e.message}\n`);
+          if (id === 'agy') {
+            // sem set_model nesta versão do agy: volta ao jeito antigo (reabre a sessão com o modelo na linha de comando)
+            this.disposeLive();
+            inst = await this.ensure(r);
+          }
+          // no Claude não marca como aplicado: a próxima tentativa repete e o log mostra o motivo
         }
       }
       this.permission = r.onPermission || null;

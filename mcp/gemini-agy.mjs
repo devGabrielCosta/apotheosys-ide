@@ -30,6 +30,61 @@ const DENY_EDITS = ["command(*)"];
 let limitUntil = 0;
 let limitDetail = "";
 
+// Conversa reaproveitada (--conversation): chamadas seguidas do mesmo orquestrador continuam a mesma
+// conversa do agy e leem o histórico do cache, em vez de abrir uma conversa nova a cada pedido.
+// Testado no agy 1.5.18: --output-format json devolve conversation_id e a retomada usa cache_read_tokens.
+const REUSE_IDLE_MS = Math.max(0, Number(process.env.AGY_REUSE_IDLE_S ?? 1800)) * 1000;
+const REUSE_MAX_TURNS = Math.max(1, Number(process.env.AGY_REUSE_MAX_TURNS ?? 8));
+const conversations = new Map();
+
+function conversationKey(cwd, mode, model) {
+  return [cwd, mode, model || ""].join("|");
+}
+
+function reusable(key, wantNew) {
+  const c = conversations.get(key);
+  if (wantNew || !c) return null;
+  if (Date.now() - c.at > REUSE_IDLE_MS || c.turns >= REUSE_MAX_TURNS) {
+    conversations.delete(key);
+    return null;
+  }
+  return c;
+}
+
+// "leve": perguntas curtas, leitura e resumo vão para o modelo flash mais barato da conta.
+// A lista vem de "agy models" uma vez por processo (os nomes mudam com o tempo, não dá para fixar).
+let fastModelPromise = null;
+function fastModel() {
+  if (process.env.AGY_FAST_MODEL) return Promise.resolve(process.env.AGY_FAST_MODEL);
+  if (!fastModelPromise) {
+    fastModelPromise = runChild(AGY, ["models"], { cwd: tmpdir(), timeoutMs: 30000 })
+      .then((r) => pickFastModel(r.out))
+      .catch(() => null);
+  }
+  return fastModelPromise;
+}
+
+function pickFastModel(listing) {
+  const ids = String(listing || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim().split(/\s+/)[0])
+    .filter((id) => /^[\w.-]+$/.test(id || ""));
+  const flash = ids.filter((id) => /flash|lite/i.test(id));
+  return flash.find((id) => /-low$/.test(id)) || flash.find((id) => /-medium$/.test(id)) || flash[0] || null;
+}
+
+function parseJsonResult(raw) {
+  const s = String(raw || "").trim();
+  const start = s.indexOf("{");
+  if (start < 0) return null;
+  try {
+    const j = JSON.parse(s.slice(start));
+    return j && typeof j === "object" && ("response" in j || "conversation_id" in j) ? j : null;
+  } catch {
+    return null;
+  }
+}
+
 const TOOLS = [
   {
     name: "ask_gemini",
@@ -46,6 +101,15 @@ const TOOLS = [
         mode: { type: "string", enum: ["plan", "edit", "accept-edits", "auto"], description: "plan (padrao) so le. edit, accept-edits e auto editam, se o usuario liberou." },
         model: { type: "string", description: "Modelo opcional (veja 'agy models')." },
         effort: { type: "string", enum: ["low", "medium", "high", "xhigh", "max"], description: "Esforco de raciocinio opcional." },
+        peso: {
+          type: "string",
+          enum: ["leve", "normal"],
+          description: "leve: pergunta curta, leitura, busca ou resumo (usa o modelo flash, bem mais barato). normal (padrao): design, codigo, analise.",
+        },
+        nova_conversa: {
+          type: "boolean",
+          description: "Por padrao chamadas seguidas continuam a mesma conversa do Gemini (ele lembra o que ja leu e gasta menos). Use true para um assunto sem relacao com o anterior.",
+        },
         timeout_seconds: { type: "number", description: `Limite de tempo (maximo 3600). Padrao: ${DEFAULT_TIMEOUT_S}.` },
       },
       required: ["prompt"],
@@ -90,10 +154,11 @@ function writeSettingsFile(denyRules) {
 
 // plan: só lê (escrita e terminal negados de verdade). accept-edits: edita só no projeto, sem terminal.
 // auto (só com acesso total): pula as permissões, porque o modo auto não existe em toda conta.
-function agyArgs({ mode, access, body, timeout, model, effort, addDirs, settingsFile, cwd }) {
+function agyArgs({ mode, access, body, timeout, model, effort, addDirs, settingsFile, cwd, conversation }) {
   // ALLOWED_MODES só deixa chegar "auto" com acesso total; a checagem dupla é defesa
   const skip = mode === "auto" && access === "full";
-  const args = ["-p", body, "--output-format", "text"];
+  const args = ["-p", body, "--output-format", "json"];
+  if (conversation) args.push("--conversation", conversation);
   if (skip) args.push("--dangerously-skip-permissions");
   else args.push("--mode", mode === "auto" ? "plan" : mode);
   if (settingsFile) args.push("--settings", settingsFile);
@@ -109,8 +174,17 @@ async function askGemini(a, ctx) {
   if (!a.prompt || typeof a.prompt !== "string") return text("Falta o 'prompt'.", true);
   if (limitUntil > Date.now()) return text(limitMessage(), true);
   const cwd = resolveCwd(a.cwd);
-  const model = safeOption(a.model, "model");
-  const effort = safeOption(a.effort, "effort");
+  let model = safeOption(a.model, "model");
+  let effort = safeOption(a.effort, "effort");
+  let lightNote = "";
+  if (!model && a.peso === "leve") {
+    model = await fastModel();
+    // o esforço já vem no id do modelo flash (ex.: -low)
+    if (model) {
+      effort = null;
+      lightNote = `[peso leve: usei ${model}]\n\n`;
+    }
+  }
   if (effort && !["low", "medium", "high", "xhigh", "max"].includes(effort)) return text(`Esforço inválido: ${effort}.`, true);
   const timeout = clampTimeout(a.timeout_seconds, DEFAULT_TIMEOUT_S);
   const access = accessLevel();
@@ -138,13 +212,33 @@ async function askGemini(a, ctx) {
       body = `${guard}O pedido completo esta no arquivo ${spill}. Leia o arquivo inteiro e siga o que ele pede.`.replace(/\r?\n+/g, " ").trim();
     }
     if (!skipping) settingsFile = writeSettingsFile(mode === "accept-edits" ? DENY_EDITS : DENY_READONLY);
-    const args = agyArgs({ mode, access, body, timeout, model, effort, addDirs: validAddDirs(), settingsFile, cwd });
-    ctx.progress("Gemini trabalhando");
-    const r = await runChild(AGY, args, { cwd, timeoutMs: (timeout + 30) * 1000, ctx });
+    const convKey = conversationKey(cwd, mode, model);
+    const prev = reusable(convKey, a.nova_conversa === true);
+    const run = (conversation) =>
+      runChild(AGY, agyArgs({ mode, access, body, timeout, model, effort, addDirs: validAddDirs(), settingsFile, cwd, conversation }), {
+        cwd,
+        timeoutMs: (timeout + 30) * 1000,
+        ctx,
+      });
+    ctx.progress(prev ? "Gemini trabalhando (continuando a conversa)" : "Gemini trabalhando");
+    let r = await run(prev && prev.id);
+    let resumed = !!prev;
+    // conversa antiga sumiu ou não abre: recomeça uma vez do zero em vez de falhar
+    if (prev && !r.cancelled && !r.timedOut && !r.spawnError && (r.code !== 0 || !parseJsonResult(r.out)) && !LIMIT.test(`${r.out}\n${r.err}`)) {
+      conversations.delete(convKey);
+      resumed = false;
+      r = await run(null);
+    }
     if (r.cancelled) return text("Cancelado.", true);
     if (r.timedOut) return text(`Tempo esgotado (${timeout + 30}s).\n${r.out}\n${r.err}`.trim(), true);
     if (r.spawnError) return text(`Falha ao iniciar o agy (${AGY}): ${r.err}`, true);
-    const out = r.out.trim();
+    const json = parseJsonResult(r.out);
+    if (json && json.conversation_id && /^[\w-]{8,80}$/.test(String(json.conversation_id))) {
+      const turns = resumed && prev ? prev.turns + 1 : 1;
+      conversations.set(convKey, { id: String(json.conversation_id), at: Date.now(), turns });
+    }
+    // com --output-format json a resposta vem em "response"; sem JSON (versão antiga do agy) usa o texto cru
+    const out = (json ? String(json.response || "") : r.out).trim();
     const all = `${r.out}\n${r.err}`;
     const errTail = r.err.trim().slice(-1500);
     // uma resposta longa e bem-sucedida pode falar de "rate limit" no próprio conteúdo: aí só vale o stderr
@@ -170,9 +264,13 @@ async function askGemini(a, ctx) {
       if (mode === "plan" && out) return text(`${modeNote}${out}\n\n[Aviso: o Gemini tentou gravar arquivos, mas ${why}.]`);
       return text(`${modeNote}O Gemini NAO alterou arquivos: ${why}.${fix}${out ? `\n\nResposta dele:\n${out}` : ""}\n${errTail}`.trim(), true);
     }
-    if (r.code === 0 && out) {
+    if (r.code === 0 && out && (!json || !json.status || json.status === "SUCCESS")) {
       const prefix = downgraded ? `[Rodei em modo plan: o usuário não liberou "${rawMode}".]\n\n` : "";
-      return text(prefix + modeNote + out);
+      const cont = resumed ? "[continuei a conversa anterior com o Gemini; use nova_conversa: true para um assunto novo]\n\n" : "";
+      return text(prefix + lightNote + cont + modeNote + out);
+    }
+    if (json && json.status && json.status !== "SUCCESS") {
+      return text(`${modeNote}O agy terminou com status ${json.status}.${out ? `\n\n${out}` : ""}\n${errTail}`.trim(), true);
     }
     if (r.code === 0) return text(`${modeNote}O agy terminou sem nenhuma resposta (código 0, saída vazia). Trate como falha: nada foi confirmado.\n${errTail}`.trim(), true);
     const hint = /auth|login|sign in|credential/i.test(all) ? "\n\nO agy parece nao estar logado. Peca ao usuario para conectar o Gemini no Apotheosys." : "";

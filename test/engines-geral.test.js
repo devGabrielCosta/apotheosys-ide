@@ -327,9 +327,21 @@ if (mode === 'quota') {
   process.exit(1);
 }
 if (mode === 'empty') process.exit(0);
+if (a[0] === 'models') {
+  process.stdout.write('Fetching available models...\\ngemini-4-neon-high\\tGemini 4 Neon (High)\\ngemini-3.8-flash-medium\\tFlash\\ngemini-3.8-flash-low\\tFlash Low\\n');
+  process.exit(0);
+}
 const i = a.indexOf('--settings');
 const settings = i >= 0 ? fs.readFileSync(a[i + 1], 'utf8') : '';
-process.stdout.write('ARGS=' + JSON.stringify(a) + '\\nSETTINGS=' + settings);
+const body = 'ARGS=' + JSON.stringify(a) + '\\nSETTINGS=' + settings;
+if (mode === 'json') {
+  const c = a.indexOf('--conversation');
+  if (c >= 0 && a[c + 1] === 'conv-sumiu-0000') {
+    process.stderr.write('conversation not found\\n');
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify({ conversation_id: process.env.FAKE_CONV || 'conv-1234abcd', status: 'SUCCESS', response: body }));
+} else process.stdout.write(body);
 `;
 
 function fakeAgy(dir) {
@@ -476,5 +488,43 @@ test('ask_gemini: cota esgotada responde LIMITE e as chamadas seguintes nem sobe
     assert.equal(r2.isError, true);
     assert.match(r2.content[0].text, /LIMITE/);
     assert.equal(fs.readFileSync(path.join(dir, 'count'), 'utf8'), 'x', 'o agy não deveria rodar de novo');
+  });
+});
+
+test('ask_gemini: chamadas seguidas continuam a mesma conversa do agy, e nova_conversa abre outra', async () => {
+  await withAgy(() => ({ APO_ACCESS: 'edits', FAKE_AGY: 'json' }), async (s) => {
+    const r1 = await s.ask({ prompt: 'leia o projeto' });
+    assert.ok(!r1.isError, r1.content[0].text);
+    assert.doesNotMatch(r1.content[0].text, /--conversation/);
+    assert.match(r1.content[0].text, /"--output-format","json"/);
+    const r2 = await s.ask({ prompt: 'e agora o arquivo x' });
+    assert.match(r2.content[0].text, /"--conversation","conv-1234abcd"/);
+    assert.match(r2.content[0].text, /continuei a conversa anterior/);
+    const r3 = await s.ask({ prompt: 'assunto novo', nova_conversa: true });
+    assert.doesNotMatch(r3.content[0].text, /--conversation/);
+    // modo diferente não mistura conversas
+    const r4 = await s.ask({ prompt: 'edite', mode: 'edit' });
+    assert.doesNotMatch(r4.content[0].text, /--conversation/);
+  });
+});
+
+test('ask_gemini: conversa que não reabre recomeça do zero em vez de falhar', async () => {
+  await withAgy(() => ({ APO_ACCESS: 'edits', FAKE_AGY: 'json', FAKE_CONV: 'conv-sumiu-0000' }), async (s) => {
+    await s.ask({ prompt: 'primeiro' });
+    const r = await s.ask({ prompt: 'segundo' });
+    assert.ok(!r.isError, r.content[0].text);
+    assert.doesNotMatch(r.content[0].text, /--conversation/);
+  });
+});
+
+test('ask_gemini: peso leve escolhe o flash mais barato da lista do agy', async () => {
+  await withAgy(() => ({ APO_ACCESS: 'edits', FAKE_AGY: 'json' }), async (s) => {
+    const r = await s.ask({ prompt: 'resuma o README', peso: 'leve', effort: 'high' });
+    const out = r.content[0].text;
+    assert.ok(!r.isError, out);
+    assert.match(out, /"--model","gemini-3.8-flash-low"/);
+    assert.doesNotMatch(out, /"--effort"/);
+    const normal = await s.ask({ prompt: 'desenhe a tela', nova_conversa: true });
+    assert.doesNotMatch(normal.content[0].text, /"--model"/);
   });
 });
