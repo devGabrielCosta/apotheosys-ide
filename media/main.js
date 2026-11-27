@@ -109,8 +109,8 @@
   let busySince = 0;
   let archived = [];
   let olderBtn = null;
-  const ARCHIVE_MAX = 160;
-  const ARCHIVE_CHUNK = 60;
+  const ARCHIVE_MAX = 80;
+  const ARCHIVE_CHUNK = 40;
   const archiveCount = U.archiveCount || ((n, max, chunk) => (n <= max ? 0 : Math.min(n - 1, Math.max(chunk, n - max))));
   const isSafeImageSrc = U.isSafeImageSrc || ((u) => /^(data:image\/(png|jpeg|webp|gif);base64,|https:)/i.test(String(u || '')));
   const tools = new Map();
