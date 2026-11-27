@@ -4,6 +4,7 @@
 // dentro dela. Abre uma janela por alguns segundos e fecha sozinha.
 //   node test/integration/run.js
 // Não faz parte de `node test/run.js` (precisa de interface gráfica).
+//   node test/integration/run.js --prompt   também manda um prompt de verdade pelo chat (gasta um pouco de cota)
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -37,22 +38,27 @@ const args = [
   workspace,
 ];
 
+const withPrompt = process.argv.includes('--prompt');
 const env = { ...process.env, APO_UI_RESULT: result, APO_UI_WORKSPACE: workspace };
+if (withPrompt) env.APO_UI_PROMPT = '1';
 delete env.ELECTRON_RUN_AS_NODE;
 delete env.VSCODE_IPC_HOOK_CLI;
 
 console.log(`Abrindo ${path.basename(exe)} para o teste de interface...`);
 const child = cp.spawn(exe, args, { env, stdio: 'inherit' });
 const killer = setTimeout(() => {
-  console.error('Tempo esgotado (3 min): fechando a IDE.');
+  console.error(`Tempo esgotado (${withPrompt ? 8 : 3} min): fechando a IDE.`);
   child.kill();
-}, 180000);
+}, (withPrompt ? 8 : 3) * 60000);
 
 child.on('exit', (code) => {
   clearTimeout(killer);
   let report = null;
   try {
     report = JSON.parse(fs.readFileSync(result, 'utf8'));
+  } catch {}
+  try {
+    console.log(`Prompt: ${fs.readFileSync(`${result}.prompt.txt`, 'utf8')}`);
   } catch {}
   try {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });

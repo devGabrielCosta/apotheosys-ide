@@ -5219,7 +5219,10 @@ function activate(context) {
     provider
   );
   // para o teste de interface: quantos chats rodaram o script até mandar "ready"
-  return { webviewsReady: () => provider.readyWebviews.size };
+  const api = { webviewsReady: () => provider.readyWebviews.size };
+  // só no teste de interface (run.js define APO_UI_RESULT): acesso ao provider para mandar um prompt
+  if (process.env.APO_UI_RESULT) api._provider = provider;
+  return api;
 }
 
 function deactivate() {

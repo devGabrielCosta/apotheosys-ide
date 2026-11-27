@@ -118,6 +118,42 @@ const CASES = [
   ],
 ];
 
+// Com --prompt: o caminho inteiro de um pedido, do envio do chat até a resposta e o fim do turno
+if (process.env.APO_UI_PROMPT === '1') {
+  CASES.push([
+    'um prompt de verdade vai pelo chat, a IA responde e o turno fecha',
+    async () => {
+      const p = vscode.extensions.getExtension(EXT_ID).exports._provider;
+      if (!p) throw new Error('provider não exposto');
+      const seen = [];
+      const orig = p.post.bind(p);
+      p.post = (m) => {
+        seen.push(m);
+        return orig(m);
+      };
+      try {
+        const t0 = Date.now();
+        p.onMessage({ type: 'send', text: 'Responda só com a palavra PONG, sem usar ferramentas.' }).catch((e) => seen.push({ type: 'error', message: e.message }));
+        const end = await waitFor(() => seen.find((m) => m.type === 'turnEnd'), 360000, 'fim do turno');
+        const text = seen
+          .filter((m) => m.type === 'update' && m.update && m.update.sessionUpdate === 'agent_message_chunk')
+          .map((m) => (m.update.content && m.update.content.text) || '')
+          .join('');
+        const errs = seen.filter((m) => m.type === 'error').map((m) => m.message || m.text);
+        const route = seen.find((m) => m.type === 'update' && m.update && m.update.sessionUpdate === 'engine_selected');
+        const info = `IA: ${end.model || '?'} (${end.engine || '?'})${route ? `, ${route.update.name} ${route.update.model || ''}, tarefa ${route.update.tierName || route.update.tier}: ${route.update.reason || ''}` : ''}; ${Math.round((Date.now() - t0) / 1000)} s; resposta: ${JSON.stringify(text.trim().slice(0, 80))}`;
+        fs.writeFileSync(`${process.env.APO_UI_RESULT}.prompt.txt`, info);
+        if (end.stopReason === 'error') throw new Error(`o turno terminou com erro: ${errs.join(' | ') || 'sem mensagem'}`);
+        if (!/PONG/i.test(text)) throw new Error(`a resposta não veio como esperado. ${info}`);
+        // no modo unificado, conversa curta tem que ir para a rota rápida (a mais barata)
+        if (route && route.update.tier !== 'rapido') throw new Error(`conversa curta foi para a rota ${route.update.tier}. ${info}`);
+      } finally {
+        p.post = orig;
+      }
+    },
+  ]);
+}
+
 async function run() {
   const results = [];
   for (const [name, fn] of CASES) {
