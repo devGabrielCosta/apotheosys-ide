@@ -100,7 +100,7 @@ function quotaStatus(key, { subUsage, live, forced, threshold }) {
   return { exhausted: !!reason, until, reason, worst };
 }
 
-const LIMIT_ERROR = /usage limit|rate.?limit|limit (reached|exceeded)|reached your|quota|exhausted|resource_exhausted|\b429\b|too many requests|out of (credits|usage)/i;
+const LIMIT_ERROR = /usage limit|rate.?limit|limit (reached|exceeded)|reached your|hit your (usage |rate )?limit|quota (exceeded|exhausted|reached)|exceeded (your |the )?(current )?quota|(usage|credits?) exhausted|resource_exhausted|(status|http|error|code)\W{0,3}429|429 too many|too many requests|out of (credits|usage)/i;
 
 function isLimitError(message) {
   return LIMIT_ERROR.test(String(message || ''));

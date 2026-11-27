@@ -126,11 +126,35 @@ function instanceOptions(id, req, deps, handlers) {
   return { ...common, kind: 'gemini', exe: deps.exe, model: agyModel(req.model, req.effort), mode: req.permissionMode || null, mcpServers: toAcpMcpServers(mcp), onModels: deps.onModels };
 }
 
+const EFFORT_RANK = { minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 6 };
+
+function effortRank(effort) {
+  return EFFORT_RANK[String(effort || '').toLowerCase()] || 0;
+}
+
+// O Claude troca de modelo com o processo vivo (set_model), então modelo e esforço não entram
+// na chave: respawnar perde o cache de prompt. O esforço do Claude só vai na linha de comando;
+// o ensure respawna só quando ele sobe (descer mantém o processo e o cache).
 function runKey(id, req) {
   const mcp = normalizeMcp(req.mcpServers).map((s) => [s.name, s.command, s.args.join(' ')]);
-  const model = id === 'claude' ? null : req.model || null;
-  return JSON.stringify([req.cwd || '', model, req.effort || null, mcp, String(req.systemPrompt || '').length, (req.addDirs || []).join('|')]);
+  const live = id === 'claude';
+  const model = live ? null : req.model || null;
+  const effort = live ? null : req.effort || null;
+  return JSON.stringify([req.cwd || '', model, effort, mcp, String(req.systemPrompt || '').length, (req.addDirs || []).join('|'), !!req.web, (req.allowedTools || []).join(',')]);
 }
+
+function looksLikeLimitReply(text, usage) {
+  const t = String(text || '').trim();
+  if (!t || t.length > 300 || !isLimitError(t)) return false;
+  return !usage || !usage.output;
+}
+
+function contextOf(value) {
+  const v = typeof value === 'function' ? value() : value;
+  return v || null;
+}
+
+const RESUME_RETRY_NOTE = 'a sessão anterior não pôde ser reaberta';
 
 class EngineRunner {
   constructor(id, deps) {
@@ -147,6 +171,12 @@ class EngineRunner {
     this.busy = false;
     this.lastModel = null;
     this.lastMode = null;
+    this.liveEffort = null;
+  }
+
+  // a engine viva começou uma sessão nova no lugar da pedida e ainda não recebeu o histórico
+  get resumeFailed() {
+    return !!(this.live && this.live.resumeFailed && !this.live.contextRestored);
   }
 
   async detect() {
@@ -162,8 +192,11 @@ class EngineRunner {
 
   async ensure(req) {
     const key = runKey(this.id, req);
-    if (this.live && !this.live.exited && key === this.key) return this.live;
+    const effortUp = this.id === 'claude' && effortRank(req.effort) > effortRank(this.liveEffort);
+    if (this.live && !this.live.exited && key === this.key && !effortUp) return this.live;
+    if (effortUp && this.live && this.deps.log) this.deps.log(`[${this.id}] esforço subiu para ${req.effort}; reiniciando com --resume\n`);
     this.disposeLive();
+    this.liveEffort = req.effort || null;
     let inst;
     const opts = instanceOptions(this.id, { ...req, resume: req.resume || this.sessionId }, this.deps, {
       onUpdate: (u) => this.current && this.current(u),
@@ -189,6 +222,8 @@ class EngineRunner {
     return inst;
   }
 
+  // req.context: o que a engine perdeu desde a última vez. req.freshContext (texto ou função):
+  // o histórico inteiro, usado quando a sessão antiga não reabriu e a engine começou do zero.
   async run(req) {
     const r = req || {};
     const id = this.id;
@@ -198,19 +233,36 @@ class EngineRunner {
     if (this.busy) throw new Error(`${this.name} já está respondendo`);
     if (r.signal && r.signal.aborted) return { engine: id, text: '', stopReason: 'cancelled', usage: null, sessionId: this.sessionId };
     this.busy = true;
+    try {
+      return await this.runOnce(r, emit, false);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  async runOnce(r, emit, retried) {
+    const id = this.id;
     let limitHit = false;
     let text = '';
     let onAbort = null;
+    let inst = null;
+    let retry = null;
     try {
-      const inst = await this.ensure(r);
+      inst = await this.ensure(r);
       const mode = `${r.autonomy || 'perguntar'}|${r.permissionMode || ''}`;
       if (mode !== this.lastMode && inst.setAutonomy) {
-        await inst.setAutonomy(r.autonomy || 'perguntar', r.permissionMode || undefined).catch(() => {});
+        await inst.setAutonomy(r.autonomy || 'perguntar', r.permissionMode || undefined);
         this.lastMode = mode;
       }
-      if (id === 'claude' && r.model && this.lastModel !== r.model && inst.setModel) {
-        await inst.setModel(r.model).catch(() => {});
-        this.lastModel = r.model;
+      const wantModel = id === 'claude' ? r.model || null : null;
+      if (wantModel && this.lastModel !== wantModel && inst.setModel) {
+        // se falhar, não marca como aplicado: a próxima tentativa repete e o log mostra o motivo
+        try {
+          await inst.setModel(wantModel);
+          this.lastModel = wantModel;
+        } catch (e) {
+          if (this.deps.log) this.deps.log(`[${id}] não consegui trocar para o modelo ${wantModel}: ${e.message}\n`);
+        }
       }
       this.permission = r.onPermission || null;
       this.current = (u) => {
@@ -222,27 +274,50 @@ class EngineRunner {
       if (r.signal) {
         onAbort = () => inst.cancel();
         r.signal.addEventListener('abort', onAbort, { once: true });
+        // o Parar pode ter chegado enquanto a engine subia: não começa o turno
+        if (r.signal.aborted) return { engine: id, text: '', stopReason: 'cancelled', usage: null, sessionId: this.sessionId };
       }
       const blocks = toBlocks(r.prompt);
-      if (r.context) blocks.unshift({ type: 'text', text: r.context });
+      // sessão nova no lugar da que não reabriu (ex.: session/load do agy falhou): manda o histórico todo uma vez
+      const lost = !!inst.resumeFailed && !inst.contextRestored;
+      const context = lost ? contextOf(r.freshContext) || r.context : r.context;
+      if (lost) inst.contextRestored = true;
+      if (context) blocks.unshift({ type: 'text', text: context });
       const res = (await inst.prompt(blocks)) || {};
       if (inst.sessionId) this.sessionId = inst.sessionId;
-      const out = { engine: id, text, stopReason: res.stopReason || 'end_turn', usage: res.usage || null, sessionId: this.sessionId };
+      // o agy às vezes fecha o turno "com sucesso" só com o aviso de cota ("Individual quota reached"):
+      // sem tokens de saída e texto curto de limite, isso é limite, não resposta
+      if (res.stopReason !== 'cancelled' && looksLikeLimitReply(text, res.usage)) {
+        limitHit = true;
+        const msg = `${this.name}: ${text.trim().slice(0, 200)}`;
+        text = '';
+        throw new Error(msg);
+      }
+      const out = { engine: id, text, stopReason: res.stopReason || 'end_turn', usage: res.usage || null, sessionId: this.sessionId, freshSession: lost || undefined };
       emit({ engine: id, type: 'done', stopReason: out.stopReason, usage: out.usage, sessionId: out.sessionId });
       return out;
     } catch (e) {
       const err = e instanceof Error ? e : new Error(String(e));
-      err.engine = id;
-      err.limit = limitHit || isLimitError(err.message);
-      err.partial = text;
-      emit({ engine: id, type: 'error', message: err.message, limit: err.limit });
-      throw err;
+      // o CLI morreu porque a sessão do --resume não existe mais: esquece ela e tenta uma vez do zero
+      if (!retried && inst && inst.resumeFailed && !inst.contextRestored && !text && !(r.signal && r.signal.aborted)) {
+        if (this.deps.log) this.deps.log(`[${id}] ${RESUME_RETRY_NOTE} (${err.message}); abrindo uma sessão nova\n`);
+        retry = { ...r, resume: null, context: contextOf(r.freshContext) || r.context, freshContext: null };
+      } else {
+        err.engine = id;
+        err.limit = limitHit || isLimitError(err.message);
+        err.partial = text;
+        emit({ engine: id, type: 'error', message: err.message, limit: err.limit });
+        throw err;
+      }
     } finally {
       if (onAbort && r.signal) r.signal.removeEventListener('abort', onAbort);
       this.current = null;
       this.permission = null;
-      this.busy = false;
     }
+    this.sessionId = null;
+    this.disposeLive();
+    const out = await this.runOnce(retry, emit, true);
+    return { ...out, freshSession: true };
   }
 
   cancel() {

@@ -4,6 +4,9 @@ const { findAgy } = require('./locate');
 const { AgySubagentWatcher } = require('./agy-subagents');
 
 const CTRL_TIMEOUT_MS = 30000;
+const CANCEL_GRACE_MS = 10000;
+const KILL_TIMEOUT_MS = 90000;
+const LATE = Symbol('late');
 const MODE = { perguntar: 'default', auto: 'auto', planejar: 'plan' };
 const AUTONOMY_MODE_KEY = { planejar: 'plan', perguntar: 'ask', auto: 'auto' };
 
@@ -107,15 +110,20 @@ class GeminiEngine {
     );
     this.authMethods = (init && init.authMethods) || [];
     if (this.opts.resume) {
+      // só o session/load decide se a sessão reabriu; erro de autonomia depois dele não é sessão perdida
+      let loaded = false;
       try {
         await this.loadSession(this.opts.resume);
-        if (this.kind === 'gemini') this.watchSubagents();
-        await this.setAutonomy(this.opts.autonomy, this.opts.mode).catch((e) => this.opts.log(`[${this.kind}] autonomia: ${e.message}\n`));
-        if (this.opts.model) await this.setModel(this.opts.model).catch((e) => this.opts.log(`[${this.kind}] modelo: ${e.message}\n`));
-        return;
+        loaded = true;
       } catch (e) {
         this.opts.log(`[${this.kind}] não deu para reabrir a sessão (${e.message}); abrindo uma nova\n`);
         this.resumeFailed = true;
+      }
+      if (loaded) {
+        if (this.kind === 'gemini') this.watchSubagents();
+        await this.setAutonomy(this.opts.autonomy, this.opts.mode);
+        if (this.opts.model) await this.setModel(this.opts.model).catch((e) => this.opts.log(`[${this.kind}] modelo: ${e.message}\n`));
+        return;
       }
     }
     await this.newSession();
@@ -156,7 +164,7 @@ class GeminiEngine {
     this.applySession(res);
     this.lastSentAutonomy = null;
     if (this.kind !== 'gemini' && this.opts.systemPrompt) this.firstNote = this.opts.systemPrompt;
-    await this.setAutonomy(this.opts.autonomy, this.opts.mode).catch((e) => this.opts.log(`[${this.kind}] autonomia: ${e.message}\n`));
+    await this.setAutonomy(this.opts.autonomy, this.opts.mode);
     if (this.opts.model) await this.setModel(this.opts.model).catch((e) => this.opts.log(`[${this.kind}] modelo: ${e.message}\n`));
   }
 
@@ -177,7 +185,14 @@ class GeminiEngine {
       if (sendAutonomy) notes.push(`[autonomia: ${sendAutonomy}]`);
       if (notes.length) blocks = [{ type: 'text', text: notes.join('\n\n') }, ...blocks];
       const started = Date.now();
-      const res = await this.conn.request('session/prompt', { sessionId: this.sessionId, prompt: blocks });
+      this.hardCancelled = false;
+      let res;
+      try {
+        res = await this.conn.request('session/prompt', { sessionId: this.sessionId, prompt: blocks });
+      } catch (e) {
+        if (this.hardCancelled) return { stopReason: 'cancelled', usage: null };
+        throw e;
+      }
       if (hadFirstNote) this.firstNote = null;
       if (sendAutonomy) this.lastSentAutonomy = sendAutonomy;
       const u = (res && res.usage) || {};
@@ -196,11 +211,25 @@ class GeminiEngine {
       };
     } finally {
       this.busy = false;
+      if (this.cancelTimer) clearTimeout(this.cancelTimer);
+      this.cancelTimer = null;
     }
   }
 
+  // session/cancel é só um pedido: se o agy não fechar o turno logo, derruba a conexão
+  // (o runner sobe outra com session/load na próxima mensagem).
   cancel() {
-    if (this.conn && this.sessionId) this.conn.notify('session/cancel', { sessionId: this.sessionId });
+    if (!this.conn || !this.sessionId) return;
+    this.conn.notify('session/cancel', { sessionId: this.sessionId });
+    if (!this.busy || this.cancelTimer) return;
+    const grace = this.opts.cancelGraceMs || CANCEL_GRACE_MS;
+    this.cancelTimer = setTimeout(() => {
+      this.cancelTimer = null;
+      if (!this.busy || !this.conn) return;
+      this.opts.log(`[${this.kind}] o turno não parou ${Math.round(grace / 1000)}s depois do cancelar; encerrando a conexão\n`);
+      this.hardCancelled = true;
+      this.conn.dispose();
+    }, grace);
   }
 
   async setConfig(configId, value) {
@@ -212,9 +241,21 @@ class GeminiEngine {
     }
   }
 
+  // Autonomia restritiva (planejar/perguntar) que não consegue ser aplicada não pode
+  // falhar em silêncio: a engine ficaria num modo mais permissivo que o escolhido.
   async setAutonomy(autonomy, mode) {
     this.opts.autonomy = autonomy;
     if (mode) this.opts.mode = mode;
+    const restrictive = autonomy === 'planejar' || autonomy === 'perguntar' || (mode && /^(plan|ask)$/.test(mode));
+    try {
+      await this.applyAutonomy(autonomy);
+    } catch (e) {
+      if (restrictive) throw new Error(`Não consegui aplicar o modo "${autonomy}" no ${this.kind}: ${e.message}`);
+      this.opts.log(`[${this.kind}] autonomia: ${e.message}\n`);
+    }
+  }
+
+  async applyAutonomy(autonomy) {
     if (this.kind === 'gemini') return this.setConfig('mode', this.opts.mode || MODE[autonomy] || 'default');
     const modeKey = this.opts.mode || AUTONOMY_MODE_KEY[autonomy] || 'ask';
     const want = MODE_MATCH[modeKey] || MODE_MATCH.ask;
@@ -227,10 +268,7 @@ class GeminiEngine {
       if (modeKey === 'edits' && MODE_MATCH.auto.test(text)) return false;
       return want.test(m.id || '') || want.test(m.name || '');
     });
-    if (!pick) {
-      this.opts.log(`[${this.kind}] modo "${modeKey}" não encontrado; mantendo modo atual\n`);
-      return;
-    }
+    if (!pick) throw new Error(`modo "${modeKey}" não encontrado entre os modos da engine`);
     try {
       await this.conn.request('session/set_mode', { sessionId: this.sessionId, modeId: pick.id }, CTRL_TIMEOUT_MS);
     } catch (e) {
@@ -266,17 +304,60 @@ class GeminiEngine {
     this.watcher.start();
   }
 
-  async killSubagent(subOrList) {
+  // Só o próprio agy mata subagente (manage_subagents). Se ele não fizer em tempo,
+  // cancela o turno e confere no disco se eles pararam, em vez de esperar para sempre.
+  async killSubagent(subOrList, opts) {
     const subs = Array.isArray(subOrList) ? subOrList : [subOrList];
+    const timeoutMs = (opts && opts.timeoutMs) || KILL_TIMEOUT_MS;
     const who = subs.map((x) => `"${x.role}" (conversationId ${x.id})`).join(', ');
     const text =
       `[Apotheosys: o usuário mandou encerrar ${subs.length === 1 ? 'o subagente' : 'os subagentes'} ${who}. ` +
       'Encerre agora com manage_subagents (kill) e responda numa frase curta o que eles já tinham descoberto, sem continuar a busca.]';
-    return this.prompt([{ type: 'text', text }]);
+    const turn = this.prompt([{ type: 'text', text }]);
+    let timer = null;
+    const late = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(LATE), timeoutMs);
+    });
+    let res;
+    try {
+      res = await Promise.race([turn, late]);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (res !== LATE) {
+      const left = this.stillRunning(subs);
+      if (left.length) this.opts.log(`[${this.kind}] o orquestrador respondeu mas ainda vejo rodando: ${left.map((x) => x.role || x.id).join(', ')}\n`);
+      return res;
+    }
+    this.opts.log(`[${this.kind}] o orquestrador não encerrou os subagentes em ${Math.round(timeoutMs / 1000)}s; cancelando o turno\n`);
+    this.cancel();
+    const after = await turn.catch(() => ({ stopReason: 'cancelled' }));
+    const left = this.stillRunning(subs);
+    if (left.length) {
+      throw new Error(
+        `O Gemini não encerrou ${left.map((x) => `"${x.role || x.id}"`).join(', ')} em ${Math.round(timeoutMs / 1000)}s. ` +
+          'Cancelei o turno; se continuar rodando, feche e reabra a conversa para derrubar o agy.'
+      );
+    }
+    return { ...(after || {}), stopReason: 'cancelled', killTimedOut: true };
+  }
+
+  stillRunning(subs) {
+    if (!this.watcher) return [];
+    let list;
+    try {
+      list = this.watcher.snapshot();
+    } catch {
+      return [];
+    }
+    const ids = new Set(subs.map((x) => x.id));
+    return list.filter((x) => ids.has(x.id) && x.status === 'running');
   }
 
   dispose() {
     this.stopWatcher();
+    if (this.cancelTimer) clearTimeout(this.cancelTimer);
+    this.cancelTimer = null;
     if (this.conn) this.conn.dispose();
   }
 }

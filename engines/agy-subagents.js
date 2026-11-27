@@ -58,32 +58,82 @@ function applyEvent(state, o) {
   state.finished = !!(o.type === 'PLANNER_RESPONSE' && !o.tool_calls);
 }
 
+const FAST_MS = 2000;
+const SLOW_MS = 15000;
+const IDLE_STOP_MS = 60000;
+const ENDED = new Set(['done', 'failed', 'killed']);
+
 class AgySubagentWatcher {
-  constructor({ parentId, onChange, log }) {
+  constructor({ parentId, onChange, log, brain, fastMs, slowMs, idleStopMs }) {
     this.parentId = parentId;
     this.onChange = onChange;
     this.log = log || (() => {});
+    this.brain = brain || BRAIN;
+    this.fastMs = fastMs || FAST_MS;
+    this.slowMs = slowMs || SLOW_MS;
+    this.idleStopMs = idleStopMs || IDLE_STOP_MS;
     this.cache = new Map();
+    this.regCache = new Map();
+    this.ended = new Map();
     this.reported = new Set();
     this.seenMessages = new Set();
     this.timer = null;
     this.idleSince = 0;
+    this.delay = this.fastMs;
   }
 
   get dir() {
-    return path.join(BRAIN, this.parentId, '.system_generated');
+    return path.join(this.brain, this.parentId, '.system_generated');
   }
 
+  // chamado de novo a cada invoke_subagent: volta para a checagem rápida
   start() {
-    if (this.timer) return;
+    this.stopped = false;
     this.idleSince = 0;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
     this.tick();
-    this.timer = setInterval(() => this.tick(), 2000);
+    if (this.stopped) return;
+    this.delay = this.fastMs;
+    this.schedule();
+  }
+
+  schedule() {
+    if (this.stopped) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.tick();
+      this.schedule();
+    }, this.delay);
+    if (this.timer.unref) this.timer.unref();
   }
 
   stop() {
-    clearInterval(this.timer);
+    if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    this.stopped = true;
+  }
+
+  get running() {
+    return !!this.timer;
+  }
+
+  registry(dir, f) {
+    const full = path.join(dir, f);
+    let st;
+    try {
+      st = fs.statSync(full);
+    } catch {
+      this.regCache.delete(f);
+      return null;
+    }
+    const c = this.regCache.get(f);
+    if (c && c.mtimeMs === st.mtimeMs && c.size === st.size) return c.reg;
+    const reg = readJson(full);
+    if (reg) this.regCache.set(f, { mtimeMs: st.mtimeMs, size: st.size, reg });
+    return reg;
   }
 
   scanMessages() {
@@ -103,8 +153,20 @@ class AgySubagentWatcher {
     }
   }
 
+  transcriptFile(id) {
+    return path.join(this.brain, id, '.system_generated', 'logs', 'transcript.jsonl');
+  }
+
+  transcriptSize(id) {
+    try {
+      return fs.statSync(this.transcriptFile(id)).size;
+    } catch {
+      return -1;
+    }
+  }
+
   transcript(id) {
-    const file = path.join(BRAIN, id, '.system_generated', 'logs', 'transcript.jsonl');
+    const file = this.transcriptFile(id);
     let st;
     try {
       st = fs.statSync(file);
@@ -189,24 +251,45 @@ class AgySubagentWatcher {
     }
     this.scanMessages();
     const out = [];
+    const present = new Set();
     for (const f of files) {
-      const reg = readJson(path.join(dir, f));
+      present.add(f);
+      const reg = this.registry(dir, f);
       if (!reg || !reg.conversationId) continue;
-      const t = this.transcript(reg.conversationId) || { steps: 0, startedAt: 0, lastAt: 0, activity: '', context: 0, error: '', finished: false, sentReport: false };
+      const id = reg.conversationId;
+      // subagente que já terminou não muda mais: usa o retrato final sem reler o transcript
+      // (um stat do transcript basta para notar se ele voltou a trabalhar)
+      const done = this.ended.get(id);
+      if (done && done.state === reg.state && done.size === this.transcriptSize(id)) {
+        out.push(done.item);
+        continue;
+      }
+      const t = this.transcript(id) || { steps: 0, startedAt: 0, lastAt: 0, activity: '', context: 0, error: '', finished: false, sentReport: false };
       let status = 'running';
       if (/ERROR|FAILED/.test(reg.state) || t.error) status = 'failed';
-      else if (this.reported.has(reg.conversationId) || t.sentReport || /DONE|COMPLETED|FINISHED/.test(reg.state)) status = 'done';
+      else if (this.reported.has(id) || t.sentReport || /DONE|COMPLETED|FINISHED/.test(reg.state)) status = 'done';
       else if (/KILLED/.test(reg.state)) status = t.finished ? 'done' : 'killed';
       else if (t.finished && Date.now() - t.lastAt > 15000) status = 'done';
-      out.push({
-        id: reg.conversationId,
+      const item = {
+        id,
         role: (reg.subagentDescriptor && reg.subagentDescriptor.role) || '',
         type: (reg.subagentDescriptor && reg.subagentDescriptor.typeName) || '',
         spawnStep: reg.spawnStepIndex,
         status,
         ...t,
-      });
+      };
+      if (ENDED.has(status)) {
+        const c = this.cache.get(id);
+        this.ended.set(id, { state: reg.state, size: c ? c.offset : this.transcriptSize(id), item });
+        this.cache.delete(id);
+      } else this.ended.delete(id);
+      out.push(item);
     }
+    // registro que sumiu do disco: solta os caches dele
+    for (const f of [...this.regCache.keys()]) if (!present.has(f)) this.regCache.delete(f);
+    const live = new Set(out.map((x) => x.id));
+    for (const id of [...this.cache.keys()]) if (!live.has(id)) this.cache.delete(id);
+    for (const id of [...this.ended.keys()]) if (!live.has(id)) this.ended.delete(id);
     return out.sort((a, b) => (a.spawnStep || 0) - (b.spawnStep || 0) || a.startedAt - b.startedAt);
   }
 
@@ -219,14 +302,20 @@ class AgySubagentWatcher {
       return;
     }
     const key = JSON.stringify(list.map((x) => [x.id, x.status, x.steps, x.activity, x.context, x.error]));
+    // nada mudou: espaça as checagens até slowMs; mudou: volta para fastMs
     if (key !== this.lastKey) {
       this.lastKey = key;
-      this.onChange(list);
-    }
+      this.delay = this.fastMs;
+      try {
+        this.onChange(list);
+      } catch (e) {
+        this.log(`[subagentes] ${e.message}\n`);
+      }
+    } else this.delay = Math.min(this.slowMs, Math.round(this.delay * 1.5));
     const running = list.some((x) => x.status === 'running');
     if (running) this.idleSince = 0;
     else if (!this.idleSince) this.idleSince = Date.now();
-    else if (Date.now() - this.idleSince > 60000) this.stop();
+    else if (Date.now() - this.idleSince > this.idleStopMs) this.stop();
   }
 }
 

@@ -331,11 +331,20 @@ export function serve({ name, version, tools, call, maxConcurrent }) {
   }
 
   let buf = "";
+  let discarding = false;
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (chunk) => {
+    if (discarding) {
+      // o resto de uma linha grande demais já foi recusada: descarta até o fim dela
+      const nl = chunk.indexOf("\n");
+      if (nl < 0) return;
+      discarding = false;
+      chunk = chunk.slice(nl + 1);
+    }
     buf += chunk;
     if (buf.length > MAX_LINE && buf.indexOf("\n") < 0) {
       buf = "";
+      discarding = true;
       return send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Mensagem grande demais" } });
     }
     let i;

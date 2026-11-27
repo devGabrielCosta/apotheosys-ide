@@ -3,7 +3,7 @@ import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, val
 const CLAUDE = process.env.CLAUDE_PATH || "claude";
 const DEFAULT_TIMEOUT_S = clampTimeout(process.env.CLAUDE_TIMEOUT_S, 900);
 const MODELS = /^(opus|sonnet|haiku|fable|claude-[\w.-]+)$/i;
-const LIMIT = /usage limit|rate.?limit|limit (reached|exceeded)|reached your|quota|exhausted|resource_exhausted|\b429\b|too many requests|out of (credits|usage)/i;
+const LIMIT = /usage limit|rate.?limit|limit (reached|exceeded)|reached your|hit your (usage |rate )?limit|quota (exceeded|exhausted|reached)|exceeded (your |the )?(current )?quota|(usage|credits?) exhausted|resource_exhausted|(status|http|error|code)\W{0,3}429|429 too many|too many requests|out of (credits|usage)/i;
 
 const TOOLS = [
   {

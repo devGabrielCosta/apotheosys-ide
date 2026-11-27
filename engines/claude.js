@@ -7,6 +7,7 @@ const { findClaude } = require('./locate');
 
 const MAX_BUF = 16 * 1024 * 1024;
 const STALE_MCP_MS = 24 * 60 * 60 * 1000;
+const RESUME_GONE = /no conversation found|(session|conversation)[^\n]{0,60}(not found|does not exist|n[aã]o encontrad)/i;
 
 function cleanStaleMcpConfigs() {
   const dir = os.tmpdir();
@@ -165,6 +166,9 @@ class ClaudeEngine {
     this.exited = false;
     this.buf = '';
     this.mcpConfigFile = null;
+    this.stderrTail = '';
+    this.initSeen = false;
+    this.resumeFailed = false;
   }
 
   get configOptions() {
@@ -183,7 +187,10 @@ class ClaudeEngine {
     this.proc.stdout.setEncoding('utf8');
     this.proc.stdout.on('data', (d) => this.onData(d));
     this.proc.stderr.setEncoding('utf8');
-    this.proc.stderr.on('data', (d) => o.log(d));
+    this.proc.stderr.on('data', (d) => {
+      this.stderrTail = (this.stderrTail + d).slice(-4000);
+      o.log(d);
+    });
     this.proc.on('error', (e) => this.onExit(e.code === 'ENOENT' ? `não achei o Claude (${this.exe})` : e.message));
     this.proc.on('close', (code, signal) => this.onExit(signal ? `sinal ${signal}` : `código ${code}`));
   }
@@ -193,7 +200,10 @@ class ClaudeEngine {
     this.mcpConfigFile = null;
     if (this.exited) return;
     this.exited = true;
-    const err = new Error(`O Claude encerrou (${info})`);
+    // --resume de uma sessão apagada: o CLI sai antes do init. Quem chamou recomeça do zero.
+    if (this.opts.resume && !this.initSeen && RESUME_GONE.test(this.stderrTail)) this.resumeFailed = true;
+    const why = this.resumeFailed ? `${info}; a sessão ${this.opts.resume} não existe mais` : info;
+    const err = new Error(`O Claude encerrou (${why})`);
     if (this.turn) this.turn.reject(err);
     this.turn = null;
     this.pending.forEach((p) => {
@@ -256,7 +266,10 @@ class ClaudeEngine {
   handle(m) {
     switch (m.type) {
       case 'system':
-        if (m.subtype === 'init') this.sessionId = m.session_id;
+        if (m.subtype === 'init') {
+          this.initSeen = true;
+          this.sessionId = m.session_id;
+        }
         else if (/^task_(started|progress|updated|notification)$/.test(m.subtype)) this.onTask(m);
         break;
       case 'rate_limit_event': {
@@ -453,7 +466,10 @@ class ClaudeEngine {
         }
         return response;
       })
-      .catch(() => ({ behavior: 'deny', message: 'erro ao validar permissão' }))
+      .catch((e) => {
+        this.opts.log(`[claude] erro ao validar permissão de ${r.tool_name}: ${e && e.message}\n`);
+        return { behavior: 'deny', message: 'erro ao validar permissão' };
+      })
       .then((response) => {
         this.write({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response } });
       });
@@ -489,7 +505,13 @@ class ClaudeEngine {
   cancel() {
     if (!this.turn) return;
     this.cancelled = true;
-    this.control('interrupt').catch(() => {});
+    // se o CLI não responder ao interrupt, o turno nunca terminaria: derruba o processo
+    this.control('interrupt').catch(() => {
+      if (this.turn) {
+        this.opts.log('[claude] interrupt sem resposta; encerrando o processo\n');
+        killTree(this.proc);
+      }
+    });
   }
 
   async setAutonomy(autonomy, permissionMode) {

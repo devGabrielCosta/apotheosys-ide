@@ -476,6 +476,32 @@
           "default": [],
           "description": "Skills desligadas no Apotheosys."
         },
+        "apotheosys.unified.balance": {
+          "type": "boolean",
+          "default": true,
+          "description": "No modo unificado, divide o trabalho rápido e de construção entre as IAs conforme o saldo de cota de cada uma."
+        },
+        "apotheosys.unified.weightGemini": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0.1,
+          "maximum": 5,
+          "description": "Peso do Gemini no balanceamento do modo unificado. Acima de 1 gasta mais Gemini (ex.: 1.5 se você tem muitos tokens dele)."
+        },
+        "apotheosys.unified.weightClaude": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0.1,
+          "maximum": 5,
+          "description": "Peso do Claude no balanceamento do modo unificado."
+        },
+        "apotheosys.unified.weightGpt": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0.1,
+          "maximum": 5,
+          "description": "Peso do GPT (Codex) no balanceamento do modo unificado."
+        },
         "apotheosys.browser.enabled": {
           "type": "boolean",
           "default": true,

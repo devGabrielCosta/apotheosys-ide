@@ -8,6 +8,7 @@ const AUTONOMY_MODE = { planejar: 'plan', perguntar: 'ask', auto: 'auto' };
 const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'];
 const SECRET_ENV = /TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE/i;
 const MCP_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+const RESUME_GONE = /no (rollout|session|conversation|thread)[^\n]{0,40}found|(rollout|session|conversation|thread)[^\n]{0,60}(not found|does not exist)/i;
 
 function findCodex(configured) {
   return findOnPath('codex', configured);
@@ -223,8 +224,9 @@ class CodexEngine {
       return Promise.reject(e);
     }
     const startedAt = Date.now();
+    const resumedFrom = this.sessionId;
     return new Promise((resolve, reject) => {
-      const turn = { resolve, reject, buf: '', failure: null, lastError: null, stderr: '', usage: null, cancelled: false, settled: false };
+      const turn = { resolve, reject, buf: '', failure: null, lastError: null, stderr: '', usage: null, cancelled: false, settled: false, threadSeen: false };
       this.turn = turn;
       const finish = (fn, value) => {
         if (turn.settled) return;
@@ -252,6 +254,11 @@ class CodexEngine {
         if (turn.buf.trim()) this.onLine(turn, turn.buf.trim());
         turn.buf = '';
         if (turn.cancelled) return finish(resolve, { stopReason: 'cancelled', usage: usageOf(turn.usage, this.opts.model, startedAt) });
+        if (!turn.usage && resumedFrom && !turn.threadSeen && RESUME_GONE.test(`${turn.failure || ''}\n${turn.lastError || ''}\n${turn.stderr}`)) {
+          // a thread do resume sumiu: sem isso toda mensagem seguinte falharia do mesmo jeito
+          this.resumeFailed = true;
+          this.sessionId = null;
+        }
         if (turn.failure) return finish(reject, new Error(`Codex: ${turn.failure}`));
         if (turn.usage) {
           this.firstNote = null;
@@ -299,7 +306,10 @@ class CodexEngine {
 
   handle(turn, ev) {
     if (!ev || typeof ev !== 'object') return;
-    if (ev.type === 'thread.started' && ev.thread_id) this.sessionId = ev.thread_id;
+    if (ev.type === 'thread.started' && ev.thread_id) {
+      turn.threadSeen = true;
+      this.sessionId = ev.thread_id;
+    }
     else if (ev.type === 'turn.completed') {
       turn.usage = ev.usage || {};
       const u = turn.usage;

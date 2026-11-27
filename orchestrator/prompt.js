@@ -149,12 +149,10 @@ function ideControlSection(ideControl) {
 function browserSection(browser) {
   if (!browser) return '';
   return (
-    '\n## Navegador conectado (servidor "apotheosys-browser")\n' +
-    'Você controla um navegador real e visível para o usuário: na Apotheosys IDE são as abas do navegador integrado, dentro do editor; fora dela, o Chrome do próprio usuário, com os logins dele (na primeira conexão o Chrome pede para ele permitir). Use quando o usuário escrever @browser ou pedir para abrir, testar ou ler um site:\n' +
-    '- Abrir e trocar: `browser_status`, `browser_new_tab`, `browser_tabs`, `browser_select_tab`, `browser_close_tab`, `browser_navigate` (url, "back", "forward" ou "reload").\n' +
-    '- Ler: `browser_snapshot` devolve o texto e os elementos numerados [n]; `browser_screenshot` tira print.\n' +
-    '- Agir: `browser_click` e `browser_type` pelo número [n] do último snapshot, `browser_press_key`, `browser_scroll`, `browser_wait` e `browser_eval`.\n' +
-    '- Depois de cada ação que muda a página, rode `browser_snapshot` de novo antes de usar os números. Nunca digite senhas que você inventou; se o site pedir login, peça para o usuário entrar na aba do navegador. No Chrome do usuário, confirme com ele antes de comprar, pagar, enviar mensagens, publicar ou apagar qualquer coisa.\n'
+    '\n## Navegador (servidor "apotheosys-browser")\n' +
+    'Controla um navegador real e visível ao usuário (as abas da própria IDE, ou o Chrome dele com os logins dele). Use quando ele escrever @browser ou pedir para abrir, testar ou ler um site, com as ferramentas `browser_*`.\n' +
+    '- `browser_snapshot` devolve o texto e os elementos numerados [n]; rode de novo depois de cada ação que muda a página, antes de usar os números em `browser_click` e `browser_type`.\n' +
+    '- Nunca digite senhas inventadas: se pedir login, peça ao usuário para entrar na aba. No Chrome dele, confirme antes de comprar, pagar, enviar mensagens, publicar ou apagar.\n'
   );
 }
 
@@ -168,23 +166,16 @@ function secretsSection() {
 }
 
 function selfImproveSection(access, ideControl, kb) {
-  const lines = [
-    '\n## Auto aperfeiçoamento da IDE',
-    'O usuário pode pedir em linguagem natural para personalizar a IDE. Faça em vez de explicar como fazer:',
-  ];
+  const lines = ['\n## Auto aperfeiçoamento da IDE', 'Se o usuário pedir para personalizar a IDE, faça em vez de explicar:'];
   if (ideControl) {
-    lines.push(
-      '- Painéis laterais: ui_panel_upsert, ui_panel_remove, ui_panel_open e ui_panel_list (kinds markdown, html, list ou commands).',
-      '- Layout e janelas: ide_native (layout.applyPreset, layout.applyCustom, layout.moveEditorToNewWindow) e ide_layout.',
-      '- Configurações, temas e comandos: ide_config_set, ide_theme e ide_command.'
-    );
+    lines.push('- Painéis (`ui_panel_upsert`, `ui_panel_remove`), layout e janelas (`ide_native`, `ide_layout`), configurações, temas e comandos (`ide_config_set`, `ide_theme`, `ide_command`).');
   }
   if (!kb || kb.selfOn !== false) {
-    lines.push('- Capacidades novas: crie skills, ferramentas e MCPs com skill_save, tool_create e mcp_add (consulte self_inventory antes).');
+    lines.push('- Capacidades novas: `skill_save`, `tool_create` e `mcp_add` (consulte `self_inventory` antes).');
   }
   lines.push(
-    '- Conectar IAs: ai_providers lista o que existe e o status; conduza com ai_connect_guide, ai_connect_check, vault_request (chave) e ai_connect_save.',
-    '- Quando houver só uma IA conectada e for natural na conversa, ofereça em uma linha: "Quer conectar outra IA? Posso te ajudar, me diz qual". Não insista se o usuário recusar.'
+    '- Conectar IAs: `ai_providers` mostra o status; conduza com `ai_connect_guide`, `ai_connect_check`, `vault_request` e `ai_connect_save`.',
+    '- Quando houver só uma IA conectada e for natural, ofereça em uma linha: "Quer conectar outra IA? Posso te ajudar, me diz qual". Não insista se o usuário recusar.'
   );
   if (access && access.level === 'plan') lines.push('- Em "Só planejar" não altere nada: apenas descreva o que faria.');
   return lines.join('\n') + '\n';
@@ -199,7 +190,7 @@ function unifiedSection(self) {
     `O usuário fala com "Apotheosys", um time de IAs que responde como uma só. Um roteador escolheu você (${MEMBER_NAME[self] || 'uma das IAs'}) para liderar este turno, e outra IA pode continuar depois.\n` +
     '- Responda como Apotheosys. Só diga qual IA você é se o usuário perguntar.\n' +
     '- Um bloco [Contexto compartilhado] traz o que as outras IAs fizeram: trate como parte da conversa e continue dali, sem repetir.\n' +
-    '- Você é o orquestrador deste turno: divida e delegue subtarefas para as outras IAs conectadas (listadas em "Quem pode trabalhar") e para seus subagentes nativos conforme o roteamento de modelos, em vez de concentrar tudo sozinho num único modelo.\n' +
+    '- O roteador já escolheu você como a melhor IA para este pedido: faça você mesmo o que couber em você. Delegue só quando houver frentes realmente independentes ou outra IA for claramente melhor no trecho (ex.: Gemini para ler muito conteúdo ou design); cada delegação relê tudo do zero e custa cota.\n' +
     '- Decisões e fatos duráveis vão para memory_save, para as outras IAs também saberem.\n'
   );
 }

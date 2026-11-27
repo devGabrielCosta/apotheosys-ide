@@ -4,6 +4,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { run } = require('./providers');
+const { resolveCommand } = require('./lib/proc');
 
 function parseCandidate(text) {
   try {
@@ -70,12 +71,27 @@ async function askClaude(exe, prompt) {
 
 async function askGemini(exe, prompt, model) {
   const chosen = model || process.env.APO_GEMINI_QUICK_MODEL || '';
-  const args = ['-p', prompt, '--output-format', 'text', '--mode', 'plan', '--print-timeout', '100s'];
-  if (chosen && !String(chosen).startsWith('-') && !/[\r\n\0]/.test(String(chosen))) args.push('--model', String(chosen));
-  const r = await run(exe, args, 130000);
-  const j = extractJson(r.out);
-  if (!j && r.code !== 0) throw new Error((r.err || r.out || 'sem resposta').trim().slice(-300));
-  return j;
+  // via cmd.exe (shim .cmd) quebra de linha corta o argumento: manda o pedido num arquivo
+  let spill = null;
+  let body = prompt;
+  if (resolveCommand(exe).viaCmd && /[\r\n]/.test(body)) {
+    spill = path.join(os.tmpdir(), `apotheosys-quick-${crypto.randomUUID()}.md`);
+    fs.writeFileSync(spill, body, { mode: 0o600 });
+    body = `O pedido completo esta no arquivo ${spill}. Leia o arquivo inteiro e responda o que ele pede.`;
+  }
+  try {
+    const args = ['-p', body, '--output-format', 'text', '--mode', 'plan', '--print-timeout', '100s'];
+    if (chosen && !String(chosen).startsWith('-') && !/[\r\n\0]/.test(String(chosen))) args.push('--model', String(chosen));
+    const r = await run(exe, args, 130000);
+    const j = extractJson(r.out);
+    if (!j && r.code !== 0) throw new Error((r.err || r.out || 'sem resposta').trim().slice(-300));
+    return j;
+  } finally {
+    if (spill)
+      try {
+        fs.unlinkSync(spill);
+      } catch {}
+  }
 }
 
 async function askGpt(exe, prompt) {

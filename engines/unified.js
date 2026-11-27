@@ -24,13 +24,24 @@ const MAX_ENTRY = 3000;
 const LIMIT_COOLDOWN_MS = 30 * 60 * 1000;
 const FAIL_COOLDOWN_MS = 2 * 60 * 1000;
 
-function classify(text) {
+const SHORT_FOLLOWUP = 60;
+const PREF_BONUS = [0.25, 0.1, 0];
+
+// previous: tier do turno anterior. Respostas curtas ("sim", "pode fazer", "continua")
+// não carregam sinal próprio e herdam a tier, para não trocar de IA no meio do trabalho.
+function classify(text, previous) {
   const t = String(text || '');
   if (CRITICAL.test(t)) return { tier: 'critico', reason: 'decisão difícil ou revisão' };
   if (BUILD.test(t)) return { tier: 'construcao', reason: 'implementação ou mudança no código' };
   if (FAST.test(t)) return { tier: 'rapido', reason: 'busca, leitura ou resumo' };
+  if (previous && previous !== 'rapido' && t.trim().length <= SHORT_FOLLOWUP) return { tier: previous, reason: 'continuação do pedido anterior' };
   if (t.length > 600) return { tier: 'construcao', reason: 'pedido longo' };
   return { tier: 'rapido', reason: 'conversa curta' };
+}
+
+function headroom(status) {
+  const w = status && typeof status.worst === 'number' ? status.worst : 0;
+  return Math.max(0, 1 - w);
 }
 
 function forcedEngine(text) {
@@ -125,6 +136,7 @@ class UnifiedEngine {
     this.pinned = engineIdOf(this.opts.model);
     this.lastEngine = null;
     this.lastPlan = null;
+    this.lastTier = null;
     this.totals = null;
   }
 
@@ -183,7 +195,7 @@ class UnifiedEngine {
     const avail = this.available();
     const now = Date.now();
     const forced = forcedEngine(text);
-    const { tier, reason } = classify(text);
+    const { tier, reason } = classify(text, this.lastTier);
     const order = [];
     const push = (id, why) => {
       if (!avail.includes(id) || order.some((x) => x.engine === id) || this.exhausted(id, now)) return;
@@ -191,16 +203,31 @@ class UnifiedEngine {
     };
     if (forced) push(forced, 'pedido do usuário');
     if (this.pinned) push(this.pinned, 'fixado pelo usuário');
-    PREFERENCE[tier].forEach((id) => push(id, reason));
+    this.balanced(tier, avail).forEach((id) => push(id, reason));
     avail.forEach((id) => push(id, 'reserva'));
     const plan = { tier, reason, forced, order, available: avail };
     this.lastPlan = plan;
     return plan;
   }
 
-  contextFor(id, partial) {
+  // Tiers rápida e de construção dividem o gasto entre as IAs pelo saldo de cota e pelo peso
+  // configurado (opts.weights, ex.: { agy: 1.5 } para gastar mais Gemini). A crítica segue a preferência fixa.
+  balanced(tier, avail) {
+    const pref = PREFERENCE[tier];
+    if (tier === 'critico' || this.opts.balance === false) return pref;
+    const weights = this.opts.weights || {};
+    const score = (id) => {
+      const w = Number(weights[id]);
+      return (w > 0 ? w : 1) * headroom(this.opts.statusOf ? this.opts.statusOf(id) : null) + (PREF_BONUS[pref.indexOf(id)] || 0);
+    };
+    return pref.filter((id) => avail.includes(id)).sort((a, b) => score(b) - score(a) || pref.indexOf(a) - pref.indexOf(b));
+  }
+
+  // forceFresh: a engine perdeu a sessão (o session/load falhou e ela abriu outra), então
+  // recebe a conversa inteira como se fosse a primeira vez, não só o que mudou.
+  contextFor(id, partial, forceFresh) {
     const m = this.members[id];
-    const fresh = !(m && m.sessionId) && !this.resumeMap[id];
+    const fresh = !!forceFresh || !!(m && m.resumeFailed) || (!(m && m.sessionId) && !this.resumeMap[id]);
     const from = fresh ? 0 : this.seen[id] || 0;
     const entries = this.transcript.slice(from).filter((e) => fresh || e.engine !== id);
     const lines = [];
@@ -208,7 +235,8 @@ class UnifiedEngine {
     for (let i = entries.length - 1; i >= 0 && size < MAX_CONTEXT; i--) {
       const e = entries[i];
       const who = e.role === 'user' ? 'Usuário' : ENGINE_NAME[e.engine] || 'IA';
-      const line = `${who}: ${clip(e.text, MAX_ENTRY)}`;
+      const files = e.files && e.files.length ? `\n(arquivos alterados: ${e.files.slice(0, 15).join(', ')}${e.files.length > 15 ? ` e mais ${e.files.length - 15}` : ''})` : '';
+      const line = `${who}: ${clip(e.text, MAX_ENTRY)}${files}`;
       size += line.length;
       lines.unshift(line);
     }
@@ -217,8 +245,10 @@ class UnifiedEngine {
       parts.push(
         `[Apotheosys: você faz parte de um time de IAs que atende o usuário como uma só. Contexto compartilhado do que aconteceu ${fresh ? 'nesta conversa' : 'desde a sua última participação'}, sem repetir para o usuário:]\n${lines.join('\n')}`
       );
-    if (partial && partial.text)
-      parts.push(`[Apotheosys: ${ENGINE_NAME[partial.engine] || 'a IA anterior'} parou no meio deste pedido (${partial.reason}). Continue de onde parou sem repetir o que já foi dito:]\n${clip(partial.text, MAX_ENTRY)}`);
+    if (partial && (partial.text || (partial.files && partial.files.length))) {
+      const done = partial.files && partial.files.length ? `\nArquivos que ela já alterou: ${partial.files.join(', ')}` : '';
+      parts.push(`[Apotheosys: ${ENGINE_NAME[partial.engine] || 'a IA anterior'} parou no meio deste pedido (${partial.reason}). Continue de onde parou sem repetir o que já foi dito:]\n${clip(partial.text, MAX_ENTRY)}${done}`);
+    }
     return parts.length ? parts.join('\n\n') : null;
   }
 
@@ -227,6 +257,10 @@ class UnifiedEngine {
   }
 
   forward(ev, req) {
+    const u = ev.update;
+    if (u && u.kind === 'edit' && Array.isArray(u.locations) && this.turn && this.turn.files) {
+      u.locations.forEach((l) => l && l.path && this.turn.files.add(String(l.path)));
+    }
     if (ev.update) this.emitUpdate(ev.update);
     if (req && req.onEvent) req.onEvent(ev);
   }
@@ -236,8 +270,8 @@ class UnifiedEngine {
     return typeof sp === 'function' ? sp(id) : sp || '';
   }
 
-  record(userText, id, text) {
-    this.transcript.push({ role: 'user', text: userText }, { role: 'assistant', engine: id, text });
+  record(userText, id, text, files) {
+    this.transcript.push({ role: 'user', text: userText }, { role: 'assistant', engine: id, text, files: files && files.length ? files : undefined });
     if (this.transcript.length > 60) {
       const cut = this.transcript.length - 60;
       this.transcript = this.transcript.slice(cut);
@@ -268,7 +302,7 @@ class UnifiedEngine {
       throw err;
     }
     const ctrl = new AbortController();
-    const turn = { ctrl, tried: [] };
+    const turn = { ctrl, tried: [], files: new Set() };
     this.turn = turn;
     const onOuterAbort = () => ctrl.abort();
     if (r.signal) {
@@ -277,6 +311,7 @@ class UnifiedEngine {
     }
     let partial = null;
     let lastErr = null;
+    this.lastTier = plan.tier;
     try {
       for (const step of plan.order) {
         if (ctrl.signal.aborted) break;
@@ -300,6 +335,7 @@ class UnifiedEngine {
           const res = await this.member(id).run({
             prompt: blocks,
             context: this.contextFor(id, partial),
+            freshContext: () => this.contextFor(id, partial, true),
             cwd: this.opts.cwd,
             model: step.model,
             effort: step.effort,
@@ -315,7 +351,7 @@ class UnifiedEngine {
             signal: ctrl.signal,
           });
           if (res.stopReason !== 'cancelled') {
-            this.record(userText, id, [partial && partial.text, res.text].filter(Boolean).join('\n'));
+            this.record(userText, id, [partial && partial.text, res.text].filter(Boolean).join('\n'), [...turn.files]);
             this.lastEngine = id;
           }
           const usage = res.usage ? { ...res.usage, engine: id } : null;
@@ -326,10 +362,14 @@ class UnifiedEngine {
           const limit = !!e.limit;
           const reason = limit ? 'limite de uso' : 'falha';
           turn.tried.push({ engine: id, reason, message: e.message });
-          this.cooldown[id] = Date.now() + (limit ? this.opts.limitCooldownMs || LIMIT_COOLDOWN_MS : this.opts.failCooldownMs || FAIL_COOLDOWN_MS);
+          // "já está respondendo" é concorrência nossa, não defeito da IA: não tira ela do jogo
+          if (limit || !/já está respondendo/.test(e.message || '')) {
+            this.cooldown[id] = Date.now() + (limit ? this.opts.limitCooldownMs || LIMIT_COOLDOWN_MS : this.opts.failCooldownMs || FAIL_COOLDOWN_MS);
+          }
           if (limit && this.opts.onLimit) this.opts.onLimit(id, QUOTA_OF[id], e.message);
           this.log(`[unificado] ${ENGINE_NAME[id]} ${reason}: ${e.message}\n`);
-          if (e.partial) partial = { engine: id, text: [partial && partial.text, e.partial].filter(Boolean).join('\n'), reason };
+          const touched = [...turn.files];
+          if (e.partial || touched.length) partial = { engine: id, text: [partial && partial.text, e.partial].filter(Boolean).join('\n'), reason, files: touched };
           else if (partial) partial = { ...partial, reason };
         }
       }
