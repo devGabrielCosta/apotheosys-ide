@@ -3,7 +3,7 @@
   "displayName": "Apotheosys",
   "description": "Central de IAs no VS Code: Claude, Gemini e GPT orquestrando agentes juntos, com regras, memória, skills e limites de uso.",
   "publisher": "matheus-local",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "icon": "media/logo.png",
   "license": "UNLICENSED",
   "private": true,
@@ -101,6 +101,18 @@
       {
         "command": "apotheosys.diagnostics",
         "title": "Apotheosys: Gerar diagnóstico"
+      },
+      {
+        "command": "apotheosys.spendReport",
+        "title": "Apotheosys: Relatório de gasto"
+      },
+      {
+        "command": "apotheosys.whatsNew",
+        "title": "Apotheosys: O que há de novo"
+      },
+      {
+        "command": "apotheosys.checkForUpdate",
+        "title": "Apotheosys: Procurar versão nova"
       },
       {
         "command": "apotheosys.openInEditor",
@@ -586,7 +598,17 @@
         "apotheosys.gemini.probeOnUpdate": {
           "type": "boolean",
           "default": true,
-          "description": "Quando o agy (Antigravity CLI) muda de versão, confere com duas chamadas curtas no modelo flash se o modo plan do Gemini continua só lendo e se o modo edit grava no projeto. Avisa se algo mudou."
+          "description": "Quando o agy (Antigravity CLI) muda de versão, confere com três chamadas curtas no modelo flash se o modo plan do Gemini continua só lendo, se o modo edit grava no projeto e se os comandos rodam no sandbox. Avisa se algo mudou."
+        },
+        "apotheosys.updates.check": {
+          "type": "boolean",
+          "default": true,
+          "description": "Uma vez por dia confere as versões publicadas no GitHub e avisa quando sair uma nova."
+        },
+        "apotheosys.updates.repo": {
+          "type": "string",
+          "default": "matheusplm/apotheosys-ide",
+          "description": "Repositório do GitHub (dono/nome) de onde vêm as versões. Se for privado, a conferência usa o git com a sua chave SSH."
         },
         "apotheosys.compact.failoverTurns": {
           "type": "number",

@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.5.0
+
+**Medir o gasto**
+- Comando "Apotheosys: Relatório de gasto". Compara dois períodos: os últimos 7 dias contra os 7 anteriores, antes e depois da versão instalada, ou antes e depois de uma data. Mostra tokens por pedido (média e mediana), quanto veio do cache, ferramentas, releituras e agentes por pedido, o gasto por IA, as conversas mais caras e os arquivos mais relidos.
+- Cada pedido salvo grava a hora em que terminou. Nas conversas mais antigas, o relatório usa a data da última mensagem.
+
+**Desfazer turno**
+- Em projeto sem git, o checkpoint também guarda o conteúdo anterior dos arquivos que os subagentes do Claude editam. Antes, o "Desfazer turno" não restaurava esses arquivos.
+
+**Configurações**
+- Nova seção "Economia e avisos" na aba Limites do chat, com o alerta de conversa cara, os limites da compactação logo após o turno e depois de trocar de IA, a conferência do agy e o aviso de versão nova.
+
+**Versões**
+- Aviso de versão nova uma vez por dia, a partir das tags do GitHub. Funciona com repositório privado pelo git com a sua chave SSH. Tem a opção "Ignorar esta versão" e o comando "Apotheosys: Procurar versão nova" (`apotheosys.updates.check`, `apotheosys.updates.repo`).
+- Depois de atualizar, a IDE oferece uma vez as novidades da versão. Também dá para abrir pelo comando "Apotheosys: O que há de novo".
+
+**Linux**
+- O tarball do Linux sai com permissão de execução no binário e nos scripts. Antes era preciso rodar `chmod +x` para abrir a IDE.
+
 ## 2.4.0
 
 **Economia de cota**
