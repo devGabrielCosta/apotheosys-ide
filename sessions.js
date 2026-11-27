@@ -15,7 +15,27 @@ function metaOf(s) {
     updated: s.updated,
     orchestratorName: s.orchestratorName || '',
     turns: (s.events || []).filter((e) => e.type === 'user').length,
+    spend: s.spend || null,
   };
+}
+
+// Soma o gasto de um turno (usage do turnEnd) no total da conversa, por IA. "tokens" é tudo que
+// os modelos processaram (entrada, cache e saída): é o que pesa na cota.
+function addSpend(s, ev) {
+  const u = ev && ev.usage;
+  if (!u || typeof u !== 'object') return;
+  const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const tokens = n(u.input) + n(u.cacheRead) + n(u.cacheWrite) + n(u.output);
+  if (!tokens) return;
+  const sp = s.spend && typeof s.spend === 'object' ? s.spend : { tokens: 0, cacheRead: 0, turns: 0, byEngine: {} };
+  sp.tokens += tokens;
+  sp.cacheRead += n(u.cacheRead);
+  sp.turns += 1;
+  const eng = String(ev.engine || 'desconhecida');
+  const be = sp.byEngine[eng] || (sp.byEngine[eng] = { tokens: 0, turns: 0 });
+  be.tokens += tokens;
+  be.turns += 1;
+  s.spend = sp;
 }
 
 function atomicWrite(file, data) {
@@ -98,7 +118,10 @@ class SessionStore {
         return;
       }
       s.events.push({ type: 'update', update: u });
-    } else s.events.push(ev);
+    } else {
+      if (ev.type === 'turnEnd') addSpend(s, ev);
+      s.events.push(ev);
+    }
     s.updated = Date.now();
   }
 
@@ -224,4 +247,4 @@ class SessionStore {
   }
 }
 
-module.exports = { SessionStore, metaOf };
+module.exports = { SessionStore, metaOf, addSpend };

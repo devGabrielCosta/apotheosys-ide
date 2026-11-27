@@ -520,3 +520,16 @@ test('limites da compactação vêm da configuração, com padrões e faixas seg
   assert.equal(custom.hardPercent, 95);
   assert.equal(custom.maxChars, 600000);
 });
+
+test('sessão soma o gasto de cada turno por IA e o índice carrega o total', () => {
+  const { addSpend, metaOf } = require('../sessions');
+  const s = { id: 'x', events: [] };
+  addSpend(s, { type: 'turnEnd', engine: 'claude', usage: { input: 100, cacheRead: 900, cacheWrite: 0, output: 50 } });
+  addSpend(s, { type: 'turnEnd', engine: 'agy', usage: { input: 10, output: 5 } });
+  addSpend(s, { type: 'turnEnd', engine: 'agy' });
+  assert.equal(s.spend.tokens, 1065);
+  assert.equal(s.spend.turns, 2);
+  assert.equal(s.spend.byEngine.claude.tokens, 1050);
+  assert.equal(s.spend.byEngine.agy.turns, 1);
+  assert.equal(metaOf(s).spend.tokens, 1065);
+});

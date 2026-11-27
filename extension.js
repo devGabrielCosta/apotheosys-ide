@@ -29,6 +29,8 @@ const { UiRegistry, openPanelTab } = require('./ui-registry');
 const { registerSideViews } = require('./side-views');
 const { registerBrowserView } = require('./browser-view');
 const { registerTerminalView } = require('./terminal-view');
+const { checkAgyOnUpdate } = require('./agy-probe');
+const { InflightStore, resumePrompt } = require('./inflight');
 const proc = require('./lib/proc');
 
 let VaultCtor = null;
@@ -376,6 +378,7 @@ class ApotheosysProvider {
     this.transcript = [];
     this.turnText = '';
     this.turnFiles = new Set();
+    this.activeCheckpoint = null;
     this.handoff = null;
     this.helperNoteKey = '';
     this.runningAgents = new Map();
@@ -489,6 +492,7 @@ class ApotheosysProvider {
     this.storageDir = context.globalStorageUri.fsPath;
     this.store = new SessionStore(path.join(this.storageDir, 'sessions'));
     this.checkpoints = new CheckpointStore(this.storageDir);
+    this.inflight = new InflightStore(this.storageDir);
     this.worktreeManagers = new Map();
     this.kbDir = path.join(process.env.APPDATA || path.join(os.homedir(), '.config'), 'Apotheosys');
     if (!fs.existsSync(this.kbDir)) fs.mkdirSync(this.kbDir, { recursive: true });
@@ -1702,7 +1706,23 @@ class ApotheosysProvider {
   }
 
   postSubUsage() {
-    this.post({ type: 'subUsage', usage: this.subUsage, loading: Object.keys(this.usageFetch) });
+    this.post({ type: 'subUsage', usage: this.subUsage, loading: Object.keys(this.usageFetch), spend: this.spendSummary() });
+  }
+
+  // conversas que mais gastaram nos últimos 7 dias (para achar a que está comendo a cota)
+  spendSummary() {
+    try {
+      const since = Date.now() - 7 * 24 * 3600 * 1000;
+      const cur = this.session && this.session.id;
+      return this.store
+        .list()
+        .filter((x) => x.updated >= since && x.spend && x.spend.tokens > 0)
+        .sort((a, b) => b.spend.tokens - a.spend.tokens)
+        .slice(0, 8)
+        .map((x) => ({ id: x.id, title: x.title, when: timeAgo(new Date(x.updated).toISOString()), tokens: x.spend.tokens, turns: x.spend.turns, byEngine: x.spend.byEngine || {}, current: x.id === cur }));
+    } catch {
+      return [];
+    }
   }
 
   // force (pós-turno): lê o /usage no máximo a cada 5 min por provedor; sem force (abrir a aba), a cada 60s.
@@ -1844,6 +1864,78 @@ class ApotheosysProvider {
         })
         .catch((e) => this.output.appendLine(`[worktrees] limpeza de sobras falhou: ${e.message}`));
     }, 20000);
+    if (t.unref) t.unref();
+    this.disposables.push({ dispose: () => clearTimeout(t) });
+  }
+
+  // Quando o agy muda de versão, confere de verdade se o modo plan do ask_gemini continua só lendo
+  // e se o modo edit consegue gravar no projeto (ver agy-probe.js). Duas chamadas curtas no flash.
+  // Checkpoint sem git guarda o "antes" sob demanda: avisa cada arquivo que a IA vai editar
+  // assim que a ferramenta aparece (tool_call chega antes de a edição rodar).
+  noteCheckpointFiles(u) {
+    const cp = this.activeCheckpoint;
+    if (!cp || !u || (u.kind && u.kind !== 'edit' && u.kind !== 'delete' && u.kind !== 'move')) return;
+    const files = new Set();
+    (Array.isArray(u.locations) ? u.locations : []).forEach((l) => l && l.path && files.add(String(l.path)));
+    const raw = u.rawInput && typeof u.rawInput === 'object' ? u.rawInput : null;
+    if (raw) ['file_path', 'path', 'notebook_path', 'target_file'].forEach((k) => typeof raw[k] === 'string' && raw[k] && files.add(raw[k]));
+    for (const f of files) {
+      try {
+        this.checkpoints.noteFile(cp.id, cp.cwd, path.isAbsolute(f) ? f : path.join(cp.cwd, f));
+      } catch (e) {
+        this.output.appendLine(`[checkpoint] não guardei o antes de ${f}: ${e.message}`);
+      }
+    }
+  }
+
+  // A IDE fechou ou travou no meio de um turno da última vez: oferece continuar de onde parou.
+  scheduleInflightCheck() {
+    if (this.parent || !hasProjectWorkspace()) return;
+    const t = setTimeout(async () => {
+      const list = this.inflight.interrupted(workspaceCwd());
+      if (!list.length) return;
+      const e = list[0];
+      list.slice(1).forEach((x) => this.inflight.clear(x.sessionId));
+      const title = e.text.replace(/\s+/g, ' ').slice(0, 80);
+      const files = (e.files || []).length;
+      const pick = await vscode.window.showInformationMessage(
+        `A IDE fechou no meio de uma tarefa: "${title}"${files ? ` (${files} ${files === 1 ? 'arquivo alterado' : 'arquivos alterados'})` : ''}. Continuar de onde parou?`,
+        'Continuar',
+        'Só abrir a conversa',
+        'Descartar'
+      );
+      this.inflight.clear(e.sessionId);
+      if (pick !== 'Continuar' && pick !== 'Só abrir a conversa') return;
+      try {
+        await this.focusChatSurface();
+        if (!this.restoreSession(e.sessionId)) return;
+        if (!this.engine) await this.ensureStarted(true);
+        if (pick === 'Continuar') await this.promptInChat(resumePrompt(e));
+      } catch (err) {
+        this.output.appendLine(`[retomar] falhou: ${err.message}`);
+      }
+    }, 4000);
+    if (t.unref) t.unref();
+    this.disposables.push({ dispose: () => clearTimeout(t) });
+  }
+
+  scheduleAgyProbe() {
+    if (this.parent || config().get('gemini.probeOnUpdate', true) === false) return;
+    const t = setTimeout(async () => {
+      try {
+        await this.ensureProviders();
+        if (!this.connected('gemini')) return;
+        await checkAgyOnUpdate({
+          exe: PROVIDERS.gemini.exe(config()),
+          state: this.context.globalState,
+          bridge: path.join(this.context.extensionPath, 'mcp', 'gemini-agy.mjs'),
+          log: (s) => this.output.appendLine(s),
+          warn: (s) => vscode.window.showWarningMessage(s),
+        });
+      } catch (e) {
+        this.output.appendLine(`[agy] conferência de permissões falhou: ${e.message}`);
+      }
+    }, 45000);
     if (t.unref) t.unref();
     this.disposables.push({ dispose: () => clearTimeout(t) });
   }
@@ -3130,7 +3222,11 @@ class ApotheosysProvider {
       this.saveTimer = setTimeout(() => this.saveSession(), 4000);
     }
     if (u.sessionUpdate === 'agent_message_chunk' && u.content && u.content.type === 'text') this.turnText += u.content.text;
-    if (u.kind === 'edit' && Array.isArray(u.locations)) u.locations.forEach((l) => l && l.path && this.turnFiles.add(String(l.path)));
+    if (u.kind === 'edit' && Array.isArray(u.locations)) {
+      u.locations.forEach((l) => l && l.path && this.turnFiles.add(String(l.path)));
+      if (this.turnRunning && this.session && this.inflight) this.inflight.files(this.session.id, [...this.turnFiles]);
+    }
+    if (/^tool_call/.test(u.sessionUpdate || '')) this.noteCheckpointFiles(u);
     if (u.sessionUpdate === 'usage_update' && u.size) {
       this.lastUsageCtx = { used: u.used || 0, size: u.size };
       this.postContextStats();
@@ -4088,6 +4184,7 @@ class ApotheosysProvider {
         if (!this.session) this.newSessionRecord();
         this.store.record(this.session, { type: 'user', text, label: label || null, images: (images || []).length || 0 });
         if (!this.session.title) this.session.title = text.replace(/\s+/g, ' ').slice(0, 70);
+        if (this.inflight) this.inflight.start(this.session.id, { text, cwd, engine: this.orchestrator });
       }
       await this.swapEngine(() => this.ensureStarted(true));
       if (!this.engine) {
@@ -4118,6 +4215,7 @@ class ApotheosysProvider {
         try {
           const cpRes = await this.checkpoints.capture(cwd, { text: text.slice(0, 120) });
           cpId = cpRes && cpRes.id;
+          this.activeCheckpoint = cpId ? { id: cpId, cwd } : null;
         } catch (e) {
           this.output.appendLine(`[checkpoint] falha ao capturar: ${e.message}`);
         }
@@ -4246,6 +4344,7 @@ class ApotheosysProvider {
       let checkpoint = null;
       if (cpId) {
         try {
+          this.activeCheckpoint = null;
           fin = await this.checkpoints.finalize(cpId, cwd);
           cpId = null;
           if (fin && fin.ok && fin.changedCount > 0) {
@@ -4312,6 +4411,7 @@ class ApotheosysProvider {
       let errCheckpoint = null;
       if (cpId) {
         try {
+          this.activeCheckpoint = null;
           const finErr = await this.checkpoints.finalize(cpId, cwd);
           cpId = null;
           if (finErr && finErr.ok && finErr.changedCount > 0) {
@@ -4333,6 +4433,7 @@ class ApotheosysProvider {
       this.turnRunning = false;
       this.cancelPending = false;
       if (!fromOrchestrator) {
+        if (this.session && this.inflight) this.inflight.clear(this.session.id);
         this.busy = false;
         this.post({ type: 'busy', busy: false });
         this.saveSession();
@@ -4344,6 +4445,8 @@ class ApotheosysProvider {
 
   askPermission(engine, toolCall, options) {
     if (engine !== this.engine) return Promise.resolve(null);
+    // o pedido de permissão chega antes da edição: garante o "antes" do checkpoint sem git
+    this.noteCheckpointFiles(toolCall);
     if (this.access().level === 'full' && this.autonomy !== 'planejar' && vscode.workspace.isTrusted !== false) {
       const allow = (options || []).find((o) => o.kind === 'allow_once') || (options || []).find((o) => /^allow/.test(o.kind));
       if (allow) {
@@ -4746,6 +4849,8 @@ function activate(context) {
   });
   registerInlineEdit(context, provider);
   provider.scheduleWorktreeSweep();
+  provider.scheduleAgyProbe();
+  provider.scheduleInflightCheck();
   provider
     .refreshProviders()
     .then(() => {

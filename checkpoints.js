@@ -64,6 +64,18 @@ function readFileBuffer(file) {
   }
 }
 
+function statFileMeta(file) {
+  let st;
+  try {
+    st = fs.statSync(file);
+  } catch {
+    return { existed: false, skipped: false, size: 0, mtimeMs: 0 };
+  }
+  if (!st.isFile()) return { existed: false, skipped: true, size: 0, mtimeMs: 0 };
+  if (st.size > MAX_FILE_BYTES) return { existed: true, skipped: true, size: st.size, mtimeMs: st.mtimeMs };
+  return { existed: true, skipped: false, size: st.size, mtimeMs: st.mtimeMs };
+}
+
 function readGitBlob(cwd, rel) {
   return new Promise((resolve) => {
     let child;
@@ -240,7 +252,10 @@ class CheckpointStore {
     const beforeHash = {};
     const dirtyBefore = {};
     const untrackedBefore = [];
+    const treeBefore = {};
+    const noted = {};
     let truncated = false;
+    let hasOverLimit = false;
 
     if (isGit) {
       const entries = await this.gitStatus(root);
@@ -262,29 +277,24 @@ class CheckpointStore {
           if (capturedCount < MAX_BEFORE_FILES) {
             blob = this.writeBlob(cpDirPath, info.buf);
             capturedCount++;
+          } else {
+            hasOverLimit = true;
           }
           beforeHash[e.path] = hash;
           dirtyBefore[e.path] = { existed: true, hash, blob, overLimit: !blob };
         }
       }
     } else {
+      // sem git, lista só metadados baratos; blobs são copiados sob demanda em noteFile
       const scan = scanPlainFiles(root);
       truncated = scan.truncated;
-      let usedBytes = 0;
       for (const f of scan.files) {
-        const info = readFileBuffer(f.full);
+        const info = statFileMeta(f.full);
         if (info.skipped || !info.existed) {
-          dirtyBefore[f.rel] = { existed: info.existed, skipped: true };
+          treeBefore[f.rel] = { existed: info.existed, skipped: true };
           continue;
         }
-        const hash = sha256(info.buf);
-        let blob = null;
-        if (usedBytes + info.buf.length <= NON_GIT_BUDGET_BYTES) {
-          blob = this.writeBlob(cpDirPath, info.buf);
-          usedBytes += info.buf.length;
-        }
-        beforeHash[f.rel] = hash;
-        dirtyBefore[f.rel] = { existed: true, hash, blob, size: info.size, mtimeMs: info.mtimeMs };
+        treeBefore[f.rel] = { existed: true, size: info.size, mtimeMs: info.mtimeMs };
       }
     }
 
@@ -299,12 +309,88 @@ class CheckpointStore {
       beforeHash,
       dirtyBefore,
       untrackedBefore,
+      treeBefore,
+      noted,
       changes: [],
     };
-    this.pending.set(id, { ...record, dir: cpDirPath });
+    this.pending.set(id, { ...record, dir: cpDirPath, usedBytes: 0, hasOverLimit });
     writeAtomicJson(path.join(cpDirPath, 'meta.json'), record);
     // a poda fica só no finalize: o checkpoint novo é sempre o mais recente e não seria podado aqui
     return { id, cwd: root, isGit, created, meta: record.meta };
+  }
+
+  noteFile(checkpointId, cwd, absPath) {
+    if (!checkpointId || !absPath) return false;
+    const pend = this.pending.get(checkpointId);
+    if (!pend || pend.finalized) return false;
+    // no modo git, HEAD e dirtyBefore do capture já cobrem o "antes";
+    // só salva sob demanda se algum arquivo pré-existente estourou MAX_BEFORE_FILES (ex.: >40 não rastreados)
+    if (pend.isGit && !pend.hasOverLimit) return false;
+
+    const pendRoot = path.resolve(String(pend.cwd));
+    const root = cwd ? path.resolve(String(cwd)) : pendRoot;
+    const normRoot = canonicalCwd(root).replace(/[\\/]+$/, '').toLowerCase();
+    const normPend = canonicalCwd(pendRoot).replace(/[\\/]+$/, '').toLowerCase();
+    if (normRoot !== normPend) return false;
+
+    const full = path.resolve(root, String(absPath));
+    const rel = path.relative(root, full).replace(/\\/g, '/');
+    if (!isInsideRoot(root, rel)) return false;
+
+    // bloqueia escape por symlink apontando para fora do cwd
+    const canonRoot = canonicalCwd(root);
+    try {
+      const realFull = fs.realpathSync.native(full);
+      const realRel = path.relative(canonRoot, realFull).replace(/\\/g, '/');
+      if (!isInsideRoot(canonRoot, realRel)) return false;
+    } catch {
+      // arquivo ainda não existe: a checagem léxica em isInsideRoot já bastou
+    }
+
+    if (pend.isGit) {
+      const prev = pend.dirtyBefore && pend.dirtyBefore[rel];
+      if (!prev || !prev.overLimit || prev.blob || prev.skipped || !prev.existed) return false;
+      const info = readFileBuffer(full);
+      if (info.skipped || !info.existed) return false;
+      prev.blob = this.writeBlob(pend.dir, info.buf);
+      prev.hash = sha256(info.buf);
+      prev.overLimit = false;
+      return true;
+    }
+
+    if (!pend.noted) pend.noted = {};
+    if (Object.prototype.hasOwnProperty.call(pend.noted, rel)) return false;
+
+    const info = readFileBuffer(full);
+    if (info.skipped) {
+      // ignora diretórios ou entradas que não são arquivo regular
+      if (!info.existed) return false;
+      pend.noted[rel] = { existed: true, skipped: true };
+      return true;
+    }
+    if (!info.existed) {
+      const existedAtCapture =
+        pend.treeBefore &&
+        Object.prototype.hasOwnProperty.call(pend.treeBefore, rel) &&
+        pend.treeBefore[rel] &&
+        pend.treeBefore[rel].existed;
+      if (existedAtCapture) {
+        // existia no capture mas sumiu antes do noteFile: registra sem blob para não apagar no undo
+        pend.noted[rel] = { existed: true, hash: null, blob: null };
+      } else {
+        pend.noted[rel] = { existed: false, hash: null, blob: null };
+      }
+      return true;
+    }
+
+    const hash = sha256(info.buf);
+    let blob = null;
+    if ((pend.usedBytes || 0) + info.buf.length <= NON_GIT_BUDGET_BYTES) {
+      blob = this.writeBlob(pend.dir, info.buf);
+      pend.usedBytes = (pend.usedBytes || 0) + info.buf.length;
+    }
+    pend.noted[rel] = { existed: true, hash, blob, size: info.size, mtimeMs: info.mtimeMs };
+    return true;
   }
 
   discardPending(id, cwd) {
@@ -395,32 +481,75 @@ class CheckpointStore {
       } else {
         const afterScan = scanPlainFiles(root);
         const afterSet = new Set(afterScan.files.map((f) => f.rel));
-        const allPaths = new Set([...Object.keys(rec.dirtyBefore || {}), ...afterSet]);
+        const notedMap = rec.noted || {};
+        const treeBefore = rec.treeBefore || {};
+        const legacyBefore = rec.dirtyBefore || {};
+        const allPaths = new Set([
+          ...Object.keys(treeBefore),
+          ...Object.keys(notedMap),
+          ...Object.keys(legacyBefore),
+          ...afterSet,
+        ]);
 
         for (const rel of allPaths) {
           if (!isInsideRoot(root, rel)) continue;
           const abs = path.join(root, rel);
-          const nowInfo = readFileBuffer(abs);
-          if (nowInfo.skipped) continue;
-          const nowHash = nowInfo.existed ? sha256(nowInfo.buf) : null;
-          const before = rec.dirtyBefore && rec.dirtyBefore[rel];
 
-          if (!before) {
-            if (!nowInfo.existed) continue;
-            if (rec.truncated && nowInfo.mtimeMs < rec.created - 1000) continue;
+          // 1) arquivo registrado sob demanda via noteFile
+          if (Object.prototype.hasOwnProperty.call(notedMap, rel)) {
+            const before = notedMap[rel];
+            if (before.skipped) continue;
+            const nowInfo = readFileBuffer(abs);
+            if (nowInfo.skipped && !nowInfo.existed) continue;
+            const nowHash = nowInfo.existed && !nowInfo.skipped ? sha256(nowInfo.buf) : null;
+            if (!nowInfo.skipped && before.existed === nowInfo.existed && before.hash === nowHash) continue;
+            if (before.blob) keepBlobs.add(before.blob);
+            changes.push({
+              path: rel,
+              existed: !!before.existed,
+              blob: before.blob || null,
+              action: !nowInfo.existed ? 'deleted' : before.existed ? 'modified' : 'created',
+            });
+            continue;
+          }
+
+          // 2) compatibilidade com checkpoint pendente no formato antigo (dirtyBefore)
+          if (Object.prototype.hasOwnProperty.call(legacyBefore, rel)) {
+            const before = legacyBefore[rel];
+            if (before.skipped) continue;
+            const nowInfo = readFileBuffer(abs);
+            if (nowInfo.skipped) continue;
+            const nowHash = nowInfo.existed ? sha256(nowInfo.buf) : null;
+            if (before.existed === nowInfo.existed && before.hash === nowHash) continue;
+            if (before.blob) keepBlobs.add(before.blob);
+            changes.push({
+              path: rel,
+              existed: !!before.existed,
+              blob: before.blob || null,
+              action: !nowInfo.existed ? 'deleted' : before.existed ? 'modified' : 'created',
+            });
+            continue;
+          }
+
+          // 3) detecção barata por mtime e tamanho para arquivos sem noteFile
+          const beforeMeta = Object.prototype.hasOwnProperty.call(treeBefore, rel) ? treeBefore[rel] : null;
+          const nowMeta = statFileMeta(abs);
+
+          if (!beforeMeta) {
+            if (!nowMeta.existed || nowMeta.skipped) continue;
+            if (rec.truncated && nowMeta.mtimeMs < rec.created - 1000) continue;
             changes.push({ path: rel, existed: false, blob: null, action: 'created' });
             continue;
           }
-          if (before.skipped) continue;
-          if (before.existed === nowInfo.existed && before.hash === nowHash) continue;
-          if (before.existed && !before.blob) continue;
-          if (before.blob) keepBlobs.add(before.blob);
-          changes.push({
-            path: rel,
-            existed: !!before.existed,
-            blob: before.blob || null,
-            action: !nowInfo.existed ? 'deleted' : before.existed ? 'modified' : 'created',
-          });
+          if (beforeMeta.skipped) continue;
+          if (!nowMeta.existed) {
+            if (nowMeta.skipped) continue;
+            changes.push({ path: rel, existed: true, blob: null, action: 'deleted' });
+            continue;
+          }
+          if (nowMeta.size === beforeMeta.size && nowMeta.mtimeMs === beforeMeta.mtimeMs) continue;
+          // alterado sem "antes" registrado: aparece nas mudanças, mas sem blob para restaurar
+          changes.push({ path: rel, existed: true, blob: null, action: 'modified' });
         }
       }
 

@@ -31,6 +31,8 @@ test('CheckpointStore sem git: capture, finalize e undo', async () => {
     const store = new CheckpointStore(storage);
     const cp = await store.capture(workDir, { label: 'sem-git' });
     assert.equal(cp.isGit, false);
+    // sem git o "antes" é guardado sob demanda: a extensão chama noteFile antes de cada edição da IA
+    [existing, toDelete, created].forEach((f) => store.noteFile(cp.id, workDir, f));
 
     fs.writeFileSync(existing, 'conteudo editado\n');
     fs.mkdirSync(path.dirname(created), { recursive: true });

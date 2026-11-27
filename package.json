@@ -572,6 +572,11 @@
           "maximum": 95,
           "description": "Uso mínimo do contexto (em %) para a compactação automática acontecer."
         },
+        "apotheosys.gemini.probeOnUpdate": {
+          "type": "boolean",
+          "default": true,
+          "description": "Quando o agy (Antigravity CLI) muda de versão, confere com duas chamadas curtas no modelo flash se o modo plan do Gemini continua só lendo e se o modo edit grava no projeto. Avisa se algo mudou."
+        },
         "apotheosys.compact.failoverTurns": {
           "type": "number",
           "default": 10,
