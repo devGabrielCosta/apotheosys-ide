@@ -48,3 +48,16 @@ test('previsão: amostras com menos de 1 minuto de intervalo não se acumulam', 
   for (let i = 0; i < 50; i++) f.sample('k', 0.3, null, t0 + i * 1000);
   assert.equal(f.series.get('k').points.length, 1);
 });
+
+test('previsão sobrevive a reiniciar: dump e restauração, descartando amostras velhas', () => {
+  const t0 = Date.UTC(2026, 10, 27, 12, 0);
+  const f = new QuotaForecast();
+  f.sample('k', 0.2, null, t0);
+  f.sample('k', 0.4, null, t0 + 20 * MIN);
+  const saved = JSON.parse(JSON.stringify(f.dump()));
+  const back = new QuotaForecast(saved, t0 + 25 * MIN);
+  assert.ok(back.forecast('k', t0 + 25 * MIN).endsAt);
+  const old = new QuotaForecast(saved, t0 + 5 * 60 * MIN);
+  assert.equal(old.series.size, 0);
+  assert.equal(new QuotaForecast({ lixo: 1, k: { points: 'x' } }).series.size, 0);
+});

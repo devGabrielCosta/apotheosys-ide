@@ -8,8 +8,21 @@ const MIN_SPAN_MS = 10 * 60 * 1000;
 const MIN_RISE = 0.03;
 
 class QuotaForecast {
-  constructor() {
+  // saved: o que dump() devolveu antes (a IDE reiniciou); amostras velhas demais são descartadas
+  constructor(saved, now) {
     this.series = new Map();
+    const t = now || Date.now();
+    if (saved && typeof saved === 'object') {
+      for (const [key, s] of Object.entries(saved)) {
+        if (!s || !Array.isArray(s.points)) continue;
+        const points = s.points.filter((p) => p && Number.isFinite(p.t) && Number.isFinite(p.u) && t - p.t <= KEEP_MS && p.t <= t);
+        if (points.length) this.series.set(key, { resetsAt: s.resetsAt || null, points });
+      }
+    }
+  }
+
+  dump() {
+    return Object.fromEntries(this.series);
   }
 
   // util de 0 a 1; resetsAt em segundos (pode faltar)

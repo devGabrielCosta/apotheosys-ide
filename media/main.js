@@ -3522,6 +3522,8 @@
           : m.running
           ? []
           : [['Reiniciar', { type: 'restart' }]];
+        // junta versões, cotas e o fim do log num arquivo para mandar a quem for ajudar
+        if (!m.login) actions.push(['Gerar diagnóstico', { type: 'diagnostics' }]);
         setBanner(m.message, 'error', actions);
         break;
       }

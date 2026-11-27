@@ -229,7 +229,9 @@ class UnifiedEngine {
     const weights = this.opts.weights || {};
     const score = (id) => {
       const w = Number(weights[id]);
-      return (w > 0 ? w : 1) * headroom(this.opts.statusOf ? this.opts.statusOf(id) : null) + (PREF_BONUS[pref.indexOf(id)] || 0);
+      // fator aprendido: IA que vem resolvendo esta tier sem erro nem desfazer pesa mais
+      const learned = this.opts.learnedFactor ? Number(this.opts.learnedFactor(tier, id)) || 1 : 1;
+      return (w > 0 ? w : 1) * learned * headroom(this.opts.statusOf ? this.opts.statusOf(id) : null) + (PREF_BONUS[pref.indexOf(id)] || 0);
     };
     return pref.filter((id) => avail.includes(id)).sort((a, b) => score(b) - score(a) || pref.indexOf(a) - pref.indexOf(b));
   }

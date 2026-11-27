@@ -33,6 +33,7 @@ const { checkAgyOnUpdate } = require('./agy-probe');
 const { InflightStore, resumePrompt } = require('./inflight');
 const { buildDiagnostics } = require('./diagnostics');
 const { QuotaForecast, forecastText } = require('./quota-forecast');
+const { RouterStats } = require('./router-learning');
 const proc = require('./lib/proc');
 
 let VaultCtor = null;
@@ -501,7 +502,8 @@ class ApotheosysProvider {
 
   initShared(context) {
     this.output = withLogTail(vscode.window.createOutputChannel('Apotheosys'));
-    this.quotaForecast = new QuotaForecast();
+    this.quotaForecast = new QuotaForecast(context.globalState.get('apotheosys.quotaForecast'));
+    this.routerStats = new RouterStats(context.globalState.get('apotheosys.routerStats'));
     this.providers = {};
     this.detecting = null;
     this.loginPolls = {};
@@ -1298,6 +1300,7 @@ class ApotheosysProvider {
     }
     if (this.session && (msg.type === 'update' || msg.type === 'turnEnd' || msg.type === 'note')) this.store.record(this.session, msg);
     if (msg.type === 'turnEnd' && this.session) this.checkSpendAlert();
+    if (msg.type === 'turnEnd') this.learnFromTurn(msg);
     this.chatWebviews().forEach((wv) => wv.postMessage(msg));
     if (msg.type === 'busy' || msg.type === 'turnEnd' || msg.type === 'queue') this.syncWorkingGuard();
     if (this.bgHidden && msg.type === 'busy' && !msg.busy) setTimeout(() => this.dockHost().backgroundDone(this), 800);
@@ -1465,6 +1468,7 @@ class ApotheosysProvider {
           if (!this.quotaForecast) return '';
           const k = `${key}:${w.key}`;
           this.quotaForecast.sample(k, w.utilization, w.resetsAt);
+          this.saveForecastSoon();
           return forecastText(this.quotaForecast.forecast(k));
         };
         if (five) out.push({ label: label ? `${label} · 5h` : 'Janela de 5h', utilization: five.utilization, exhausted: st.exhausted, until: untilText(st.until), forecast: st.exhausted ? '' : fc(five) });
@@ -2012,6 +2016,52 @@ class ApotheosysProvider {
     });
   }
 
+  // amostras da previsão de cota sobrevivem a reiniciar a IDE (grava no máximo a cada 60 s)
+  saveForecastSoon() {
+    const root = this.parent || this;
+    if (root.forecastSaveTimer || !root.context) return;
+    root.forecastSaveTimer = setTimeout(() => {
+      root.forecastSaveTimer = null;
+      try {
+        root.context.globalState.update('apotheosys.quotaForecast', root.quotaForecast.dump());
+      } catch {}
+    }, 60000);
+    if (root.forecastSaveTimer.unref) root.forecastSaveTimer.unref();
+  }
+
+  // Roteador que aprende (modo unificado): turno que terminou sem erro conta como acerto da IA
+  // naquela tier; erro ou o usuário desfazer o turno conta como falha (ver router-learning.js).
+  learnFromTurn(msg) {
+    const route = this.turnRoute;
+    this.turnRoute = null;
+    const root = this.parent || this;
+    if (!route || !root.routerStats || msg.stopReason === 'cancelled') return;
+    const ok = msg.stopReason !== 'error' && msg.stopReason !== 'refusal';
+    root.routerStats.record(route.tier, route.engine, ok);
+    if (msg.checkpoint && msg.checkpoint.id) {
+      if (!root.routeByCheckpoint) root.routeByCheckpoint = new Map();
+      root.routeByCheckpoint.set(msg.checkpoint.id, route);
+      if (root.routeByCheckpoint.size > 30) root.routeByCheckpoint.delete(root.routeByCheckpoint.keys().next().value);
+    }
+    this.saveRouterStats();
+  }
+
+  learnFromUndo(checkpointId) {
+    const root = this.parent || this;
+    const route = root.routeByCheckpoint && root.routeByCheckpoint.get(checkpointId);
+    if (!route || !root.routerStats) return;
+    root.routeByCheckpoint.delete(checkpointId);
+    root.routerStats.record(route.tier, route.engine, false);
+    this.saveRouterStats();
+  }
+
+  saveRouterStats() {
+    const root = this.parent || this;
+    try {
+      if (root.context) root.context.globalState.update('apotheosys.routerStats', root.routerStats.dump());
+    } catch {}
+  }
+
   scheduleAgyProbe() {
     if (this.parent || config().get('gemini.probeOnUpdate', true) === false) return;
     const t = setTimeout(async () => {
@@ -2543,6 +2593,7 @@ class ApotheosysProvider {
         }
         try {
           const r = await this.checkpoints.undo(id, workspaceCwd());
+          if (r.ok) this.learnFromUndo(id);
           const parts = [];
           if (r.restored && r.restored.length) parts.push(`${r.restored.length} restaurado(s)`);
           if (r.removed && r.removed.length) parts.push(`${r.removed.length} removido(s)`);
@@ -2629,6 +2680,8 @@ class ApotheosysProvider {
       case 'newChat':
         await this.newChat();
         break;
+      case 'diagnostics':
+        return vscode.commands.executeCommand('apotheosys.diagnostics');
       case 'restart':
         await this.restart();
         break;
@@ -3164,6 +3217,10 @@ class ApotheosysProvider {
         allowedTools: (id) => (id === 'claude' ? [...bridgeIdsFor('claude').map((b) => `mcp__${b}__ask_${b}`), ...apoTools, ...ideTools, ...browserTools, ...customMcps.map((s) => `mcp__${s.name}`)] : undefined),
         available: () => this.unifiedMembers(),
         statusOf: (id) => this.quota(QUOTA_OF[id]),
+        learnedFactor: (tier, id) => {
+          const st = (this.parent || this).routerStats;
+          return st ? st.factor(tier, id) : 1;
+        },
         weights: { claude: c.get('unified.weightClaude', 1), codex: c.get('unified.weightGpt', 1), agy: c.get('unified.weightGemini', 1) },
         balance: c.get('unified.balance', true) !== false,
         onLimit: (id, quotaKey) => this.forceExhausted(quotaKey, 'deu erro de limite', this.quota(quotaKey).until || null),
@@ -3350,6 +3407,7 @@ class ApotheosysProvider {
     }
     if (u.sessionUpdate === 'engine_selected') {
       this.turnEngine = u.engine;
+      if (u.tier) this.turnRoute = { tier: u.tier, engine: u.engine };
       if (u.failoverFrom) this.unifiedFailover = true;
       if (u.failoverFrom)
         this.post({ type: 'note', text: `${ENGINE_NAME[u.failoverFrom]} ${u.failoverReason === 'limite de uso' ? 'atingiu o limite' : 'falhou'}; ${u.name} seguiu daqui, com o mesmo contexto.` });
@@ -4691,7 +4749,7 @@ class ApotheosysProvider {
             this.autonomy = prevAutonomy;
             await this.context.globalState.update('autonomy', prevAutonomy);
             this.postSession();
-            vscode.window.showErrorMessage(`Apotheosys: ${e.message}`);
+            vscode.window.showErrorMessage(`Apotheosys: ${e.message}`, 'Gerar diagnóstico').then((pick) => pick && vscode.commands.executeCommand('apotheosys.diagnostics'));
             return;
           }
           if (crossedPlan) this.pendingAccessRestart = true;
