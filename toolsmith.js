@@ -63,6 +63,9 @@ class ToolStore {
   list(cwd) {
     const out = [];
     const seen = new Set();
+    // uma leitura de approvals.json por listagem, não uma por ferramenta. O hash do código é
+    // sempre recalculado do conteúdo atual: é ele que libera a execução, então não vai para cache.
+    const approved = this.approvals.read();
     for (const scope of ['project', 'global']) {
       if (scope === 'project' && !cwd) continue;
       for (const t of this.readManifest(scope, cwd)) {
@@ -76,7 +79,7 @@ class ToolStore {
           continue;
         }
         const hash = sha(code);
-        out.push({ ...t, scope, file, hash, approved: this.approvals.has(hash) });
+        out.push({ ...t, scope, file, hash, approved: !!approved[hash] });
       }
     }
     return out;

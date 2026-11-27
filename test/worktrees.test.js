@@ -173,3 +173,25 @@ test('WorktreeManager: apply() com conflito falha sem corromper repo principal n
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test('WorktreeManager: cleanupAll no fechamento preserva worktree com trabalho e remove o limpo', async () => {
+  const repoDir = makeTempDir('apo-wt-repo-');
+  const wtBase = makeTempDir('apo-wt-base-');
+  try {
+    await initRepo(repoDir);
+    const mgr = new WorktreeManager(repoDir, { baseDir: wtBase });
+    const sujo = await mgr.create('sujo');
+    const limpo = await mgr.create('limpo');
+    assert.equal(sujo.ok, true);
+    assert.equal(limpo.ok, true);
+    const sujoDir = (sujo.worktree || sujo).dir;
+    fs.writeFileSync(path.join(sujoDir, 'app.txt'), 'trabalho não aplicado\n');
+    const res = await mgr.cleanupAll();
+    assert.equal(fs.existsSync(sujoDir), true);
+    assert.ok(res.kept.some((k) => /alterações/.test(k.reason)));
+    assert.equal(res.removed.length, 1);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(wtBase, { recursive: true, force: true });
+  }
+});

@@ -244,22 +244,168 @@ class WorktreeManager {
     return { ok: true, id: branch || id };
   }
 
-  async cleanupAll() {
-    const ids = new Set(this.managed.keys());
-    if (await this.ensureGit()) {
-      const r = await proc.run('git', ['worktree', 'list', '--porcelain'], { cwd: this.cwd, timeoutMs: 5000 });
-      if (r.code === 0) {
-        for (const w of parseWorktreePorcelain(r.out)) {
-          if (w.branch && w.branch.startsWith(BRANCH_PREFIX)) ids.add(w.branch);
-        }
+  // Varredura de ativação: um crash do VS Code deixa worktrees e branches apo-wt-* para trás
+  // (a limpeza normal só roda no dispose). Remove só o que é comprovadamente nosso, antigo e
+  // sem trabalho a perder; o resto fica e vai para o relatório (kept).
+  // - worktree registrado neste repo, dentro de baseDir: só sai se estiver limpo e a branch não
+  //   tiver commits fora do HEAD atual (git worktree remove sem --force e git branch -d);
+  // - branch apo-wt-* sem worktree: git branch -d, que o próprio git recusa se houver commits não mesclados;
+  // - pasta em baseDir cujo registro sumiu de um repo que existe: apagada se parada há mais de orphanAgeMs.
+  async sweepOrphans(opts) {
+    const o = opts || {};
+    const minAgeMs = Number.isFinite(o.minAgeMs) ? o.minAgeMs : 12 * 3600 * 1000;
+    const orphanAgeMs = Number.isFinite(o.orphanAgeMs) ? o.orphanAgeMs : 24 * 3600 * 1000;
+    const report = { pruned: false, removed: [], branchesDeleted: [], orphanDirsRemoved: [], kept: [] };
+    if (!(await this.ensureGit())) return report;
+    const now = Date.now();
+    // realpath: no Windows o tmpdir pode vir em nome curto (MATHE~1) e o git devolve o longo
+    const real = (p) => {
+      try {
+        return fs.realpathSync.native(p);
+      } catch {
+        return path.resolve(p);
+      }
+    };
+    const base = real(this.baseDir);
+    const insideBase = (d) => {
+      const rel = path.relative(base, real(d));
+      return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+    };
+    const listAll = async () => {
+      const lr = await proc.run('git', ['worktree', 'list', '--porcelain'], { cwd: this.cwd, timeoutMs: 5000 });
+      return lr.code === 0 ? parseWorktreePorcelain(lr.out) : [];
+    };
+    let registered = await listAll();
+    // prune só quando um worktree nosso perdeu a pasta (o tmp foi limpo): ele também esqueceria
+    // worktrees do usuário em discos desconectados, então não roda à toa
+    if (registered.some((w) => w.branch && w.branch.startsWith(BRANCH_PREFIX) && insideBase(w.dir) && !fs.existsSync(w.dir))) {
+      await proc.run('git', ['worktree', 'prune'], { cwd: this.cwd, timeoutMs: 5000 });
+      report.pruned = true;
+      registered = await listAll();
+    }
+    const liveBranches = new Set();
+    const registeredDirs = new Set(registered.map((w) => real(w.dir).toLowerCase()));
+
+    for (const w of registered) {
+      if (!w.branch || !w.branch.startsWith(BRANCH_PREFIX)) continue;
+      liveBranches.add(w.branch);
+      if (this.managed.has(w.branch)) continue;
+      const keep = (reason) => report.kept.push({ id: w.branch, dir: w.dir, reason });
+      if (!insideBase(w.dir)) {
+        keep('fora da pasta de worktrees do Apotheosys');
+        continue;
+      }
+      let born = 0;
+      try {
+        born = fs.statSync(path.join(w.dir, '.git')).mtimeMs;
+      } catch {
+        keep('sem o arquivo .git do worktree');
+        continue;
+      }
+      if (now - born < minAgeMs) {
+        keep('criado há pouco (pode estar em uso por outra janela)');
+        continue;
+      }
+      const st = await proc.run('git', ['status', '--porcelain'], { cwd: w.dir, timeoutMs: 5000 });
+      if (st.code !== 0) {
+        keep('não consegui ler o status');
+        continue;
+      }
+      if (st.out.trim()) {
+        keep('tem alterações não salvas em commit');
+        continue;
+      }
+      const ahead = await proc.run('git', ['rev-list', '--count', `HEAD..${w.branch}`], { cwd: this.cwd, timeoutMs: 5000 });
+      if (ahead.code !== 0 || ahead.out.trim() !== '0') {
+        keep('a branch tem commits não mesclados');
+        continue;
+      }
+      const rm = await proc.run('git', ['worktree', 'remove', w.dir], { cwd: this.cwd, timeoutMs: 10000 });
+      if (rm.code !== 0) {
+        keep(`git worktree remove recusou: ${(rm.err || rm.out || '').trim().slice(0, 200)}`);
+        continue;
+      }
+      report.removed.push(w.branch);
+      liveBranches.delete(w.branch);
+      const br = await proc.run('git', ['branch', '-d', w.branch], { cwd: this.cwd, timeoutMs: 5000 });
+      if (br.code === 0) report.branchesDeleted.push(w.branch);
+      else report.kept.push({ id: w.branch, reason: 'branch mantida: git branch -d recusou' });
+    }
+
+    const refs = await proc.run('git', ['for-each-ref', '--format=%(refname:short)', `refs/heads/${BRANCH_PREFIX}*`], { cwd: this.cwd, timeoutMs: 5000 });
+    if (refs.code === 0) {
+      for (const b of refs.out.split(/\r?\n/).map((x) => x.trim()).filter(Boolean)) {
+        if (!b.startsWith(BRANCH_PREFIX) || liveBranches.has(b) || this.managed.has(b) || report.branchesDeleted.includes(b)) continue;
+        // -d (nunca -D): o git só apaga se não houver commits fora do HEAD ou do upstream
+        const br = await proc.run('git', ['branch', '-d', b], { cwd: this.cwd, timeoutMs: 5000 });
+        if (br.code === 0) report.branchesDeleted.push(b);
+        else report.kept.push({ id: b, reason: 'branch sem worktree com commits não mesclados' });
       }
     }
+
+    let names = [];
+    try {
+      names = fs.readdirSync(base, { withFileTypes: true }).filter((d) => d.isDirectory() && /^apo-wt-[a-z0-9-]+$/.test(d.name)).map((d) => d.name);
+    } catch {}
+    for (const n of names) {
+      const dir = path.join(base, n);
+      if (registeredDirs.has(real(dir).toLowerCase())) continue;
+      let gitdir = '';
+      try {
+        const m = fs.readFileSync(path.join(dir, '.git'), 'utf8').match(/^gitdir:\s*(.+)\s*$/m);
+        gitdir = m ? path.resolve(dir, m[1].trim()) : '';
+      } catch {}
+      // sem o ponteiro .git não dá para provar de onde veio: fica
+      if (!gitdir || !/[\\/]worktrees[\\/][^\\/]+$/.test(gitdir)) continue;
+      // registro ainda existe (outro repo, outra janela): não é órfão
+      if (fs.existsSync(gitdir)) continue;
+      // repo inacessível (disco desmontado, pasta movida): não dá para afirmar que é órfão
+      const repoGit = path.dirname(path.dirname(gitdir));
+      if (!fs.existsSync(repoGit)) {
+        report.kept.push({ id: n, dir, reason: 'repositório de origem inacessível' });
+        continue;
+      }
+      let mtime = now;
+      try {
+        mtime = fs.statSync(dir).mtimeMs;
+      } catch {}
+      if (now - mtime < orphanAgeMs) continue;
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+        report.orphanDirsRemoved.push(n);
+      } catch (e) {
+        report.kept.push({ id: n, dir, reason: `não consegui apagar: ${e.message}` });
+      }
+    }
+    return report;
+  }
+
+  // Fechamento da janela: descarta só os worktrees criados por ESTA instância e só se não houver
+  // trabalho a perder (sem alteração pendente e sem commit fora do HEAD). Os de outra janela na
+  // mesma pasta e os que têm trabalho ficam; a varredura da próxima ativação decide depois.
+  async cleanupAll() {
     const removed = [];
-    for (const id of ids) {
+    const kept = [];
+    if (!(await this.ensureGit())) return { ok: true, removed, kept };
+    for (const [id, wt] of [...this.managed.entries()]) {
+      const dir = wt && wt.dir;
+      if (dir && fs.existsSync(dir)) {
+        const st = await proc.run('git', ['status', '--porcelain'], { cwd: dir, timeoutMs: 5000 });
+        if (st.code !== 0 || st.out.trim()) {
+          kept.push({ id, reason: st.code !== 0 ? 'não consegui ler o status' : 'tem alterações não salvas em commit' });
+          continue;
+        }
+      }
+      const branch = (wt && wt.branch) || id;
+      const ahead = await proc.run('git', ['rev-list', '--count', `HEAD..${branch}`], { cwd: this.cwd, timeoutMs: 5000 });
+      if (ahead.code === 0 && ahead.out.trim() !== '0') {
+        kept.push({ id, reason: 'a branch tem commits não mesclados' });
+        continue;
+      }
       const res = await this.discard(id);
       if (res.ok) removed.push(id);
     }
-    return { ok: true, removed };
+    return { ok: true, removed, kept };
   }
 }
 

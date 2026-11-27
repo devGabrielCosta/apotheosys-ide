@@ -167,6 +167,7 @@ function registerInlineEdit(context, provider) {
       return;
     }
 
+    const versionAtProposal = resolved.doc.version;
     const originalFull = resolved.doc.getText();
     const startOffset = resolved.doc.offsetAt(target.range.start);
     const endOffset = resolved.doc.offsetAt(target.range.end);
@@ -192,7 +193,10 @@ function registerInlineEdit(context, provider) {
       'Cancelar'
     );
 
-    if (choice === 'Aplicar alteração') {
+    if (choice === 'Aplicar alteração' && resolved.doc.version !== versionAtProposal) {
+      // o arquivo mudou enquanto a proposta era revisada: o intervalo antigo apontaria para o lugar errado
+      vscode.window.showWarningMessage(`${baseName} mudou desde a proposta; não apliquei para não sobrescrever o lugar errado. Rode a edição inline de novo.`);
+    } else if (choice === 'Aplicar alteração') {
       const edit = new vscode.WorkspaceEdit();
       edit.replace(resolved.doc.uri, target.range, proposal.codigo);
       const ok = await vscode.workspace.applyEdit(edit);

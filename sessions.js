@@ -20,8 +20,15 @@ function metaOf(s) {
 
 function atomicWrite(file, data) {
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, file);
+  try {
+    fs.writeFileSync(tmp, data);
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {}
+    throw e;
+  }
 }
 
 class SessionStore {
@@ -29,6 +36,24 @@ class SessionStore {
     this.dir = dir;
     this.index = null;
     fs.mkdirSync(dir, { recursive: true });
+    this.cleanOrphanTmp();
+  }
+
+  // atomicWrite deixa um .tmp se o processo morrer entre a escrita e o rename
+  cleanOrphanTmp() {
+    const cutoff = Date.now() - 3600 * 1000;
+    let names = [];
+    try {
+      names = fs.readdirSync(this.dir).filter((n) => n.endsWith('.tmp'));
+    } catch {
+      return;
+    }
+    for (const n of names) {
+      const f = path.join(this.dir, n);
+      try {
+        if (fs.statSync(f).mtimeMs < cutoff) fs.unlinkSync(f);
+      } catch {}
+    }
   }
 
   file(id) {
@@ -86,12 +111,19 @@ class SessionStore {
       if (e.type === 'update' && Array.isArray(e.update.content)) e.update = { ...e.update, content: undefined };
     });
     json = JSON.stringify(s);
-    while (json.length > MAX_EVENTS_BYTES) {
-      const i = s.events.findIndex((e) => e.type === 'update' && !/^agent_message_chunk$/.test(e.update.sessionUpdate));
-      const j = i >= 0 ? i : s.events.findIndex((e) => e.type === 'update');
-      if (j < 0) break;
-      s.events.splice(j, Math.max(1, Math.ceil(s.events.length / 20)));
+    // Estima o tamanho subtraindo o que sai, em vez de re-serializar a sessão inteira a cada
+    // fatia (antes era O(n²) em MB e travava o host de extensão em conversas longas).
+    for (let round = 0; round < 5 && json.length > MAX_EVENTS_BYTES; round++) {
+      let size = json.length;
+      while (size > MAX_EVENTS_BYTES) {
+        const i = s.events.findIndex((e) => e.type === 'update' && !/^agent_message_chunk$/.test(e.update.sessionUpdate));
+        const j = i >= 0 ? i : s.events.findIndex((e) => e.type === 'update');
+        if (j < 0) break;
+        const removed = s.events.splice(j, Math.max(1, Math.ceil(s.events.length / 20)));
+        removed.forEach((e) => (size -= JSON.stringify(e).length + 1));
+      }
       json = JSON.stringify(s);
+      if (!s.events.some((e) => e.type === 'update')) break;
     }
     if (json.length > MAX_EVENTS_BYTES && Array.isArray(s.transcript)) {
       s.transcript = s.transcript.slice(-20);
@@ -100,9 +132,21 @@ class SessionStore {
     return json;
   }
 
+  // impressão barata do que muda numa sessão; saveSession é chamado de muitos pontos
+  // (fim de turno, troca de engine, abrir histórico...) e regravar MBs sem mudança é desperdício
+  fingerprint(s) {
+    const tr = Array.isArray(s.transcript) ? s.transcript : [];
+    const lastTr = tr.length ? String((tr[tr.length - 1] && tr[tr.length - 1].text) || '').length : 0;
+    return [s.updated, s.events.length, s.title, s.orchestrator, s.orchestratorName, tr.length, lastTr, JSON.stringify(s.engines || {})].join('|');
+  }
+
   save(s) {
-    if (!s || !s.events.some((e) => e.type === 'user')) return;
+    if (!s || !Array.isArray(s.events) || !s.events.some((e) => e.type === 'user')) return;
+    const fp = this.fingerprint(s);
+    if (!this.savedPrints) this.savedPrints = new Map();
+    if (this.savedPrints.get(s.id) === fp && fs.existsSync(this.file(s.id))) return;
     atomicWrite(this.file(s.id), this.shrink(s));
+    this.savedPrints.set(s.id, this.fingerprint(s));
     const idx = this.loadIndex();
     idx[s.id] = metaOf(s);
     this.writeIndex();
@@ -143,20 +187,29 @@ class SessionStore {
     } catch {
       idx = null;
     }
+    if (!idx || typeof idx !== 'object' || Array.isArray(idx)) idx = {};
     const files = this.sessionFiles();
     const ids = new Set(files.map((n) => n.slice(0, -5)));
-    if (!idx || typeof idx !== 'object' || Object.keys(idx).length !== ids.size || ![...ids].every((id) => idx[id])) {
-      idx = {};
-      for (const n of files) {
-        try {
-          const s = JSON.parse(fs.readFileSync(path.join(this.dir, n), 'utf8'));
-          if (s && s.id) idx[s.id] = metaOf(s);
-        } catch {}
+    // Só reprocessa o que diverge: entradas de arquivos que sumiram saem, e só os arquivos sem
+    // entrada são abertos (antes uma única divergência fazia parsear todas as sessões, MBs cada).
+    let changed = false;
+    for (const id of Object.keys(idx)) {
+      if (!ids.has(id) || !idx[id] || typeof idx[id] !== 'object') {
+        delete idx[id];
+        changed = true;
       }
-      this.index = idx;
-      this.writeIndex();
+    }
+    for (const id of ids) {
+      if (idx[id]) continue;
+      changed = true;
+      try {
+        const s = JSON.parse(fs.readFileSync(path.join(this.dir, `${id}.json`), 'utf8'));
+        // a chave é o nome do arquivo, que é o que load(id) abre
+        if (s && s.id) idx[id] = { ...metaOf(s), id };
+      } catch {}
     }
     this.index = idx;
+    if (changed) this.writeIndex();
     return idx;
   }
 

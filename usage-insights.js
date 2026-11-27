@@ -150,9 +150,13 @@ function collectUsage({ cwd, sessionStore, maxChars }) {
       .slice()
       .sort((a, b) => (b.updated || 0) - (a.updated || 0))
       .slice(0, MAX_SESSIONS);
-    metas.forEach((meta) => {
+    // cada sessão pode ter MBs; as mais recentes vêm primeiro, então para de abrir quando já
+    // há texto de sobra para o orçamento (o pick() só usa uma fração disto)
+    const enough = (list, budget) => list.reduce((n, x) => n + x.text.length, 0) >= budget * 3;
+    for (const meta of metas) {
+      if (enough(project, max * 0.65) && enough(others, max * 0.35)) break;
       const s = sessionStore.load(meta.id);
-      if (!s) return;
+      if (!s) continue;
       const same = String(s.cwd || '').toLowerCase() === String(cwd).toLowerCase();
       (s.events || []).forEach((e) => {
         if (e.type === 'user' && e.text) {
@@ -160,7 +164,7 @@ function collectUsage({ cwd, sessionStore, maxChars }) {
           if (txt.length >= 8) (same ? project : others).push({ text: txt.slice(0, 400), ts: s.updated || 0 });
         }
       });
-    });
+    }
   }
   const pick = (list, budget) => {
     const seen = new Set();

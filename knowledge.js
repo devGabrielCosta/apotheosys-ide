@@ -6,7 +6,18 @@ const crypto = require('crypto');
 
 const newId = (p) => `${p}_${Date.now().toString(36)}${crypto.randomBytes(3).toString('hex')}`;
 
+// LRU pequeno de JSON já parseado, validado por mtime+tamanho. Quem chama recebe sempre uma
+// cópia própria (os stores mexem nos objetos lidos antes de gravar), então o cache nunca é alterado por fora.
+const JSON_CACHE_MAX = 32;
 const jsonCache = new Map();
+
+const cloneJson = typeof structuredClone === 'function' ? structuredClone : (v) => JSON.parse(JSON.stringify(v));
+
+function cacheJson(file, entry) {
+  jsonCache.delete(file);
+  jsonCache.set(file, entry);
+  while (jsonCache.size > JSON_CACHE_MAX) jsonCache.delete(jsonCache.keys().next().value);
+}
 
 function readJson(file, fallback) {
   let st;
@@ -17,13 +28,16 @@ function readJson(file, fallback) {
     return fallback;
   }
   const c = jsonCache.get(file);
-  if (c && c.mtime === st.mtimeMs && c.size === st.size) return JSON.parse(c.text);
+  if (c && c.mtime === st.mtimeMs && c.size === st.size) {
+    cacheJson(file, c);
+    return cloneJson(c.data);
+  }
   try {
-    const text = fs.readFileSync(file, 'utf8');
-    const data = JSON.parse(text);
-    jsonCache.set(file, { mtime: st.mtimeMs, size: st.size, text });
-    return data;
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    cacheJson(file, { mtime: st.mtimeMs, size: st.size, data });
+    return cloneJson(data);
   } catch {
+    jsonCache.delete(file);
     return fallback;
   }
 }
@@ -32,11 +46,18 @@ function writeJson(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const text = JSON.stringify(data, null, 2);
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, text);
-  fs.renameSync(tmp, file);
+  try {
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {}
+    throw e;
+  }
   try {
     const st = fs.statSync(file);
-    jsonCache.set(file, { mtime: st.mtimeMs, size: st.size, text });
+    cacheJson(file, { mtime: st.mtimeMs, size: st.size, data: JSON.parse(text) });
   } catch {
     jsonCache.delete(file);
   }
@@ -107,16 +128,25 @@ function docTokens(m) {
   return [...tokens(m.text), ...tokens(m.context), ...tags, ...tags.flatMap((t) => t.split('-')).filter((t) => t.length >= 2)];
 }
 
-function bm25(docs, query, k1 = 1.4, b = 0.75) {
+// Parte do BM25 que só depende dos documentos (tf, df, tamanhos): dá para guardar entre buscas.
+function bm25Index(docs) {
   const N = docs.length;
-  if (!N || !query.length) return docs.map(() => 0);
   const lens = docs.map((d) => d.length);
   const avg = lens.reduce((a, x) => a + x, 0) / N || 1;
   const df = new Map();
-  docs.forEach((d) => new Set(d).forEach((t) => df.set(t, (df.get(t) || 0) + 1)));
-  return docs.map((d, i) => {
+  const tfs = docs.map((d) => {
     const tf = new Map();
     d.forEach((t) => tf.set(t, (tf.get(t) || 0) + 1));
+    tf.forEach((_, t) => df.set(t, (df.get(t) || 0) + 1));
+    return tf;
+  });
+  return { N, lens, avg, df, tfs };
+}
+
+function bm25Score(index, query, k1 = 1.4, b = 0.75) {
+  const { N, lens, avg, df, tfs } = index;
+  if (!N || !query.length) return tfs.map(() => 0);
+  return tfs.map((tf, i) => {
     let s = 0;
     query.forEach((q) => {
       const f = tf.get(q);
@@ -126,6 +156,20 @@ function bm25(docs, query, k1 = 1.4, b = 0.75) {
     });
     return s;
   });
+}
+
+function bm25(docs, query, k1 = 1.4, b = 0.75) {
+  if (!docs.length || !query.length) return docs.map(() => 0);
+  return bm25Score(bm25Index(docs), query, k1, b);
+}
+
+function fileSig(file) {
+  try {
+    const st = fs.statSync(file);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return '-';
+  }
 }
 
 class RulesStore {
@@ -233,25 +277,66 @@ class MemoryStore {
     this.hitsFile = path.join(globalDir, 'memory-hits.json');
     this.hits = null;
     this.hitsTimer = null;
+    // índice BM25 por cwd + filtro de tipos; vale enquanto os arquivos de memória não mudarem
+    // (mtime+tamanho) e nenhum write() deste processo acontecer. touch/flushHits não mexem nele:
+    // os acertos são somados na hora da busca.
+    this.rev = 0;
+    this.searchCache = new Map();
   }
 
   file(scope, cwd) {
     return scope === 'project' ? path.join(projectDir(cwd), 'memory.json') : this.globalFile;
   }
 
-  read(scope, cwd) {
+  readRaw(scope, cwd) {
     if (scope === 'project' && !cwd) return [];
     const data = readJson(this.file(scope, cwd), { memories: [] });
+    return (Array.isArray(data.memories) ? data.memories : []).filter((m) => m && typeof m.text === 'string');
+  }
+
+  withHits(m, scope, hits) {
+    const h = hits[m.id];
+    return { ...m, hits: (m.hits || 0) + ((h && h.n) || 0), lastUsed: (h && h.at) || m.lastUsed, scope };
+  }
+
+  read(scope, cwd) {
     const hits = this.loadHits();
-    return (Array.isArray(data.memories) ? data.memories : [])
-      .filter((m) => m && typeof m.text === 'string')
-      .map((m) => ({ ...m, hits: (m.hits || 0) + ((hits[m.id] && hits[m.id].n) || 0), lastUsed: (hits[m.id] && hits[m.id].at) || m.lastUsed, scope }));
+    return this.readRaw(scope, cwd).map((m) => this.withHits(m, scope, hits));
   }
 
   write(scope, cwd, items) {
     const topics = {};
     items.forEach((m) => (m.tags || []).forEach((t) => (topics[t] = (topics[t] || 0) + 1)));
+    this.rev++;
+    this.searchCache.clear();
     writeJson(this.file(scope, cwd), { topics, memories: items.map(({ scope: _s, hits: _h, lastUsed: _l, score: _sc, ...m }) => m) });
+  }
+
+  searchIndex(cwd, types) {
+    const typeKey = types && types.length ? [...types].sort().join(',') : '*';
+    const key = `${cwd || ''}|${typeKey}`;
+    const sig = `${this.rev}|${cwd ? fileSig(this.file('project', cwd)) : ''}|${fileSig(this.globalFile)}`;
+    const hit = this.searchCache.get(key);
+    if (hit && hit.sig === sig) {
+      this.searchCache.delete(key);
+      this.searchCache.set(key, hit);
+      return hit;
+    }
+    const items = [
+      ...this.readRaw('project', cwd).map((m) => ({ m, scope: 'project' })),
+      ...this.readRaw('global', cwd).map((m) => ({ m, scope: 'global' })),
+    ].filter((x) => !types || !types.length || types.includes(x.m.type));
+    // congelado: o mesmo objeto volta em buscas seguintes, e o resultado sempre sai em cópia
+    items.forEach((x) => Object.freeze(x.m));
+    const entry = {
+      sig,
+      items,
+      tags: items.map((x) => (x.m.tags || []).map(normTag)),
+      index: bm25Index(items.map((x) => docTokens(x.m))),
+    };
+    this.searchCache.set(key, entry);
+    while (this.searchCache.size > 16) this.searchCache.delete(this.searchCache.keys().next().value);
+    return entry;
   }
 
   loadHits() {
@@ -360,31 +445,37 @@ class MemoryStore {
   }
 
   search(cwd, { query, tags, limit, minScore, touch, types }) {
-    const all = this.all(cwd).filter((m) => !types || !types.length || types.includes(m.type));
-    if (!all.length) return [];
+    const idx = this.searchIndex(cwd, types);
+    if (!idx.items.length) return [];
+    const hits = this.loadHits();
     const q = expand(tokens(query));
     const wantTags = (tags || []).map(normTag).filter(Boolean);
-    const docs = all.map(docTokens);
-    const base = bm25(docs, q);
+    const base = bm25Score(idx.index, q);
     const now = Date.now();
-    const scored = all
-      .map((m, i) => {
-        const mt = (m.tags || []).map(normTag);
+    const scored = idx.items
+      .map((x, i) => {
+        const m = x.m;
+        const mt = idx.tags[i];
         let s = base[i];
         wantTags.forEach((t) => mt.includes(t) && (s += 3));
         q.forEach((w) => mt.includes(w) && (s += 1.5));
-        if (s <= 0) return { m, s: 0 };
-        if (m.scope === 'project') s += 0.4;
+        if (s <= 0) return { x, s: 0 };
+        if (x.scope === 'project') s += 0.4;
         const age = (now - (m.confirmed || m.updated || m.created)) / 86400000;
         s += Math.max(0, 0.5 - age / 180);
         if (m.confidence !== undefined) s *= 0.6 + 0.4 * m.confidence;
-        if (age > 365 && !(m.hits > 0)) s *= 0.7;
-        return { m, s };
+        if (age > 365 && !((m.hits || 0) + ((hits[m.id] && hits[m.id].n) || 0) > 0)) s *= 0.7;
+        return { x, s };
       })
-      .filter((x) => x.s > 0 && x.s >= (minScore == null ? 1 : minScore))
+      .filter((r) => r.s > 0 && r.s >= (minScore == null ? 1 : minScore))
       .sort((a, b) => b.s - a.s)
       .slice(0, limit || 5)
-      .map((x) => ({ ...x.m, score: Math.round(x.s * 10) / 10 }));
+      .map((r) => {
+        const out = this.withHits(r.x.m, r.x.scope, hits);
+        if (Array.isArray(out.tags)) out.tags = [...out.tags];
+        out.score = Math.round(r.s * 10) / 10;
+        return out;
+      });
     if (touch && scored.length) this.touch(scored.map((x) => x.id));
     return scored;
   }
@@ -444,6 +535,32 @@ function slugify(name, fallback) {
 }
 
 class SkillsStore {
+  constructor() {
+    // SKILL.md já lidos, validados por mtime+tamanho: list() é chamado a cada postSession.
+    this.cache = new Map();
+  }
+
+  readMeta(file) {
+    let st;
+    try {
+      st = fs.statSync(file);
+    } catch {
+      this.cache.delete(file);
+      return null;
+    }
+    const hit = this.cache.get(file);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.meta;
+    let text;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch {
+      return null;
+    }
+    const { meta } = parseFrontmatter(text);
+    this.cache.set(file, { mtimeMs: st.mtimeMs, size: st.size, meta });
+    return meta;
+  }
+
   dirs(cwd) {
     const out = [];
     if (cwd) out.push({ scope: 'project', dir: path.join(cwd, '.claude', 'skills') });
@@ -464,13 +581,8 @@ class SkillsStore {
       }
       for (const n of names) {
         const file = path.join(dir, n, 'SKILL.md');
-        let text;
-        try {
-          text = fs.readFileSync(file, 'utf8');
-        } catch {
-          continue;
-        }
-        const { meta } = parseFrontmatter(text);
+        const meta = this.readMeta(file);
+        if (!meta) continue;
         const name = typeof meta.name === 'string' && meta.name ? meta.name : n;
         if (seen.has(name)) continue;
         seen.add(name);

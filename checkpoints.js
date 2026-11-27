@@ -303,7 +303,7 @@ class CheckpointStore {
     };
     this.pending.set(id, { ...record, dir: cpDirPath });
     writeAtomicJson(path.join(cpDirPath, 'meta.json'), record);
-    this.prune(root);
+    // a poda fica só no finalize: o checkpoint novo é sempre o mais recente e não seria podado aqui
     return { id, cwd: root, isGit, created, meta: record.meta };
   }
 
@@ -422,6 +422,15 @@ class CheckpointStore {
             action: !nowInfo.existed ? 'deleted' : before.existed ? 'modified' : 'created',
           });
         }
+      }
+
+      // turno sem alteração não vira checkpoint: não há o que desfazer, e guardá-lo empurrava
+      // checkpoints úteis para fora do limite de MAX_CHECKPOINTS
+      if (!changes.length) {
+        try {
+          fs.rmSync(cpDirPath, { recursive: true, force: true });
+        } catch {}
+        return { ok: true, id: rec.id, changedCount: 0, changes: [] };
       }
 
       const blobsDir = path.join(cpDirPath, 'blobs');
@@ -578,6 +587,34 @@ class CheckpointStore {
     return items.sort((a, b) => (b.created || 0) - (a.created || 0));
   }
 
+  // o id já carrega a hora de criação (cp_<base36>_<hex>): ordena sem abrir cada meta.json
+  createdOf(baseDir, id) {
+    const m = /^cp_([0-9a-z]+)_[0-9a-f]+$/.exec(id);
+    if (m) {
+      const ts = parseInt(m[1], 36);
+      if (Number.isFinite(ts) && ts > 0) return ts;
+    }
+    const rec = readJsonSafe(path.join(baseDir, id, 'meta.json'));
+    if (rec && rec.created) return rec.created;
+    try {
+      return fs.statSync(path.join(baseDir, id)).mtimeMs;
+    } catch {
+      return 0;
+    }
+  }
+
+  pruneIds(baseDir, ids) {
+    if (ids.length <= MAX_CHECKPOINTS) return;
+    const scored = ids.map((id) => ({ id, ts: this.createdOf(baseDir, id) })).sort((a, b) => b.ts - a.ts);
+    for (const old of scored.slice(MAX_CHECKPOINTS)) {
+      // checkpoint de turno ainda em andamento nunca é podado
+      if (this.pending.has(old.id)) continue;
+      try {
+        fs.rmSync(path.join(baseDir, old.id), { recursive: true, force: true });
+      } catch {}
+    }
+  }
+
   pruneDir(baseDir) {
     let dirs = [];
     try {
@@ -585,27 +622,7 @@ class CheckpointStore {
     } catch {
       return;
     }
-    if (dirs.length <= MAX_CHECKPOINTS) return;
-    const scored = dirs
-      .map((id) => {
-        const rec = readJsonSafe(path.join(baseDir, id, 'meta.json'));
-        let ts = rec && rec.created;
-        if (!ts) {
-          try {
-            ts = fs.statSync(path.join(baseDir, id)).mtimeMs;
-          } catch {
-            ts = 0;
-          }
-        }
-        return { id, ts };
-      })
-      .sort((a, b) => b.ts - a.ts);
-    for (const old of scored.slice(MAX_CHECKPOINTS)) {
-      this.pending.delete(old.id);
-      try {
-        fs.rmSync(path.join(baseDir, old.id), { recursive: true, force: true });
-      } catch {}
-    }
+    this.pruneIds(baseDir, dirs);
   }
 
   prune(cwd) {
@@ -625,28 +642,7 @@ class CheckpointStore {
       if (fs.existsSync(path.join(full, 'meta.json'))) legacy.push(name);
       else this.pruneDir(full);
     }
-    if (legacy.length > MAX_CHECKPOINTS) {
-      const scored = legacy
-        .map((id) => {
-          const rec = readJsonSafe(path.join(this.dir, id, 'meta.json'));
-          let ts = rec && rec.created;
-          if (!ts) {
-            try {
-              ts = fs.statSync(path.join(this.dir, id)).mtimeMs;
-            } catch {
-              ts = 0;
-            }
-          }
-          return { id, ts };
-        })
-        .sort((a, b) => b.ts - a.ts);
-      for (const old of scored.slice(MAX_CHECKPOINTS)) {
-        this.pending.delete(old.id);
-        try {
-          fs.rmSync(path.join(this.dir, old.id), { recursive: true, force: true });
-        } catch {}
-      }
-    }
+    this.pruneIds(this.dir, legacy);
   }
 }
 

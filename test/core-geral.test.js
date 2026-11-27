@@ -1,0 +1,512 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const Module = require('module');
+const proc = require('../lib/proc');
+
+// ---------- mock mínimo do vscode para carregar extension.js ----------
+function anyProxy() {
+  const fn = function () {};
+  return new Proxy(fn, {
+    get: (t, k) => {
+      if (k === 'then') return undefined;
+      if (k === Symbol.toPrimitive) return () => '';
+      if (k === Symbol.iterator) return function* () {};
+      return anyProxy();
+    },
+    apply: () => anyProxy(),
+    construct: () => anyProxy(),
+  });
+}
+function wrap(obj) {
+  return new Proxy(obj, {
+    get: (t, k) => {
+      if (k in t) {
+        const v = t[k];
+        return v && typeof v === 'object' && !Array.isArray(v) ? wrap(v) : v;
+      }
+      if (k === 'then') return undefined;
+      return anyProxy();
+    },
+  });
+}
+const vscodeMock = wrap({
+  workspace: {
+    workspaceFolders: undefined,
+    isTrusted: true,
+    textDocuments: [],
+    getConfiguration: () => ({ get: (k, d) => d, update: async () => {}, inspect: () => ({}) }),
+    asRelativePath: (u) => String(u),
+  },
+  window: {
+    activeTextEditor: undefined,
+    showInformationMessage: async () => undefined,
+    showWarningMessage: async () => undefined,
+    showErrorMessage: async () => undefined,
+  },
+  env: { appName: 'Visual Studio Code' },
+  Uri: { file: (p) => ({ fsPath: p, toString: () => `file:///${p}` }) },
+});
+const originalLoad = Module._load;
+Module._load = function (request, ...rest) {
+  if (request === 'vscode') return vscodeMock;
+  return originalLoad.call(this, request, ...rest);
+};
+const { _test } = require('../extension');
+Module._load = originalLoad;
+const { ApotheosysProvider, detectReposCached } = _test;
+
+const { SessionStore } = require('../sessions');
+const { MemoryStore, readJson, writeJson } = require('../knowledge');
+const { CheckpointStore } = require('../checkpoints');
+const { WorktreeManager } = require('../worktrees');
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
+
+// ---------- provider montado à mão, só com o que o fluxo de prompt usa ----------
+function makeEngine(kind, behavior) {
+  const e = {
+    kind,
+    calls: [],
+    cancelled: false,
+    async prompt(blocks) {
+      e.calls.push(blocks);
+      return behavior(e, blocks);
+    },
+    cancel() {
+      e.cancelled = true;
+    },
+    dispose() {},
+  };
+  return e;
+}
+
+function makeProvider(engines) {
+  const p = Object.create(ApotheosysProvider.prototype);
+  const dir = tmp('apo-core-sess-');
+  Object.assign(p, {
+    output: { appendLine() {} },
+    posts: [],
+    queue: [],
+    busy: false,
+    engine: engines['claude:sonnet'],
+    starting: null,
+    startSeq: 0,
+    swapDepth: 0,
+    turnRunning: false,
+    cancelPending: false,
+    verifyAbort: null,
+    pendingVerifyFix: null,
+    verifyCycle: 0,
+    pendingKills: new Set(),
+    pendingProviderChange: null,
+    pendingAccessRestart: false,
+    pendingSteer: null,
+    steerNote: null,
+    agySubs: [],
+    subWarned: new Set(),
+    runningAgents: new Map(),
+    permissions: new Map(),
+    transcript: [],
+    turnText: '',
+    turnFiles: new Set(),
+    handoff: null,
+    resumedFrom: null,
+    subUsage: {},
+    liveLimits: {},
+    forcedLimits: {},
+    orchestrator: 'claude:sonnet',
+    preferred: 'claude:sonnet',
+    fallback: null,
+    session: null,
+    store: new SessionStore(dir),
+    idleCompactTimer: null,
+    postTurnCompactTimer: null,
+    compacting: null,
+    turnsSinceCompact: 0,
+    lastUsageCtx: null,
+    lastSystemPromptLen: 0,
+    projectOrchestrator: null,
+    parent: null,
+    _activeChannelNote: '',
+    autonomy: 'auto',
+    helperNoteKey: '',
+    startCalls: 0,
+  });
+  p.post = (m) => p.posts.push(m);
+  p.postLocal = p.post;
+  for (const k of ['failPermissions', 'postContextStats', 'postToolsmith', 'notifyPendingToolsmith', 'bump', 'refreshUsage', 'saveSession', 'postSession']) p[k] = () => {};
+  p.postWorktrees = async () => {};
+  p.rulesNote = () => '';
+  p.backgroundNote = () => '';
+  p.mentionsNote = () => '';
+  p.memoryNote = () => '';
+  p.helperNote = () => null;
+  p.memoryMatches = () => [];
+  p.detectLearningCandidate = () => null;
+  p.kbConfig = () => ({ rulesOn: false, skillsOn: false });
+  p.orchestratorName = () => (p.orchestrator.startsWith('claude') ? 'Claude' : 'Gemini');
+  p.orchestratorChoices = () => [{ value: 'claude:sonnet' }, { value: 'gemini:gemini-3' }];
+  // start de verdade derruba a engine (stop) e leva um tempo para subir a outra
+  p.start = async function () {
+    this.startCalls++;
+    this.stop();
+    await sleep(40);
+    this.engine = engines[this.orchestrator];
+  };
+  p.cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
+  return p;
+}
+
+test('failover: prompt novo durante a troca de engine vai para a fila, sem rodar em paralelo', async () => {
+  let active = 0;
+  let maxActive = 0;
+  const claude = makeEngine('claude', async () => {
+    throw new Error('Claude AI usage limit reached');
+  });
+  const gemini = makeEngine('gemini', async () => {
+    active++;
+    maxActive = Math.max(maxActive, active);
+    await sleep(20);
+    active--;
+    return { stopReason: 'end_turn' };
+  });
+  const p = makeProvider({ 'claude:sonnet': claude, 'gemini:gemini-3': gemini });
+  try {
+    const first = p.prompt('primeiro pedido');
+    await sleep(15);
+    // estamos dentro do start() da reserva: antes, stop() zerava busy aqui
+    assert.equal(p.busy, true);
+    await p.prompt('segundo pedido');
+    assert.equal(p.queue.length, 1, 'o segundo pedido devia ter ido para a fila');
+    await first;
+    await sleep(120);
+    assert.equal(maxActive, 1);
+    assert.equal(gemini.calls.length, 2);
+    assert.equal(p.orchestrator, 'gemini:gemini-3');
+    assert.equal(p.busy, false);
+  } finally {
+    p.cleanup();
+  }
+});
+
+test('failover: Parar durante a troca é aplicado quando a reserva sobe', async () => {
+  const claude = makeEngine('claude', async () => {
+    throw new Error('You have hit your usage limit');
+  });
+  const gemini = makeEngine('gemini', async () => ({ stopReason: 'end_turn' }));
+  const p = makeProvider({ 'claude:sonnet': claude, 'gemini:gemini-3': gemini });
+  try {
+    const run = p.prompt('faz algo');
+    await sleep(15);
+    assert.equal(p.engine, null, 'devia estar no meio da troca');
+    p.cancel();
+    await run;
+    assert.equal(gemini.calls.length, 0, 'o pedido não devia ter sido reenviado');
+    const end = p.posts.filter((m) => m.type === 'turnEnd').pop();
+    assert.equal(end.stopReason, 'cancelled');
+    assert.equal(p.busy, false);
+    assert.equal(p.cancelPending, false);
+  } finally {
+    p.cleanup();
+  }
+});
+
+test('turno de outro chat (orquestrador único) não deixa busy preso depois de failover', async () => {
+  const claude = makeEngine('claude', async () => {
+    throw new Error('rate limit exceeded');
+  });
+  const gemini = makeEngine('gemini', async () => ({ stopReason: 'end_turn' }));
+  const p = makeProvider({ 'claude:sonnet': claude, 'gemini:gemini-3': gemini });
+  try {
+    await p.prompt('pedido de outra aba', false, null, [], { _fromOrchestrator: true });
+    assert.equal(p.busy, false);
+    assert.equal(p.turnRunning, false);
+    assert.equal(gemini.calls.length, 1);
+  } finally {
+    p.cleanup();
+  }
+});
+
+test('compactação pós-turno: agressiva depois de failover e quando o contexto passa do limite', () => {
+  const p = makeProvider({ 'claude:sonnet': makeEngine('claude', async () => ({})) });
+  try {
+    p.transcript = Array.from({ length: 10 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', text: 'x' }));
+    assert.equal(p.postTurnCompactReason(), null);
+    p.orchestrator = 'gemini:gemini-3';
+    p.fallback = { from: 'Claude', reason: 'limite' };
+    p.turnsSinceCompact = 3;
+    assert.equal(p.postTurnCompactReason(), null);
+    p.turnsSinceCompact = 10;
+    assert.equal(p.postTurnCompactReason().reason, 'failover');
+    p.orchestrator = 'claude:sonnet';
+    p.fallback = null;
+    p.lastUsageCtx = { used: 80, size: 100 };
+    assert.equal(p.postTurnCompactReason().reason, 'limit');
+  } finally {
+    p.cleanup();
+  }
+});
+
+test('compactação de fundo desiste se o usuário manda algo durante o resumo', async () => {
+  const engine = makeEngine('claude', async () => ({ stopReason: 'end_turn' }));
+  const p = makeProvider({ 'claude:sonnet': engine });
+  try {
+    p.transcript = Array.from({ length: 10 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', text: `msg ${i}` }));
+    p.quickAiExes = async () => {
+      await sleep(60);
+      return {};
+    };
+    const compact = p.compactConversation({ auto: true, background: true, reason: 'limit', percent: 80 });
+    await sleep(10);
+    await p.prompt('pergunta nova');
+    await compact;
+    assert.equal(p.startCalls, 0, 'não devia reiniciar a engine');
+    assert.equal(p.handoff, null);
+    assert.equal(engine.calls.length, 1);
+    assert.ok(p.transcript.length >= 12, 'o histórico não devia ter sido trocado pelo resumo');
+  } finally {
+    p.cleanup();
+  }
+});
+
+test('compactação de fundo aplica o resumo quando ninguém interrompe', async () => {
+  const engine = makeEngine('claude', async () => ({ stopReason: 'end_turn' }));
+  const p = makeProvider({ 'claude:sonnet': engine });
+  try {
+    p.transcript = Array.from({ length: 10 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', text: `msg ${i} em src/a.js` }));
+    p.turnsSinceCompact = 9;
+    p.quickAiExes = async () => ({});
+    await p.compactConversation({ auto: true, background: true, reason: 'failover', percent: 10 });
+    assert.equal(p.startCalls, 1);
+    assert.equal(p.transcript.length, 1);
+    assert.equal(p.turnsSinceCompact, 0);
+    assert.match(p.handoff.intro, /troca de IA/);
+  } finally {
+    p.cleanup();
+  }
+});
+
+test('detectRepos fica em cache por cwd', () => {
+  const dir = tmp('apo-core-repos-');
+  try {
+    const a = detectReposCached(dir);
+    fs.mkdirSync(path.join(dir, 'sub', '.git'), { recursive: true });
+    assert.equal(detectReposCached(dir), a);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------- knowledge ----------
+test('readJson devolve cópias independentes e o cache não é alterado por fora', () => {
+  const dir = tmp('apo-core-json-');
+  try {
+    const f = path.join(dir, 'a.json');
+    writeJson(f, { list: [1, 2] });
+    const a = readJson(f, null);
+    a.list.push(3);
+    a.extra = true;
+    const b = readJson(f, null);
+    assert.deepEqual(b, { list: [1, 2] });
+    for (let i = 0; i < 50; i++) writeJson(path.join(dir, `x${i}.json`), { i });
+    assert.deepEqual(readJson(f, null), { list: [1, 2] });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MemoryStore.search usa índice em cache, invalida em write e em mudança externa, não em touch', () => {
+  const dir = tmp('apo-core-mem-');
+  const cwd = tmp('apo-core-proj-');
+  try {
+    const m = new MemoryStore(dir);
+    m.save(cwd, { text: 'usamos pnpm para instalar dependências', tags: ['pnpm'], scope: 'global' });
+    const r1 = m.search(cwd, { query: 'pnpm', touch: true });
+    assert.equal(r1.length, 1);
+    const idx1 = m.searchIndex(cwd);
+    m.touch([r1[0].id]);
+    m.flushHits();
+    assert.equal(m.searchIndex(cwd), idx1, 'touch/flushHits não devem invalidar');
+    m.save(cwd, { text: 'testes rodam com node test', tags: ['testes'], scope: 'global' });
+    assert.notEqual(m.searchIndex(cwd), idx1, 'write deve invalidar');
+    assert.equal(m.search(cwd, { query: 'testes' }).length, 1);
+    // outra janela gravou o arquivo
+    const data = JSON.parse(fs.readFileSync(m.globalFile, 'utf8'));
+    data.memories.push({ id: 'm_ext', text: 'deploy vai pela pipeline do gitlab', tags: ['deploy'], created: Date.now() });
+    fs.writeFileSync(m.globalFile, JSON.stringify(data, null, 2));
+    assert.equal(m.search(cwd, { query: 'deploy gitlab' }).length, 1);
+    // filtro de tipos é outra entrada do cache
+    assert.equal(m.search(cwd, { query: 'pnpm', types: ['armadilha'] }).length, 0);
+    // resultado é cópia: mexer nele não muda a próxima busca
+    const r2 = m.search(cwd, { query: 'pnpm' });
+    r2[0].tags.push('sujeira');
+    assert.ok(!m.search(cwd, { query: 'pnpm' })[0].tags.includes('sujeira'));
+    assert.ok(m.search(cwd, { query: 'pnpm' })[0].hits >= 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+// ---------- sessions ----------
+test('loadIndex só abre as sessões que divergem do índice', () => {
+  const dir = tmp('apo-core-idx-');
+  try {
+    const s1 = new SessionStore(dir);
+    const ids = [];
+    for (let i = 0; i < 3; i++) {
+      const s = s1.create({ cwd: '.' });
+      s.title = `t${i}`;
+      s.events.push({ type: 'user', text: 'oi' });
+      s1.save(s);
+      ids.push(s.id);
+    }
+    const idxFile = path.join(dir, 'index.json');
+    const idx = JSON.parse(fs.readFileSync(idxFile, 'utf8'));
+    delete idx[ids[0]];
+    idx.fantasma = { id: 'fantasma', title: 'x', updated: 1 };
+    fs.writeFileSync(idxFile, JSON.stringify(idx));
+    // se loadIndex reparsear tudo, esta sessão sairia do índice (JSON inválido)
+    fs.writeFileSync(path.join(dir, `${ids[1]}.json`), '{ corrompido');
+    const s2 = new SessionStore(dir);
+    const out = s2.loadIndex();
+    assert.ok(out[ids[0]], 'a entrada que faltava volta');
+    assert.equal(out[ids[1]].title, 't1', 'a entrada que já existia não foi reprocessada');
+    assert.ok(!out.fantasma, 'entrada sem arquivo sai');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SessionStore.save não regrava sessão sem mudança', () => {
+  const dir = tmp('apo-core-save-');
+  try {
+    const st = new SessionStore(dir);
+    const s = st.create({ cwd: '.' });
+    st.record(s, { type: 'user', text: 'oi' });
+    st.save(s);
+    const f = st.file(s.id);
+    const past = new Date(Date.now() - 60000);
+    fs.utimesSync(f, past, past);
+    st.save(s);
+    assert.equal(Math.round(fs.statSync(f).mtimeMs / 1000), Math.round(past.getTime() / 1000));
+    s.title = 'novo';
+    st.save(s);
+    assert.ok(fs.statSync(f).mtimeMs > past.getTime() + 1000);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------- checkpoints ----------
+test('checkpoint de turno sem alteração não ocupa vaga e a poda ordena pelo id', async () => {
+  const storage = tmp('apo-core-cp-');
+  const work = tmp('apo-core-cpw-');
+  try {
+    fs.writeFileSync(path.join(work, 'a.txt'), 'a\n');
+    const store = new CheckpointStore(storage);
+    const cp = await store.capture(work, { text: 'nada' });
+    const fin = await store.finalize(cp.id, work);
+    assert.equal(fin.ok, true);
+    assert.equal(fin.changedCount, 0);
+    assert.equal(store.list(work).length, 0);
+    // 17 checkpoints antigos sem meta.json legível: a poda usa a hora do id
+    const ws = store.wsDir(work);
+    const base = Date.now() - 100000;
+    for (let i = 0; i < 17; i++) fs.mkdirSync(path.join(ws, `cp_${(base + i).toString(36)}_abcdef`), { recursive: true });
+    store.pruneDir(ws);
+    const left = fs.readdirSync(ws).sort();
+    assert.equal(left.length, 15);
+    assert.ok(!left.includes(`cp_${base.toString(36)}_abcdef`), 'o mais antigo sai');
+  } finally {
+    fs.rmSync(storage, { recursive: true, force: true });
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+// ---------- worktrees ----------
+async function git(cwd, args) {
+  const res = await proc.run('git', args, { cwd, timeoutMs: 15000 });
+  assert.equal(res.code, 0, `git ${args.join(' ')} falhou: ${res.err || res.out}`);
+  return res;
+}
+
+test('sweepOrphans remove só sobras limpas e antigas e nunca branch com commits não mesclados', async () => {
+  const repo = tmp('apo-core-wtr-');
+  const base = tmp('apo-core-wtb-');
+  try {
+    await git(repo, ['init']);
+    await git(repo, ['config', 'core.autocrlf', 'false']);
+    await git(repo, ['config', 'user.name', 'Teste']);
+    await git(repo, ['config', 'user.email', 'teste@local']);
+    fs.writeFileSync(path.join(repo, 'app.txt'), 'v1\n');
+    await git(repo, ['add', '-A']);
+    await git(repo, ['commit', '-m', 'inicial']);
+
+    const creator = new WorktreeManager(repo, { baseDir: base });
+    const limpo = await creator.create('limpo');
+    const sujo = await creator.create('sujo');
+    const commit = await creator.create('commit');
+    const novo = await creator.create('novo');
+    fs.writeFileSync(path.join(sujo.dir, 'app.txt'), 'mexido\n');
+    fs.writeFileSync(path.join(commit.dir, 'novo.txt'), 'x\n');
+    await git(commit.dir, ['add', '-A']);
+    await git(commit.dir, ['commit', '-m', 'trabalho do agente']);
+    await git(repo, ['branch', 'apo-wt-solta-aaaaaa']);
+    await git(repo, ['branch', 'apo-wt-solta2-bbbbbb', commit.branch]);
+    const old = new Date(Date.now() - 48 * 3600 * 1000);
+    for (const w of [limpo, sujo, commit]) fs.utimesSync(path.join(w.dir, '.git'), old, old);
+
+    // instância nova: simula a ativação depois de um crash
+    const r = await new WorktreeManager(repo, { baseDir: base }).sweepOrphans();
+    assert.deepEqual(r.removed, [limpo.branch]);
+    assert.ok(r.branchesDeleted.includes(limpo.branch));
+    assert.ok(r.branchesDeleted.includes('apo-wt-solta-aaaaaa'), 'branch sem worktree e mesclada sai');
+    assert.ok(!r.branchesDeleted.includes('apo-wt-solta2-bbbbbb'), 'branch com commit não mesclado fica');
+    assert.ok(fs.existsSync(sujo.dir) && fs.existsSync(commit.dir) && fs.existsSync(novo.dir));
+    assert.ok(!fs.existsSync(limpo.dir));
+    const branches = (await git(repo, ['branch', '--list', 'apo-wt-*'])).out;
+    assert.match(branches, new RegExp(commit.branch));
+    assert.match(branches, /apo-wt-solta2-bbbbbb/);
+    const reasons = Object.fromEntries(r.kept.map((k) => [k.id, k.reason]));
+    assert.match(reasons[sujo.branch], /alterações/);
+    assert.match(reasons[commit.branch], /não mesclados/);
+    assert.match(reasons[novo.branch], /criado há pouco/);
+  } finally {
+    await proc.run('git', ['worktree', 'prune'], { cwd: repo, timeoutMs: 5000 }).catch(() => {});
+    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('sweepOrphans apaga pasta órfã antiga cujo registro sumiu de um repo acessível', async () => {
+  const repo = tmp('apo-core-wto-');
+  const base = tmp('apo-core-wtob-');
+  try {
+    await git(repo, ['init']);
+    await git(repo, ['config', 'user.name', 'Teste']);
+    await git(repo, ['config', 'user.email', 'teste@local']);
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'a\n');
+    await git(repo, ['add', '-A']);
+    await git(repo, ['commit', '-m', 'inicial']);
+    const orphan = path.join(base, 'apo-wt-orfao-cccccc');
+    fs.mkdirSync(orphan);
+    fs.writeFileSync(path.join(orphan, '.git'), `gitdir: ${path.join(repo, '.git', 'worktrees', 'apo-wt-orfao-cccccc')}\n`);
+    const semPonteiro = path.join(base, 'apo-wt-sem-dddddd');
+    fs.mkdirSync(semPonteiro);
+    const old = new Date(Date.now() - 48 * 3600 * 1000);
+    fs.utimesSync(orphan, old, old);
+    fs.utimesSync(semPonteiro, old, old);
+    const r = await new WorktreeManager(repo, { baseDir: base }).sweepOrphans();
+    assert.deepEqual(r.orphanDirsRemoved, ['apo-wt-orfao-cccccc']);
+    assert.ok(fs.existsSync(semPonteiro), 'sem .git não dá para provar que é nosso');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

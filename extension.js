@@ -254,6 +254,27 @@ function deterministicCompact(transcript) {
   return parts.join('\n');
 }
 
+// Compactação logo depois do turno (ver postTurnCompactReason)
+const COMPACT_FAILOVER_TURNS = 10;
+const COMPACT_FAILOVER_PERCENT = 25;
+const COMPACT_FAILOVER_CHARS = 250000;
+const COMPACT_HARD_PERCENT = 75;
+const COMPACT_HARD_CHARS = 600000;
+
+// detectRepos varre até 2 níveis de pastas; o resultado muda raramente
+const REPOS_TTL_MS = 60000;
+const reposCache = new Map();
+
+function detectReposCached(cwd) {
+  const key = normPath(cwd);
+  const hit = reposCache.get(key);
+  if (hit && Date.now() - hit.at < REPOS_TTL_MS) return hit.value;
+  const value = detectRepos(cwd);
+  reposCache.set(key, { at: Date.now(), value });
+  if (reposCache.size > 20) reposCache.delete(reposCache.keys().next().value);
+  return value;
+}
+
 const LOGIN_RE = /auth|login|credential|sign.?in|unauthenticated|not logged/i;
 
 const DOCK_EVENTS = new Set(['busy', 'turnEnd', 'reset', 'session', 'permissionsCancelled']);
@@ -343,6 +364,7 @@ class ApotheosysProvider {
     this.fallback = null;
     this.transcript = [];
     this.turnText = '';
+    this.turnFiles = new Set();
     this.handoff = null;
     this.helperNoteKey = '';
     this.runningAgents = new Map();
@@ -375,6 +397,17 @@ class ApotheosysProvider {
     this._activeChannelNote = '';
     this.idleCompactTimer = null;
     this.compacting = null;
+    // Troca de engine dentro de um turno (failover, sessão perdida, primeira subida): stop() não
+    // pode zerar busy nessa janela, senão um prompt novo roda em paralelo.
+    this.swapDepth = 0;
+    // turno rodando na engine desta instância (inclui turnos de outros chats no orquestrador único)
+    this.turnRunning = false;
+    // Parar pedido enquanto não havia engine para receber o cancel: aplicado antes do próximo envio
+    this.cancelPending = false;
+    this.turnsSinceCompact = 0;
+    this.postTurnCompactTimer = null;
+    this.compactBackground = false;
+    this.compactAbandoned = false;
     this.channelSeq = (this.channelSeq || 0) + 1;
     this.channelNumber = this.channelSeq;
     this.channelId = `chat-${this.channelSeq}`;
@@ -415,7 +448,7 @@ class ApotheosysProvider {
           this.postSettings();
         }
         if (e.affectsConfiguration('apotheosys.routing') || e.affectsConfiguration('apotheosys.verify')) {
-          if (this.engine && !this.busy) this.restartKeepingChat().catch((err) => this.postError(err));
+          if (this.engine && !this.engineBusy()) this.restartKeepingChat().catch((err) => this.postError(err));
           else if (this.engine) this.pendingAccessRestart = true;
         }
       }),
@@ -1466,7 +1499,7 @@ class ApotheosysProvider {
     this.postSession();
     this.hub.schedule();
     this.post({ type: 'note', text: on ? `${name} ligado de novo.` : `${name} desligado: não orquestra, não vira agente e não entra na reserva até você ligar de novo.` });
-    if (this.busy) {
+    if (this.engineBusy()) {
       this.pendingProviderChange = { id, on };
       return;
     }
@@ -1661,12 +1694,14 @@ class ApotheosysProvider {
     this.post({ type: 'subUsage', usage: this.subUsage, loading: Object.keys(this.usageFetch) });
   }
 
+  // force (pós-turno): lê o /usage no máximo a cada 5 min por provedor; sem force (abrir a aba), a cada 60s.
+  // (cada leitura é um spawn frio do CLI; o roteador e o failover só precisam de um saldo recente).
   refreshUsage(force) {
     this.usageInitialized = true;
     Object.keys(USAGE_FETCHERS).forEach((id) => {
       if (!this.connected(id) || this.usageFetch[id]) return;
       const last = this.subUsage[id];
-      if (last && !force && Date.now() - last.at < 60000) return;
+      if (last && Date.now() - last.at < (force ? 5 * 60000 : 60000)) return;
       this.usageFetch[id] = USAGE_FETCHERS[id](PROVIDERS[id].exe(config()))
         .then((u) => {
           if (u.ok) {
@@ -1707,7 +1742,18 @@ class ApotheosysProvider {
     }
   }
 
+  // postSession recalcula escolhas, regras, memórias, skills e sessões; é disparado de ~25 pontos,
+  // muitas vezes em rajada. Junta as rajadas num único envio.
   postSession() {
+    if (this.postSessionTimer) return;
+    this.postSessionTimer = setTimeout(() => {
+      this.postSessionTimer = null;
+      this.postSessionNow();
+    }, 60);
+    if (this.postSessionTimer.unref) this.postSessionTimer.unref();
+  }
+
+  postSessionNow() {
     const choices = this.orchestratorChoices();
     const opts = [{ id: 'autonomy', name: 'Autonomia', type: 'select', currentValue: this.autonomy, options: AUTONOMY }];
     opts.push(...((this.engine && this.engine.configOptions) || []));
@@ -1771,6 +1817,24 @@ class ApotheosysProvider {
       this.worktreeManagers.set(key, wm);
     }
     return wm;
+  }
+
+  // Limpa sobras de worktrees de sessões que caíram sem passar pelo dispose. Roda uma vez,
+  // atrasada, para não disputar disco e git com a subida da extensão.
+  scheduleWorktreeSweep() {
+    if (this.parent || !hasProjectWorkspace()) return;
+    const t = setTimeout(() => {
+      this.worktreeManager()
+        .sweepOrphans()
+        .then((r) => {
+          const done = [...r.removed.map((x) => `worktree ${x}`), ...r.branchesDeleted.map((x) => `branch ${x}`), ...r.orphanDirsRemoved.map((x) => `pasta ${x}`)];
+          if (done.length) this.output.appendLine(`[worktrees] limpeza de sobras: ${done.join(', ')}`);
+          r.kept.forEach((k) => this.output.appendLine(`[worktrees] mantido ${k.id}: ${k.reason}`));
+        })
+        .catch((e) => this.output.appendLine(`[worktrees] limpeza de sobras falhou: ${e.message}`));
+    }, 20000);
+    if (t.unref) t.unref();
+    this.disposables.push({ dispose: () => clearTimeout(t) });
   }
 
   async postWorktrees() {
@@ -1884,10 +1948,70 @@ class ApotheosysProvider {
     }, cfg.idleMinutes * 60000);
   }
 
+  clearPostTurnCompact() {
+    if (this.postTurnCompactTimer) {
+      clearTimeout(this.postTurnCompactTimer);
+      this.postTurnCompactTimer = null;
+    }
+  }
+
+  // Compactação logo depois do turno, sem esperar o usuário ficar ausente:
+  // - depois de um failover a reserva começa do resumo e a conversa tende a crescer muito
+  //   (cada pedido reprocessa o histórico todo), então compacta cedo;
+  // - em qualquer IA, quando o contexto passa de COMPACT_HARD_PERCENT.
+  postTurnCompactReason() {
+    const cfg = this.autoCompactConfig();
+    if (!cfg.enabled || this.transcript.length < 8) return null;
+    const percent = this.contextPercent();
+    const failoverActive = !!(this.fallback && this.orchestrator !== this.preferred) || !!this.unifiedFailover;
+    if (
+      failoverActive &&
+      (this.turnsSinceCompact >= COMPACT_FAILOVER_TURNS || percent >= COMPACT_FAILOVER_PERCENT || this.estimateContextChars() >= COMPACT_FAILOVER_CHARS)
+    ) {
+      return { reason: 'failover', percent };
+    }
+    // teto absoluto: em janelas enormes (Gemini, 1M) o percentual demora a subir, mas cada pedido
+    // já reprocessa centenas de milhares de tokens
+    if (percent >= Math.max(COMPACT_HARD_PERCENT, cfg.threshold) || this.estimateContextChars() >= COMPACT_HARD_CHARS) return { reason: 'limit', percent };
+    return null;
+  }
+
+  engineIdleForCompact() {
+    const po = this.projectOrchestrator;
+    return !(
+      this.engineBusy() ||
+      this.swapDepth ||
+      this.queue.length ||
+      this.permissions.size ||
+      this.pendingVerifyFix ||
+      this.pendingSteer ||
+      this.agySubs.some((x) => x.status === 'running') ||
+      (po && !this.parent && (po.activeItem || po.queue.length))
+    );
+  }
+
+  schedulePostTurnCompact() {
+    this.clearPostTurnCompact();
+    if (this.parent && this.singlePerProjectEnabled()) return;
+    if (!this.postTurnCompactReason()) return;
+    this.postTurnCompactTimer = setTimeout(() => {
+      this.postTurnCompactTimer = null;
+      this.tryPostTurnCompact().catch((e) => this.output.appendLine(`[compactar] pós-turno falhou: ${e.message}`));
+    }, 1500);
+    if (this.postTurnCompactTimer.unref) this.postTurnCompactTimer.unref();
+  }
+
+  async tryPostTurnCompact() {
+    if (!this.engine || this.compacting || !this.engineIdleForCompact()) return;
+    const why = this.postTurnCompactReason();
+    if (!why) return;
+    await this.compactConversation({ auto: true, background: true, reason: why.reason, percent: why.percent });
+  }
+
   async tryIdleCompact() {
     const cfg = this.autoCompactConfig();
     if (!cfg.enabled || !this.engine || this.compacting) return;
-    if (this.busy || this.queue.length || this.permissions.size || this.agySubs.some((x) => x.status === 'running')) {
+    if (!this.engineIdleForCompact()) {
       this.scheduleIdleCompact();
       return;
     }
@@ -1916,29 +2040,46 @@ class ApotheosysProvider {
 
   async compactConversation(opts) {
     if (this.compacting) return this.compacting;
-    this.compacting = this.compactInner(opts || {});
+    const o = opts || {};
+    this.compactBackground = !!o.background;
+    this.compactAbandoned = false;
+    this.compactPhase = 'summary';
+    this.compacting = this.compactInner(o);
     try {
       return await this.compacting;
     } finally {
       this.compacting = null;
+      this.compactBackground = false;
+      this.compactPhase = null;
     }
   }
 
   async compactInner(o) {
     this.clearIdleCompact();
-    if (this.busy) {
-      this.post({ type: 'note', text: 'Aguarde o turno atual terminar para compactar a conversa.' });
+    this.clearPostTurnCompact();
+    if (this.engineBusy()) {
+      if (!o.auto) this.post({ type: 'note', text: 'Aguarde o turno atual terminar para compactar a conversa.' });
       return;
     }
     if (!this.transcript.length) {
-      this.post({ type: 'note', text: 'A conversa ainda está vazia; nada para compactar.' });
+      if (!o.auto) this.post({ type: 'note', text: 'A conversa ainda está vazia; nada para compactar.' });
       return;
     }
-    this.post({ type: 'note', text: o.auto ? `Você ficou ${o.idleMinutes} min fora e o contexto chegou a ${o.percent}%. Compactando a conversa automaticamente…` : 'Compactando a conversa…' });
+    const startNote = !o.auto
+      ? 'Compactando a conversa…'
+      : o.background
+        ? o.reason === 'failover'
+          ? `Compactando a conversa para ${this.orchestratorName()} não reprocessar o histórico inteiro a cada pedido…`
+          : `O contexto ficou grande (${o.percent}% da janela). Compactando a conversa automaticamente…`
+        : `Você ficou ${o.idleMinutes} min fora e o contexto chegou a ${o.percent}%. Compactando a conversa automaticamente…`;
+    if (!o.background) this.post({ type: 'note', text: startNote });
+    else this.output.appendLine(`[compactar] ${startNote}`);
+    const source = this.transcript;
+    const sourceLen = source.length;
     let summary = '';
     try {
       const exes = await this.quickAiExes();
-      const j = await quickAI(compactPrompt(this.transcript), exes);
+      const j = await quickAI(compactPrompt(source), exes);
       if (j && typeof j === 'object') {
         const lines = [];
         if (j.resumo) lines.push(`Resumo: ${String(j.resumo).trim()}`);
@@ -1950,17 +2091,38 @@ class ApotheosysProvider {
     } catch (e) {
       this.output.appendLine(`[compactar] IA rápida falhou, usando resumo local: ${e.message}`);
     }
-    if (!summary) summary = deterministicCompact(this.transcript);
+    // compactação de fundo cede a vez: se o usuário mandou algo enquanto o resumo era feito,
+    // o turno já começou com a engine atual e trocar agora mataria esse turno
+    if (o.background && (this.compactAbandoned || this.engineBusy() || this.transcript !== source || source.length !== sourceLen)) {
+      this.output.appendLine('[compactar] adiada: chegou um pedido novo durante o resumo');
+      return;
+    }
+    if (!summary) summary = deterministicCompact(source);
+    this.compactPhase = 'apply';
+    const why = !o.auto
+      ? 'pelo usuário'
+      : o.background
+        ? o.reason === 'failover'
+          ? 'automaticamente depois da troca de IA, para não reprocessar o histórico inteiro'
+          : 'automaticamente porque o contexto ficou grande'
+        : 'automaticamente enquanto o usuário estava ausente';
     this.handoff = {
-      intro: `esta conversa foi compactada ${o.auto ? 'automaticamente enquanto o usuário estava ausente' : 'pelo usuário'}. Continue a partir do resumo estruturado abaixo sem perder decisões nem pendências`,
+      intro: `esta conversa foi compactada ${why}. Continue a partir do resumo estruturado abaixo sem perder decisões nem pendências`,
       summary,
     };
     this.transcript = [{ role: 'assistant', text: summary }];
     this.lastUsageCtx = null;
+    this.turnsSinceCompact = 0;
+    this.unifiedFailover = false;
     if (this.engine) await this.start(null, true);
     this.saveSession();
     this.postContextStats();
-    this.post({ type: 'note', text: o.auto ? 'Conversa compactada automaticamente. Ao voltar, o próximo turno segue com o resumo e contexto renovado.' : 'Conversa compactada. O próximo turno segue com o resumo estruturado e contexto renovado.' });
+    const doneNote = !o.auto
+      ? 'Conversa compactada. O próximo turno segue com o resumo estruturado e contexto renovado.'
+      : o.background
+        ? 'Conversa compactada automaticamente para economizar contexto. O próximo pedido segue com o resumo.'
+        : 'Conversa compactada automaticamente. Ao voltar, o próximo turno segue com o resumo e contexto renovado.';
+    this.post({ type: 'note', text: doneNote });
   }
 
   detectLearningCandidate(text) {
@@ -2595,7 +2757,7 @@ class ApotheosysProvider {
     if (key === this.lastAccessKey) return;
     this.lastAccessKey = key;
     if (!this.engine) return;
-    if (this.busy) {
+    if (this.engineBusy()) {
       this.pendingAccessRestart = true;
       this.post({ type: 'note', text: `Acesso dos agentes: ${ACCESS_LABEL[this.access().level]}. Será aplicado ao fim deste turno.` });
       return;
@@ -2649,7 +2811,7 @@ class ApotheosysProvider {
       helpers,
       access: promptAccess,
       kb,
-      repos: detectRepos(cwd),
+      repos: detectReposCached(cwd),
       repoMap,
       routing,
       verify,
@@ -2786,7 +2948,7 @@ class ApotheosysProvider {
             helpers,
             access: promptAccess,
             kb,
-            repos: detectRepos(cwd),
+            repos: detectReposCached(cwd),
             repoMap,
             routing,
             verify,
@@ -2799,6 +2961,8 @@ class ApotheosysProvider {
         allowedTools: (id) => (id === 'claude' ? [...bridgeIdsFor('claude').map((b) => `mcp__${b}__ask_${b}`), ...apoTools, ...ideTools, ...browserTools, ...customMcps.map((s) => `mcp__${s.name}`)] : undefined),
         available: () => this.unifiedMembers(),
         statusOf: (id) => this.quota(QUOTA_OF[id]),
+        weights: { claude: c.get('unified.weightClaude', 1), codex: c.get('unified.weightGpt', 1), agy: c.get('unified.weightGemini', 1) },
+        balance: c.get('unified.balance', true) !== false,
         onLimit: (id, quotaKey) => this.forceExhausted(quotaKey, 'deu erro de limite', this.quota(quotaKey).until || null),
         modeFor: (id) => this.permissionModeFor(providerOf[id]),
         choices: () => this.orchestratorChoices(),
@@ -2952,6 +3116,7 @@ class ApotheosysProvider {
       this.saveTimer = setTimeout(() => this.saveSession(), 4000);
     }
     if (u.sessionUpdate === 'agent_message_chunk' && u.content && u.content.type === 'text') this.turnText += u.content.text;
+    if (u.kind === 'edit' && Array.isArray(u.locations)) u.locations.forEach((l) => l && l.path && this.turnFiles.add(String(l.path)));
     if (u.sessionUpdate === 'usage_update' && u.size) {
       this.lastUsageCtx = { used: u.used || 0, size: u.size };
       this.postContextStats();
@@ -2978,6 +3143,7 @@ class ApotheosysProvider {
     }
     if (u.sessionUpdate === 'engine_selected') {
       this.turnEngine = u.engine;
+      if (u.failoverFrom) this.unifiedFailover = true;
       if (u.failoverFrom)
         this.post({ type: 'note', text: `${ENGINE_NAME[u.failoverFrom]} ${u.failoverReason === 'limite de uso' ? 'atingiu o limite' : 'falhou'}; ${u.name} seguiu daqui, com o mesmo contexto.` });
     }
@@ -2988,10 +3154,22 @@ class ApotheosysProvider {
     if (engine !== this.engine) return;
     this.output.appendLine(`[motor] encerrou: ${info}`);
     this.engine = null;
-    this.busy = false;
     this.failPermissions();
+    // com turno em andamento, o prompt pendente é rejeitado pela engine e o próprio turno
+    // libera busy no finally (e pode retomar ou trocar de IA); soltar aqui abriria um prompt paralelo
+    if (this.turnRunning || this.swapDepth) {
+      this.post({ type: 'status', state: 'stopped', text: `${this.orchestratorName()} parou (${info}).` });
+      return;
+    }
+    this.busy = false;
     this.post({ type: 'busy', busy: false });
     this.post({ type: 'status', state: 'stopped', text: `${this.orchestratorName()} parou (${info}).` });
+  }
+
+  // busy cobre o chat desta instância; turnRunning cobre turnos de outros chats que rodam na
+  // engine dela (orquestrador único do projeto). Reiniciar a engine em qualquer um dos dois mata o turno.
+  engineBusy() {
+    return !!(this.busy || this.turnRunning);
   }
 
   stop() {
@@ -3001,8 +3179,11 @@ class ApotheosysProvider {
       this.verifyAbort.abort();
       this.verifyAbort = null;
     }
-    this.pendingVerifyFix = null;
-    this.verifyCycle = 0;
+    // numa troca de engine dentro do turno, o ciclo de verificação em curso continua valendo
+    if (!this.swapDepth) {
+      this.pendingVerifyFix = null;
+      this.verifyCycle = 0;
+    }
     this.failPermissions();
     this.clearIdleCompact();
     const hadRunning = this.agySubs.some((x) => x.status === 'running');
@@ -3013,8 +3194,18 @@ class ApotheosysProvider {
     this.runningAgents.clear();
     const engine = this.engine;
     this.engine = null;
-    this.busy = false;
+    if (!this.swapDepth) this.busy = false;
     if (engine) engine.dispose();
+  }
+
+  // Sobe uma engine nova no meio de um turno sem abrir a janela em que busy fica falso.
+  async swapEngine(fn) {
+    this.swapDepth++;
+    try {
+      return await fn();
+    } finally {
+      this.swapDepth = Math.max(0, this.swapDepth - 1);
+    }
   }
 
   async restart() {
@@ -3037,6 +3228,11 @@ class ApotheosysProvider {
     this.resumedFrom = null;
     this.lastUsageCtx = null;
     this.turnAudit = null;
+    this.clearPostTurnCompact();
+    if (!(this.parent && this.singlePerProjectEnabled())) {
+      this.turnsSinceCompact = 0;
+      this.unifiedFailover = false;
+    }
     if (this.orchestrator !== this.preferred && !this.quota(quotaOf(this.preferred)).exhausted) {
       this.orchestrator = this.preferred;
       this.fallback = null;
@@ -3586,13 +3782,24 @@ class ApotheosysProvider {
     this.fallback = { from: fromName, reason, until: st.until };
     if (this.transcript.length) this.handoff = { intro: `você está assumindo esta conversa porque ${fromName} atingiu o limite de uso` };
     try {
-      await this.start(null, true);
+      await this.swapEngine(() => this.start(null, true));
     } catch (e) {
       this.orchestrator = from;
       this.fallback = prevFallback;
       this.handoff = prevHandoff;
+      // start() derruba a engine atual antes de subir a reserva: se a reserva falhou,
+      // tenta recuperar a original em vez de deixar o chat sem engine.
+      if (!this.engine) {
+        try {
+          await this.swapEngine(() => this.start(null, true));
+        } catch (re) {
+          this.output.appendLine(`[limite] não consegui recuperar ${fromName}: ${re.message}`);
+        }
+      }
       throw e;
     }
+    // a reserva começa uma sessão nova; a partir daqui a conversa é compactada mais cedo
+    this.turnsSinceCompact = 0;
     this.post({
       type: 'note',
       text: `${fromName} atingiu o limite (${reason}${st.until ? ', volta ' + untilText(st.until) : ''}). Segui com ${this.orchestratorName()} a partir daqui${this.transcript.length ? ', com o resumo da conversa' : ''}.`,
@@ -3636,6 +3843,9 @@ class ApotheosysProvider {
   }
 
   cancelLocalEngine() {
+    // a engine pode estar sendo trocada (failover) ou ainda subindo: o turno confere isto antes
+    // de cada envio, então o Parar não se perde
+    if (this.turnRunning) this.cancelPending = true;
     if (this.verifyAbort) {
       this.verifyAbort.abort();
       this.verifyAbort = null;
@@ -3734,17 +3944,38 @@ class ApotheosysProvider {
     this._activeRequester = requester;
     this._activeChannelId = req.channelId;
     this._activeChannelNote = contextNote || '';
+    this.lastTurnStop = null;
     try {
       await this.prompt(req.text, req.attach, req.labelTag, req.images, {
         ...(req.opts || {}),
         _fromOrchestrator: true,
       });
-      return { ok: true, text: this.turnText.trim() };
+      return { ok: true, text: this.turnText.trim(), stopReason: this.lastTurnStop || undefined };
     } finally {
       this._activeSink = null;
       this._activeRequester = null;
       this._activeChannelId = null;
       this._activeChannelNote = '';
+      // o próximo pedido da fila do projeto só começa depois disto: aplica aqui o que ficou
+      // esperando a engine ficar livre (troca de acesso ou de IA pedida durante o turno de outro chat)
+      await this.applyEnginePending();
+    }
+  }
+
+  async applyEnginePending() {
+    if (this.busy || this.turnRunning) return;
+    try {
+      if (this.pendingProviderChange) {
+        const ch = this.pendingProviderChange;
+        this.pendingProviderChange = null;
+        await this.applyProviderChange(ch.id, ch.on);
+      }
+      if (this.pendingAccessRestart) {
+        this.pendingAccessRestart = false;
+        await this.restartKeepingChat();
+      }
+    } catch (e) {
+      this.postError(e);
     }
   }
 
@@ -3752,7 +3983,12 @@ class ApotheosysProvider {
     text = String(text || '').trim();
     if (!text) return;
     this.clearIdleCompact();
-    if (this.compacting) await this.compacting.catch(() => {});
+    this.clearPostTurnCompact();
+    if (this.compacting) {
+      // compactação de fundo ainda resumindo: desiste dela em vez de fazer o usuário esperar
+      if (this.compactBackground && this.compactPhase === 'summary') this.compactAbandoned = true;
+      else await this.compacting.catch(() => {});
+    }
     const isVerifyFix = !!(opts && opts.isVerifyFix);
     const fromOrchestrator = !!(opts && opts._fromOrchestrator);
 
@@ -3781,6 +4017,7 @@ class ApotheosysProvider {
           }
           this.projectOrchestrator.updateChannelLabel(this.channelId, this.channelLabel);
         }
+        this._selfTurnRecorded = false;
         const res = await this.projectOrchestrator.dispatch(
           {
             channelId: this.channelId,
@@ -3794,7 +4031,9 @@ class ApotheosysProvider {
           { post: (msg) => this.postLocal(msg) }
         );
         wasCancelled = !!(res && res.stopReason === 'cancelled');
-        if (!wasCancelled) {
+        // quando esta mesma instância executou o turno (chat principal do host), o caminho da
+        // engine já registrou a troca no transcript; registrar de novo duplicava o contexto
+        if (!wasCancelled && !this._selfTurnRecorded) {
           this.transcript.push({ role: 'user', text }, { role: 'assistant', text: (res && res.text) || '' });
           if (this.transcript.length > 60) this.transcript = this.transcript.slice(-60);
         }
@@ -3827,13 +4066,16 @@ class ApotheosysProvider {
     let hadError = false;
     let cpId = null;
     const cwd = workspaceCwd();
+    this.turnRunning = true;
+    this.cancelPending = false;
+    this.clearPostTurnCompact();
     try {
       if (!fromOrchestrator) {
         if (!this.session) this.newSessionRecord();
         this.store.record(this.session, { type: 'user', text, label: label || null, images: (images || []).length || 0 });
         if (!this.session.title) this.session.title = text.replace(/\s+/g, ' ').slice(0, 70);
       }
-      await this.ensureStarted(true);
+      await this.swapEngine(() => this.ensureStarted(true));
       if (!this.engine) {
         this.post({ type: 'turnEnd', stopReason: 'error' });
         this.post({ type: 'status', state: 'noProviders' });
@@ -3851,7 +4093,6 @@ class ApotheosysProvider {
           } catch (e) {
             this.output.appendLine(`[limite] falha no failover preventivo: ${e.message}`);
           }
-          this.busy = true;
         }
       }
       const canCheckpoint =
@@ -3886,14 +4127,20 @@ class ApotheosysProvider {
       let res;
       let resumedOnce = false;
       let failovers = 0;
+      this.turnFiles = new Set();
       const resumeGone = async () => {
         this.output.appendLine('[sessões] a IA não achou a sessão antiga; seguindo com o resumo');
         this.resumedFrom = null;
         if (this.transcript.length) this.handoff = { intro: 'esta conversa foi reaberta e você está continuando de onde ela parou' };
-        await this.start(null, true);
-        this.busy = true;
+        await this.swapEngine(() => this.start(null, true));
       };
       for (let attempt = 0; ; attempt++) {
+        // Parar chegou enquanto a engine estava subindo ou sendo trocada: não envia o pedido
+        if (this.cancelPending) {
+          this.turnText = '';
+          res = { stopReason: 'cancelled' };
+          break;
+        }
         let engine = this.engine;
         if (!engine && !resumedOnce && this.resumedFrom) {
           resumedOnce = true;
@@ -3937,7 +4184,7 @@ class ApotheosysProvider {
           this.steerNote = null;
           break;
         } catch (e) {
-          if (!resumedOnce && this.resumedFrom && /(conversation|session).*(not found|no longer|invalid|exist)|no conversation found|encerrou/i.test(e.message)) {
+          if (!resumedOnce && this.resumedFrom && /(conversation|session).*(not found|no longer|invalid|exist)|no conversation found|encerrou \((?!fechado)/i.test(e.message)) {
             resumedOnce = true;
             await resumeGone();
             continue;
@@ -3951,6 +4198,9 @@ class ApotheosysProvider {
           this.forceExhausted(key, 'deu erro de limite', this.quota(key).until || (resets.length ? Math.min(...resets) : null));
           this.output.appendLine(`[limite] ${e.message}`);
           failovers++;
+          const partialText = this.turnText.trim();
+          const touched = [...this.turnFiles];
+          const stoppedName = this.orchestratorName();
           let switched = false;
           try {
             switched = await this.failover('deu erro de limite', triedQuotas);
@@ -3959,12 +4209,25 @@ class ApotheosysProvider {
             if (failovers < 2) switched = await this.failover('deu erro de limite', triedQuotas).catch(() => false);
           }
           if (!switched) throw e;
-          this.busy = true;
+          // o pedido é reenviado do zero: conta à IA nova o que a anterior já fez antes de parar
+          if (partialText || touched.length) {
+            const clip = partialText.length > 1500 ? partialText.slice(0, 1500) + '…' : partialText;
+            this.steerNote =
+              `${stoppedName} parou por limite no meio deste mesmo pedido. ` +
+              (touched.length ? `Arquivos que ele já alterou: ${touched.slice(0, 20).join(', ')}. Confira o estado atual antes de editar, sem refazer. ` : '') +
+              (clip ? `O que ele já tinha dito: ${clip}` : '');
+          }
         }
       }
       wasCancelled = !!(res && res.stopReason === 'cancelled');
-      this.transcript.push({ role: 'user', text }, { role: 'assistant', text: this.turnText.trim() });
-      if (this.transcript.length > 60) this.transcript = this.transcript.slice(-60);
+      this.lastTurnStop = (res && res.stopReason) || null;
+      // cancelado antes de a IA responder qualquer coisa: o pedido não entrou na conversa dela
+      if (!wasCancelled || this.turnText.trim()) {
+        this.transcript.push({ role: 'user', text }, { role: 'assistant', text: this.turnText.trim() });
+        if (this.transcript.length > 60) this.transcript = this.transcript.slice(-60);
+        if (!wasCancelled) this.turnsSinceCompact++;
+      }
+      if (fromOrchestrator && this._activeRequester === this) this._selfTurnRecorded = true;
       let fin = null;
       let checkpoint = null;
       if (cpId) {
@@ -3986,6 +4249,7 @@ class ApotheosysProvider {
         engine: (res && res.engine) || (this.engine && this.engine.kind),
         ...(checkpoint ? { checkpoint } : {}),
       });
+      if (this.cancelPending) wasCancelled = true;
       const automation = this.automationConfig();
       if (
         !wasCancelled &&
@@ -4052,12 +4316,15 @@ class ApotheosysProvider {
       this.notifyPendingToolsmith();
       throw e;
     } finally {
+      this.turnRunning = false;
+      this.cancelPending = false;
       if (!fromOrchestrator) {
         this.busy = false;
         this.post({ type: 'busy', busy: false });
         this.saveSession();
         this.drainNext({ wasCancelled, hadError });
       }
+      if (!hadError && !wasCancelled) this.schedulePostTurnCompact();
     }
   }
 
@@ -4199,10 +4466,19 @@ class ApotheosysProvider {
       await this.context.globalState.update('autonomy', value);
       const crossedPlan = (prevAutonomy === 'planejar') !== (value === 'planejar');
       if (this.engine) {
-        if (crossedPlan && !this.busy) {
+        if (crossedPlan && !this.engineBusy()) {
           await this.restartKeepingChat();
         } else {
-          await this.engine.setAutonomy(value, this.permissionModeFor(this.engine.kind));
+          try {
+            await this.engine.setAutonomy(value, this.permissionModeFor(this.engine.kind));
+          } catch (e) {
+            // não deixa a UI mostrar um modo que a engine não aplicou
+            this.autonomy = prevAutonomy;
+            await this.context.globalState.update('autonomy', prevAutonomy);
+            this.postSession();
+            vscode.window.showErrorMessage(`Apotheosys: ${e.message}`);
+            return;
+          }
           if (crossedPlan) this.pendingAccessRestart = true;
         }
       }
@@ -4351,6 +4627,10 @@ ${isEditor ? '' : '<div id="tabstrip" class="tabstrip" role="tablist" aria-label
 
   dispose() {
     if (this.disposePromise) return this.disposePromise;
+    clearTimeout(this.postSessionTimer);
+    this.postSessionTimer = null;
+    this.clearPostTurnCompact();
+    this.clearIdleCompact();
     this.clearSaveTimer();
     this.saveSession();
     if (this.parent) {
@@ -4451,6 +4731,7 @@ function activate(context) {
     provider.output.appendLine(`[ide] falha ao iniciar ponte da IDE: ${e.message}`);
   });
   registerInlineEdit(context, provider);
+  provider.scheduleWorktreeSweep();
   provider
     .refreshProviders()
     .then(() => {
@@ -4526,4 +4807,5 @@ function deactivate() {
   return undefined;
 }
 
-module.exports = { activate, deactivate };
+// _test: só para os testes de fluxo (test/core-geral.test.js); o VS Code usa activate/deactivate
+module.exports = { activate, deactivate, _test: { ApotheosysProvider, detectReposCached } };
