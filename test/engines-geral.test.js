@@ -390,15 +390,30 @@ async function withAgy(env, fn) {
   }
 }
 
-test('ask_gemini: acesso edits manda --mode accept-edits com regra write_file e preserva o settings do usuário', async () => {
-  await withAgy(() => ({ APO_ACCESS: 'edits' }), async (s) => {
+test('ask_gemini: acesso edits manda accept-edits, escreve só no projeto e nega terminal', async () => {
+  await withAgy(() => ({ APO_ACCESS: 'edits' }), async (s, dir) => {
     const r = await s.ask({ prompt: 'ajuste', mode: 'edit' });
     const out = r.content[0].text;
     assert.ok(!r.isError, out);
     assert.match(out, /"--mode","accept-edits"/);
-    assert.match(out, /"--settings"/);
-    assert.match(out, /write_file\(\*\)/);
+    const args = JSON.parse(out.match(/ARGS=(.*)/)[1]);
+    assert.equal(args[args.indexOf('--add-dir') + 1], dir);
+    const settings = JSON.parse(out.match(/SETTINGS=(.*)/)[1]);
+    assert.deepEqual(settings.permissions.deny, ['command(*)']);
+    assert.ok(!(settings.permissions.allow || []).includes('write_file(*)'), 'não libera escrita no disco todo');
     assert.doesNotMatch(out, /dangerously-skip-permissions/);
+  });
+});
+
+test('ask_gemini: modo plan bloqueia escrita e terminal de verdade (o --mode plan do agy é só uma dica)', async () => {
+  await withAgy(() => ({ APO_ACCESS: 'full' }), async (s) => {
+    const r = await s.ask({ prompt: 'leia' });
+    const out = r.content[0].text;
+    assert.ok(!r.isError, out);
+    assert.match(out, /"--mode","plan"/);
+    const settings = JSON.parse(out.match(/SETTINGS=(.*)/)[1]);
+    assert.deepEqual(settings.permissions.deny, ['write_file(*)', 'command(*)']);
+    assert.doesNotMatch(out, /"--add-dir"/);
   });
 });
 

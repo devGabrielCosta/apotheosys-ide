@@ -14,12 +14,18 @@ const LIMIT = /usage limit|rate.?limit|limit (reached|exceeded)|reached your|hit
 // no acesso auto o Gemini não tem classificador de comandos como o Claude, e cai em accept-edits.
 const ALLOWED_MODES = { plan: ["plan"], ask: ["plan"], edits: ["plan", "accept-edits"], auto: ["plan", "accept-edits"], full: ["plan", "accept-edits", "auto"] };
 // o agy headless não consegue perguntar: nega a ferramenta e às vezes sai com código 0 e sem texto
-const DENIED = /headless mode cannot prompt|cannot prompt for (the )?permission|required the \S+ permission/i;
+const DENIED = /headless mode cannot prompt|cannot prompt for (the )?permission|required the \S+ permission|user-configured deny rule/i;
 const MODE_UNAVAILABLE = /--mode (\S+) is not available/i;
 const LIMIT_COOLDOWN_MS = Math.max(0, Number(process.env.AGY_LIMIT_COOLDOWN_S ?? 1800)) * 1000;
 const USER_SETTINGS = join(homedir(), ".gemini", "antigravity-cli", "settings.json");
-// regra de permissão do agy (mesma sintaxe do settings.json do usuário): libera só escrita de arquivo, não comandos
-const WRITE_RULE = "write_file(*)";
+// Testado no agy 1.5.18 (headless):
+// - "--mode plan" só prefixa "/plan" no pedido: é uma dica ao modelo e NÃO impede escrita;
+// - permissions.deny é aplicado pelo próprio agy e vence o allow; a checagem write_file cobre edit_file;
+// - a escrita já vale sem regra no cwd, nas pastas confiáveis e nas de --add-dir; fora delas o headless nega;
+// - allow por pasta (dir/*, dir/**) não funciona, só caminho exato ou "*" (que liberaria o disco todo).
+// Por isso: plan nega escrita e terminal; accept-edits nega só terminal e escreve no projeto (--add-dir cwd).
+const DENY_READONLY = ["write_file(*)", "command(*)"];
+const DENY_EDITS = ["command(*)"];
 
 let limitUntil = 0;
 let limitDetail = "";
@@ -62,35 +68,38 @@ function limitLine(s) {
   return line ? line.trim().slice(0, 160) : "";
 }
 
-// Junta a configuração do usuário (modelo, pastas confiáveis, regras) com a regra de escrita,
+// Junta a configuração do usuário (modelo, pastas confiáveis, regras) com as regras de bloqueio,
 // para a sessão funcionar igual se o agy tratar --settings como sobreposição ou como substituição.
-function writeSettingsFile() {
+function writeSettingsFile(denyRules) {
   let base = {};
   try {
     const raw = JSON.parse(readFileSync(USER_SETTINGS, "utf8"));
     if (raw && typeof raw === "object" && !Array.isArray(raw)) base = raw;
   } catch {}
   const perms = base.permissions && typeof base.permissions === "object" ? { ...base.permissions } : {};
-  const allow = Array.isArray(perms.allow) ? perms.allow.slice() : [];
-  if (!allow.includes(WRITE_RULE)) allow.push(WRITE_RULE);
+  const deny = Array.isArray(perms.deny) ? perms.deny.slice() : [];
+  denyRules.forEach((r) => {
+    if (!deny.includes(r)) deny.push(r);
+  });
   const dir = join(tmpdir(), "apotheosys");
   mkdirSync(dir, { recursive: true });
   const file = join(dir, `agy-settings-${randomUUID()}.json`);
-  writeFileSync(file, JSON.stringify({ ...base, permissions: { ...perms, allow } }), { mode: 0o600 });
+  writeFileSync(file, JSON.stringify({ ...base, permissions: { ...perms, deny } }), { mode: 0o600 });
   return file;
 }
 
-// plan: só lê. accept-edits: edita arquivos com a regra write_file liberada, sem terminal.
+// plan: só lê (escrita e terminal negados de verdade). accept-edits: edita só no projeto, sem terminal.
 // auto (só com acesso total): pula as permissões, porque o modo auto não existe em toda conta.
-function agyArgs({ mode, access, body, timeout, model, effort, addDirs, settingsFile }) {
-  // ALLOWED_MODES só deixa chegar "auto" com acesso auto ou total; a checagem dupla é defesa
+function agyArgs({ mode, access, body, timeout, model, effort, addDirs, settingsFile, cwd }) {
+  // ALLOWED_MODES só deixa chegar "auto" com acesso total; a checagem dupla é defesa
   const skip = mode === "auto" && access === "full";
   const args = ["-p", body, "--output-format", "text"];
   if (skip) args.push("--dangerously-skip-permissions");
   else args.push("--mode", mode === "auto" ? "plan" : mode);
   if (settingsFile) args.push("--settings", settingsFile);
   args.push("--print-timeout", `${timeout}s`);
-  (addDirs || []).forEach((d) => args.push("--add-dir", d));
+  const dirs = [...(mode === "accept-edits" && cwd ? [cwd] : []), ...(addDirs || [])];
+  [...new Set(dirs)].forEach((d) => args.push("--add-dir", d));
   if (model) args.push("--model", model);
   if (effort) args.push("--effort", effort);
   return args;
@@ -128,8 +137,8 @@ async function askGemini(a, ctx) {
       writeFileSync(spill, body, { mode: 0o600 });
       body = `${guard}O pedido completo esta no arquivo ${spill}. Leia o arquivo inteiro e siga o que ele pede.`.replace(/\r?\n+/g, " ").trim();
     }
-    if (mode === "accept-edits") settingsFile = writeSettingsFile();
-    const args = agyArgs({ mode, access, body, timeout, model, effort, addDirs: validAddDirs(), settingsFile });
+    if (!skipping) settingsFile = writeSettingsFile(mode === "accept-edits" ? DENY_EDITS : DENY_READONLY);
+    const args = agyArgs({ mode, access, body, timeout, model, effort, addDirs: validAddDirs(), settingsFile, cwd });
     ctx.progress("Gemini trabalhando");
     const r = await runChild(AGY, args, { cwd, timeoutMs: (timeout + 30) * 1000, ctx });
     if (r.cancelled) return text("Cancelado.", true);
@@ -151,13 +160,13 @@ async function askGemini(a, ctx) {
       const why =
         mode === "plan"
           ? "o modo plan não grava nada"
-          : "o agy headless negou a permissão de escrita (não dá para perguntar ao usuário sem janela)";
+          : "o agy negou a ação (comando de terminal ou escrita fora da pasta do projeto ficam bloqueados sem acesso total)";
       const fix =
         mode === "plan"
           ? ""
-          : access === "auto" || access === "full"
+          : access === "full"
             ? ' Tente de novo com mode "auto" ou faça a edição com outra IA.'
-            : " Para o Gemini editar sozinho o usuário precisa liberar acesso auto ou total; por ora faça a edição com outra IA a partir da proposta.";
+            : " Faça essa parte com outra IA a partir da proposta, ou peça ao usuário acesso total.";
       if (mode === "plan" && out) return text(`${modeNote}${out}\n\n[Aviso: o Gemini tentou gravar arquivos, mas ${why}.]`);
       return text(`${modeNote}O Gemini NAO alterou arquivos: ${why}.${fix}${out ? `\n\nResposta dele:\n${out}` : ""}\n${errTail}`.trim(), true);
     }
