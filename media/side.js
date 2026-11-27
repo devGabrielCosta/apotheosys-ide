@@ -1,7 +1,11 @@
 (function () {
   'use strict';
-  const vscode = acquireVsCodeApi();
-  const root = document.getElementById('side');
+  // a Central (hub.js) e as seções dividem a mesma webview: acquireVsCodeApi só pode ser chamado uma vez
+  const vscode = window.__apoVs || (window.__apoVs = acquireVsCodeApi());
+  // multi: todas as seções numa página só, abrindo e fechando no tamanho do conteúdo (uma rolagem só)
+  const multiRoot = document.getElementById('side-all');
+  const multi = !!multiRoot;
+  const root = multiRoot || document.getElementById('side');
   const kind = document.body.dataset.kind || '';
   const post = (m) => vscode.postMessage(m);
   const U = window.ApoUtils || {};
@@ -31,6 +35,8 @@
   const inTab = document.body.dataset.intab === '1';
 
   function head(title, sub) {
+    // na página única o título já está no cabeçalho da seção
+    if (multi) return `<div class="side-top acc-sub"><div class="ag-row">${sub ? `<span>${esc(sub)}</span>` : ''}<span class="grow"></span>${link('abrir em aba', 'openSideTab')}${link('janela', 'popOutSideTab')}</div></div>`;
     const acts = inTab
       ? `<span class="grow"></span>${link('destacar janela', 'popOutSideTab')}`
       : `<span class="grow"></span>${link('aba', 'openSideTab')}${link('janela', 'popOutSideTab')}`;
@@ -222,42 +228,101 @@
 
   const RENDER = { agents: renderAgents, ais: renderAis, config: renderConfig, skills: renderSkills, vault: renderVault, panels: renderPanels };
 
-  function render(s) {
+  const SECTIONS = [
+    ['agents', 'Agentes'],
+    ['ais', 'IAs'],
+    ['config', 'Configuração'],
+    ['skills', 'Skills e MCP'],
+    ['vault', 'Cofre'],
+    ['panels', 'Painéis'],
+  ];
+  const lastByKind = {};
+  const saved = (vscode.getState && vscode.getState()) || {};
+  const openKinds = new Set(Array.isArray(saved.sideOpen) ? saved.sideOpen.filter((k) => RENDER[k]) : []);
+
+  function syncOpen() {
+    const cur = (vscode.getState && vscode.getState()) || {};
+    if (vscode.setState) vscode.setState({ ...cur, sideOpen: [...openKinds] });
+    post({ type: 'sideSections', open: [...openKinds] });
+  }
+
+  function buildSections() {
+    let h = '';
+    SECTIONS.forEach(([k, title]) => {
+      const open = openKinds.has(k);
+      h += `<section class="acc${open ? ' open' : ''}" data-kind="${k}"><button type="button" class="acc-h" data-key="acc-${k}" data-acc="${k}" aria-expanded="${open}" aria-controls="acc-b-${k}"><span class="acc-chev" aria-hidden="true"></span>${esc(title)}</button><div class="acc-b" id="acc-b-${k}"${open ? '' : ' hidden'}><div class="muted-line">Carregando…</div></div></section>`;
+    });
+    root.innerHTML = h;
+  }
+
+  function toggleSection(k) {
+    const sec = root.querySelector(`.acc[data-kind="${cssEsc(k)}"]`);
+    if (!sec) return;
+    const open = !openKinds.has(k);
+    if (open) openKinds.add(k);
+    else openKinds.delete(k);
+    sec.classList.toggle('open', open);
+    sec.querySelector('.acc-h').setAttribute('aria-expanded', String(open));
+    sec.querySelector('.acc-b').hidden = !open;
+    syncOpen();
+  }
+
+  function render(s, k) {
     if (!s || typeof s !== 'object') return;
-    const fn = RENDER[kind];
+    const which = multi ? k : kind;
+    const fn = RENDER[which];
     if (!fn) return;
+    const target = multi ? root.querySelector(`#acc-b-${cssEsc(which)}`) : root;
+    if (!target) return;
     const h = fn(s);
-    if (h === lastHtml) return;
-    lastHtml = h;
+    if (multi ? lastByKind[which] === h : h === lastHtml) return;
+    if (multi) lastByKind[which] = h;
+    else lastHtml = h;
     const scrollTop = window.scrollY || document.documentElement.scrollTop || document.body.scrollTop || 0;
     const ae = document.activeElement;
-    const focusKey = ae && root.contains(ae) && ae.dataset ? ae.dataset.key || '' : '';
-    root.innerHTML = h;
-    root.querySelectorAll('[data-w]').forEach((e) => {
+    const focusKey = ae && target.contains(ae) && ae.dataset ? ae.dataset.key || '' : '';
+    target.innerHTML = h;
+    target.querySelectorAll('[data-w]').forEach((e) => {
       const w = Number(e.dataset.w);
       e.style.width = (Number.isFinite(w) ? Math.min(100, Math.max(0, w)) : 0) + '%';
     });
     window.scrollTo(0, scrollTop);
     if (focusKey) {
-      const target = root.querySelector(`[data-key="${cssEsc(focusKey)}"]`);
-      if (target) target.focus({ preventScroll: true });
+      const el = target.querySelector(`[data-key="${cssEsc(focusKey)}"]`);
+      if (el) el.focus({ preventScroll: true });
     }
   }
 
   root.addEventListener('click', (e) => {
+    const acc = e.target.closest('[data-acc]');
+    if (acc && multi) {
+      toggleSection(acc.dataset.acc);
+      return;
+    }
     const t = e.target.closest('[data-a]');
     if (!t || t.disabled) return;
     const msg = { type: t.dataset.a };
     ['id', 'on', 'tab', 'name', 'panel', 'index'].forEach((k) => {
       if (t.dataset[k] !== undefined) msg[k] = t.dataset[k];
     });
+    if (multi) {
+      const sec = t.closest('.acc');
+      if (!sec) return;
+      msg.kind = sec.dataset.kind;
+    }
     post(msg);
   });
 
   window.addEventListener('message', (ev) => {
     if (!ev.data || typeof ev.data !== 'object') return;
-    if (ev.data.type === 'state') render(ev.data.state);
+    if (ev.data.type !== 'state') return;
+    if (multi) {
+      if (ev.data.kind) render(ev.data.state, String(ev.data.kind));
+    } else render(ev.data.state);
   });
 
-  post({ type: 'ready' });
+  if (multi) {
+    buildSections();
+    syncOpen();
+  } else post({ type: 'ready' });
 })();

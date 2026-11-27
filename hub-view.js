@@ -7,15 +7,22 @@ class HubView {
     this.p = provider;
     this.view = null;
     this.timer = null;
+    this.openSections = new Set();
   }
 
   resolveWebviewView(view) {
     this.view = view;
+    // a página nova manda "sideSections" ao carregar
+    this.openSections = new Set();
     const media = vscode.Uri.joinPath(this.p.context.extensionUri, 'media');
     view.webview.options = { enableScripts: true, localResourceRoots: [media] };
     view.webview.html = this.html(view.webview, media);
     view.webview.onDidReceiveMessage((m) => this.onMessage(m).catch((e) => this.p.output.appendLine('[central] ' + e.message)));
-    view.onDidChangeVisibility(() => view.visible && this.refresh());
+    view.onDidChangeVisibility(() => {
+      if (!view.visible) return;
+      this.refresh();
+      if (typeof this.p.scheduleSideViews === 'function') this.p.scheduleSideViews();
+    });
     view.onDidDispose(() => {
       clearTimeout(this.timer);
       this.timer = null;
@@ -43,9 +50,43 @@ class HubView {
     if (this.view && this.view.visible) this.view.webview.postMessage({ type: 'state', state: this.p.hubState() });
   }
 
+  // seções abertas na própria Central (Agentes, IAs, Configuração...): só elas recebem estado
+  isSectionOpen(kind) {
+    return !!(this.view && this.view.visible && this.openSections.has(kind));
+  }
+
+  postSection(kind, state) {
+    if (this.view) this.view.webview.postMessage({ type: 'state', kind, state });
+  }
+
+  sideView(kind) {
+    const sv = this.p.sideViews;
+    return sv && Array.isArray(sv.views) ? sv.views.find((v) => v.def.kind === kind) : null;
+  }
+
   async onMessage(m) {
     if (!m || typeof m !== 'object' || typeof m.type !== 'string') return;
     const p = this.p;
+    if (m.type === 'sideSections') {
+      const before = this.openSections;
+      this.openSections = new Set((Array.isArray(m.open) ? m.open : []).map(String));
+      const opened = [...this.openSections].filter((k) => !before.has(k));
+      for (const k of opened) {
+        const v = this.sideView(k);
+        if (!v) continue;
+        await v.pushNow();
+        if (k === 'ais' || k === 'config') {
+          await p.ensureProviders();
+          p.refreshUsage();
+          await v.pushNow();
+        }
+      }
+      return;
+    }
+    if (typeof m.kind === 'string') {
+      const v = this.sideView(m.kind);
+      return v ? v.onMessage(m) : undefined;
+    }
     const focusChat = () => vscode.commands.executeCommand('apotheosys.chat.focus');
     switch (m.type) {
       case 'ready':
@@ -105,6 +146,8 @@ class HubView {
     const css1 = webview.asWebviewUri(vscode.Uri.joinPath(media, 'main.css'));
     const css2 = webview.asWebviewUri(vscode.Uri.joinPath(media, 'hub.css'));
     const js = webview.asWebviewUri(vscode.Uri.joinPath(media, 'hub.js'));
+    const sideUri = webview.asWebviewUri(vscode.Uri.joinPath(media, 'side.js'));
+    const mdUri = webview.asWebviewUri(vscode.Uri.joinPath(media, 'chat', 'markdown.js'));
     const logo = webview.asWebviewUri(vscode.Uri.joinPath(media, 'logo.svg'));
     return `<!DOCTYPE html>
 <html lang="pt-BR">
@@ -118,8 +161,11 @@ class HubView {
 </head>
 <body class="hub-page" data-logo="${logo}">
 <div id="hub"></div>
+<div id="side-all"></div>
 <script nonce="${nonce}" src="${utilsUri}"></script>
+<script nonce="${nonce}" src="${mdUri}"></script>
 <script nonce="${nonce}" src="${js}"></script>
+<script nonce="${nonce}" src="${sideUri}"></script>
 </body>
 </html>`;
   }

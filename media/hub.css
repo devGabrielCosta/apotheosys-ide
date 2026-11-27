@@ -374,3 +374,58 @@ body.hub-page {
   flex-wrap: wrap;
   gap: 6px;
 }
+
+/* Seções dentro da Central: abrem no tamanho do conteúdo, a página inteira rola junto */
+#side-all {
+  margin: 12px -14px 0;
+}
+.acc {
+  border-top: 1px solid var(--border);
+}
+.acc-h {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 7px 14px;
+  border: 0;
+  background: none;
+  color: var(--vscode-sideBarSectionHeader-foreground, var(--fg));
+  font: inherit;
+  font-size: 0.8em;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  text-align: left;
+  cursor: pointer;
+}
+.acc-h:hover {
+  background: var(--vscode-list-hoverBackground, transparent);
+}
+.acc-h:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+.acc-chev {
+  width: 0;
+  height: 0;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  border-left: 5px solid currentColor;
+  transition: transform 0.12s ease;
+}
+.acc.open .acc-chev {
+  transform: rotate(90deg);
+}
+.acc-b {
+  padding: 2px 14px 10px;
+}
+.acc-b[hidden] {
+  display: none;
+}
+.acc-sub {
+  margin-bottom: 4px;
+}
+.acc-sub .ag-row {
+  gap: 8px;
+}

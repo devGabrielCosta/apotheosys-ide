@@ -114,8 +114,13 @@ class SideView {
     }
   }
 
+  embedded() {
+    const hub = this.p.hub;
+    return !!(hub && typeof hub.isSectionOpen === 'function' && hub.isSectionOpen(this.def.kind));
+  }
+
   schedule() {
-    if ((!this.view && !this.tabPanel) || this.timer) return;
+    if ((!this.view && !this.tabPanel && !this.embedded()) || this.timer) return;
     this.timer = setTimeout(() => {
       this.timer = null;
       this.refresh();
@@ -126,9 +131,11 @@ class SideView {
     const targets = [];
     if (this.view && this.view.visible) targets.push(this.view.webview);
     if (this.tabPanel) targets.push(this.tabPanel.webview);
-    if (!targets.length) return;
+    const embedded = this.embedded();
+    if (!targets.length && !embedded) return;
     const state = await this.state();
     targets.forEach((wv) => wv.postMessage({ type: 'state', state }));
+    if (embedded) this.p.hub.postSection(this.def.kind, state);
   }
 
   async state() {
@@ -183,6 +190,9 @@ class SideView {
     const state = await this.state();
     if (this.view) this.view.webview.postMessage({ type: 'state', state });
     if (this.tabPanel) this.tabPanel.webview.postMessage({ type: 'state', state });
+    if (this.p.hub && typeof this.p.hub.postSection === 'function' && this.p.hub.openSections && this.p.hub.openSections.has(this.def.kind)) {
+      this.p.hub.postSection(this.def.kind, state);
+    }
   }
 
   async onVault(m) {
@@ -252,8 +262,9 @@ function openPanelWebview(context, registry, id) {
 }
 
 function registerSideViews(provider, context) {
+  // as seções vivem dentro da Central (hub-view.js), abrindo no tamanho do conteúdo; aqui ficam
+  // o estado, as ações e a versão em aba/janela de cada uma
   const views = SIDE_VIEWS.map((def) => new SideView(provider, def));
-  views.forEach((v) => context.subscriptions.push(vscode.window.registerWebviewViewProvider(v.def.id, v)));
   if (provider.uiRegistry) context.subscriptions.push(provider.uiRegistry.onDidChange(() => views.forEach((v) => v.schedule())));
   return {
     views,

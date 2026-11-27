@@ -1,6 +1,7 @@
 (function () {
   'use strict';
-  const vscode = acquireVsCodeApi();
+  // side.js roda na mesma página (seções abaixo da Central) e reaproveita esta instância
+  const vscode = window.__apoVs || (window.__apoVs = acquireVsCodeApi());
   const root = document.getElementById('hub');
   const logo = document.body.dataset.logo || '';
   const post = (m) => vscode.postMessage(m);
@@ -182,7 +183,8 @@
 
   window.addEventListener('message', (ev) => {
     if (!ev.data || typeof ev.data !== 'object') return;
-    if (ev.data.type === 'state') render(ev.data.state);
+    // estado com "kind" é de uma seção (side.js), não da Central
+    if (ev.data.type === 'state' && !ev.data.kind) render(ev.data.state);
   });
 
   post({ type: 'ready' });

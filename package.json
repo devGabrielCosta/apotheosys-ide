@@ -74,42 +74,6 @@
           "type": "webview",
           "id": "apotheosys.hub",
           "name": "Central"
-        },
-        {
-          "type": "webview",
-          "id": "apotheosys.agents",
-          "name": "Agentes",
-          "visibility": "collapsed"
-        },
-        {
-          "type": "webview",
-          "id": "apotheosys.ais",
-          "name": "IAs",
-          "visibility": "collapsed"
-        },
-        {
-          "type": "webview",
-          "id": "apotheosys.config",
-          "name": "Configuração",
-          "visibility": "collapsed"
-        },
-        {
-          "type": "webview",
-          "id": "apotheosys.skills",
-          "name": "Skills e MCP",
-          "visibility": "collapsed"
-        },
-        {
-          "type": "webview",
-          "id": "apotheosys.vault",
-          "name": "Cofre",
-          "visibility": "collapsed"
-        },
-        {
-          "type": "webview",
-          "id": "apotheosys.panels",
-          "name": "Painéis",
-          "visibility": "collapsed"
         }
       ],
       "apotheosys-browser": [
