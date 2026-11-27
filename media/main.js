@@ -51,7 +51,11 @@
   if (input) {
     input.setAttribute('aria-controls', 'slash');
     input.setAttribute('aria-expanded', 'false');
+    input.setAttribute('aria-autocomplete', 'list');
+    if (!input.getAttribute('aria-label')) input.setAttribute('aria-label', 'Mensagem para a IA');
   }
+  const emptyHint = document.querySelector('#empty .empty-hint');
+  if (emptyHint) emptyHint.textContent = 'Enter envia, Shift+Enter quebra linha, seta para cima repete a última mensagem, Esc interrompe.';
   if (settingsEl) {
     settingsEl.setAttribute('role', 'dialog');
     settingsEl.setAttribute('aria-modal', 'true');
@@ -100,6 +104,15 @@
   let learnSeq = 0;
   let lastLearnChip = null;
   let lastTriggerEl = null;
+  let lastSent = '';
+  let workTimer = null;
+  let busySince = 0;
+  let archived = [];
+  let olderBtn = null;
+  const ARCHIVE_MAX = 160;
+  const ARCHIVE_CHUNK = 60;
+  const archiveCount = U.archiveCount || ((n, max, chunk) => (n <= max ? 0 : Math.min(n - 1, Math.max(chunk, n - max))));
+  const isSafeImageSrc = U.isSafeImageSrc || ((u) => /^(data:image\/(png|jpeg|webp|gif);base64,|https:)/i.test(String(u || '')));
   const tools = new Map();
   const checkpointBtns = new Map();
   const learnChips = new Map();
@@ -191,12 +204,31 @@
   const queueBar = dynUi.queueBar;
   const ctxAuditBtn = dynUi.ctxAuditBtn;
 
+  let jumpBtn = null;
+  if (composerEl) {
+    jumpBtn = el('button', 'jump-btn', '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3.5 8.5 8 13l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Ir para o fim</span>');
+    jumpBtn.type = 'button';
+    jumpBtn.hidden = true;
+    jumpBtn.title = 'Voltar para a mensagem mais recente';
+    jumpBtn.addEventListener('click', () => {
+      scroll(true);
+      input.focus();
+    });
+    composerEl.insertBefore(jumpBtn, composerEl.firstChild);
+  }
+  function syncJump() {
+    if (!jumpBtn) return;
+    const show = !stick && empty.hidden && msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight > 160;
+    if (jumpBtn.hidden === show) jumpBtn.hidden = !show;
+  }
   msgs.addEventListener('scroll', () => {
     stick = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 60;
+    syncJump();
   });
   function scroll(force) {
     if (force) stick = true;
     if (stick) msgs.scrollTop = msgs.scrollHeight;
+    syncJump();
   }
 
   const dirty = new Set();
@@ -285,6 +317,8 @@
     hidePopup();
     loading = !!isLoading;
     [...msgs.children].forEach((c) => c !== empty && c.remove());
+    archived = [];
+    olderBtn = null;
     empty.hidden = false;
     usage.ctx = null;
     usage.totals = zeroUsage();
@@ -298,8 +332,68 @@
   function add(node) {
     empty.hidden = true;
     msgs.appendChild(node);
+    if (!replaying && msgs.childElementCount > ARCHIVE_MAX + 2) archiveOld(false);
     scroll();
     return node;
+  }
+
+  function liveNodes() {
+    return [...msgs.children].filter((c) => c !== empty && c !== olderBtn);
+  }
+
+  function archiveOld(force) {
+    if (!force && !stick) return;
+    const nodes = liveNodes();
+    const want = archiveCount(nodes.length, ARCHIVE_MAX, ARCHIVE_CHUNK);
+    if (!want) return;
+    const keep = new Set([turn, lastTurnEl, pendingTurn, lastUser].filter(Boolean));
+    let cut = 0;
+    while (cut < want) {
+      const c = nodes[cut];
+      if (keep.has(c) || (c.querySelector && c.querySelector('.perm:not(.done)'))) break;
+      cut++;
+    }
+    if (!cut) return;
+    const chunk = nodes.slice(0, cut);
+    chunk.forEach((c) => c.remove());
+    for (let i = 0; i < chunk.length; i += ARCHIVE_CHUNK) archived.push(chunk.slice(i, i + ARCHIVE_CHUNK));
+    renderOlderBtn();
+  }
+
+  function renderOlderBtn() {
+    const total = archived.reduce((a, ch) => a + ch.length, 0);
+    if (!total) {
+      if (olderBtn) olderBtn.remove();
+      olderBtn = null;
+      return;
+    }
+    if (!olderBtn) {
+      olderBtn = el('button', 'older-btn');
+      olderBtn.type = 'button';
+      olderBtn.addEventListener('click', restoreOlder);
+    }
+    const next = archived[archived.length - 1].length;
+    olderBtn.textContent = `Mostrar mensagens anteriores (${next} de ${total} ocultas)`;
+    olderBtn.title = 'Para a conversa ficar leve, as mensagens mais antigas saem da tela. Nada foi apagado.';
+    const first = liveNodes()[0] || null;
+    if (olderBtn.parentNode !== msgs || olderBtn.nextSibling !== first) msgs.insertBefore(olderBtn, first);
+  }
+
+  function restoreOlder() {
+    const chunk = archived.pop();
+    if (!chunk) return;
+    const prevH = msgs.scrollHeight;
+    const prevTop = msgs.scrollTop;
+    const first = liveNodes()[0] || null;
+    const frag = document.createDocumentFragment();
+    chunk.forEach((c) => frag.appendChild(c));
+    msgs.insertBefore(frag, first);
+    stick = false;
+    renderOlderBtn();
+    msgs.scrollTop = prevTop + (msgs.scrollHeight - prevH);
+    if (olderBtn) olderBtn.focus({ preventScroll: true });
+    else input.focus({ preventScroll: true });
+    syncJump();
   }
 
   function addUser(text, file, images) {
@@ -307,12 +401,15 @@
     if (Array.isArray(images) && images.length) {
       const g = el('div', 'user-imgs');
       images.forEach((img, idx) => {
+        if (!img || !isSafeImageSrc(img.url)) return;
         const im = document.createElement('img');
         im.src = img.url;
         im.alt = 'Imagem anexada ' + (idx + 1);
+        im.loading = 'lazy';
+        im.decoding = 'async';
         g.appendChild(im);
       });
-      b.appendChild(g);
+      if (g.childNodes.length) b.appendChild(g);
     }
     const t = el('div', 'user-text');
     t.innerHTML = formatUserText(text);
@@ -680,7 +777,7 @@
     }
     p.innerHTML =
       '<div class="plan-h">Plano</div>' +
-      (u.entries || []).map((e) => `<div class="pe ${esc(e.status)}"><span class="box"></span><span>${esc(e.content)}</span></div>`).join('');
+      (u.entries || []).map((e) => `<div class="pe ${esc(e.status)}"><span class="pe-box" aria-hidden="true"></span><span>${esc(e.content)}</span></div>`).join('');
     scroll();
   }
 
@@ -693,6 +790,8 @@
     const tc = m.toolCall || {};
     const box = el('div', 'perm');
     box.dataset.req = m.reqId;
+    box.setAttribute('role', 'group');
+    box.setAttribute('aria-label', 'Pedido de permissão');
     const VERB = { read: 'ler', edit: 'editar', delete: 'apagar', move: 'mover', search: 'buscar', execute: 'rodar um comando', fetch: 'acessar a web', agent: 'criar um agente', gemini: 'chamar o Gemini', claude: 'chamar o Claude', gpt: 'chamar o GPT' };
     const who = { gemini: 'O Gemini', gpt: 'O GPT' }[document.body.dataset.engine] || 'O Claude';
     const what = VERB[tc.kind] || 'usar uma ferramenta';
@@ -702,10 +801,17 @@
     (tc.content || []).forEach((c) => c && c.type === 'diff' && box.appendChild(diffView(c)));
     const btns = el('div', 'perm-btns');
     const answer = (o) => {
+      if (box.classList.contains('done')) return;
+      const hadFocus = box.contains(document.activeElement);
       post({ type: 'permission', reqId: m.reqId, optionId: o.optionId });
       btns.remove();
       box.classList.add('done', /^allow/.test(o.kind) ? 'ok' : 'no');
       box.appendChild(el('div', 'perm-r', esc(PERM_LABEL[o.kind] || o.name)));
+      renderWorking();
+      if (hadFocus) {
+        const nextPerm = msgs.querySelector('.perm:not(.done) .perm-btns .btn');
+        (nextPerm || input).focus({ preventScroll: !nextPerm });
+      }
     };
     (m.options || []).forEach((o) => {
       const b = el('button', /^allow/.test(o.kind) ? 'btn primary' : 'btn');
@@ -718,6 +824,7 @@
     box.appendChild(btns);
     turn.appendChild(box);
     scroll(true);
+    renderWorking();
   }
 
   function permissionsCancelled() {
@@ -727,6 +834,7 @@
       box.classList.add('done', 'no');
       box.appendChild(el('div', 'perm-r', 'cancelado'));
     });
+    renderWorking();
   }
 
   function ensureTurnFooter(targetTurn) {
@@ -757,6 +865,19 @@
       btn.title = count ? 'Arquivos: ' + list.map((f) => basename(f)).join(', ') : 'Desfazer alterações deste turno';
       btn.addEventListener('click', () => {
         if (btn.disabled) return;
+        if (!btn.classList.contains('confirm')) {
+          btn.classList.add('confirm');
+          btn.textContent = 'Clique de novo para desfazer';
+          btn.setAttribute('aria-live', 'polite');
+          clearTimeout(btn._confirmTimer);
+          btn._confirmTimer = setTimeout(() => {
+            btn.classList.remove('confirm');
+            if (!btn.disabled) btn.textContent = btn.dataset.label || 'Desfazer turno';
+          }, 4000);
+          return;
+        }
+        clearTimeout(btn._confirmTimer);
+        btn.classList.remove('confirm');
         btn.disabled = true;
         btn.textContent = 'Desfazendo…';
         post({ type: 'undoTurn', id });
@@ -765,7 +886,7 @@
       footer.appendChild(btn);
     } else {
       btn.dataset.label = label;
-      if (!btn.disabled) btn.textContent = label;
+      if (!btn.disabled && !btn.classList.contains('confirm')) btn.textContent = label;
       btn.title = count ? 'Arquivos: ' + list.map((f) => basename(f)).join(', ') : 'Desfazer alterações deste turno';
     }
     scroll();
@@ -932,7 +1053,10 @@
     if (m.checkpoint && m.checkpoint.id != null) {
       attachCheckpoint(m.checkpoint.id, m.checkpoint.files);
     }
-    if (turn) lastTurnEl = turn;
+    if (turn) {
+      lastTurnEl = turn;
+      turn.classList.add('turn-done');
+    }
     turn = cur = null;
     scroll();
   }
@@ -991,7 +1115,7 @@
 
   function geminiGroup() {
     const g = usage.subs.gemini;
-    if (!g || !g.groups.length) return null;
+    if (!g || !Array.isArray(g.groups) || !g.groups.length) return null;
     const fam = String(orchestrator || '').split(':').slice(1).join(':');
     return (/^gemini/i.test(fam) ? g.groups.find((x) => /gemini/i.test(x.name)) : g.groups.find((x) => !/gemini/i.test(x.name))) || g.groups[0];
   }
@@ -999,7 +1123,7 @@
   function currentFive() {
     if (engineKind === 'gemini') {
       const g = geminiGroup();
-      return g && g.windows.find((w) => w.key === 'five_hour');
+      return g && Array.isArray(g.windows) ? g.windows.find((w) => w.key === 'five_hour') : null;
     }
     return limitWindows().find((w) => w.key === 'five_hour');
   }
@@ -1007,7 +1131,8 @@
   function renderUsage() {
     const pct = usage.ctx && usage.ctx.size ? usage.ctx.used / usage.ctx.size : 0;
     const anyConnected = providers.some((p) => p.status === 'connected');
-    const five = currentFive();
+    const fiveRaw = currentFive();
+    const five = fiveRaw && Number.isFinite(Number(fiveRaw.utilization)) ? fiveRaw : null;
     if (!anyConnected && !usage.ctx && !usage.totals.turns) {
       usageEl.hidden = true;
       usagePop.hidden = true;
@@ -1016,10 +1141,14 @@
     usageEl.hidden = false;
     let html = ring(five ? five.utilization : pct);
     if (usage.ctx) html += `<span title="Contexto da conversa">${Math.round(pct * 100)}%</span>`;
-    if (five) html += `<span class="lim${five.utilization > 0.8 ? ' warn' : ''}" title="Janela de 5h da assinatura">5h ${Math.round(five.utilization * 100)}%</span>`;
-    if (!usage.ctx && !five) html += '<span>Uso</span>';
+    const curQ = orchestrator ? quotaFor(orchestrator) : null;
+    const out = !!(curQ && curQ.exhausted);
+    if (out) html += `<span class="lim warn" title="${esc(curQ.name || 'Esta IA')} está sem cota${curQ.untilText ? ', volta ' + esc(curQ.untilText) : ''}">sem cota</span>`;
+    else if (five) html += `<span class="lim${five.utilization > 0.8 ? ' warn' : ''}" title="Janela de 5h da assinatura">5h ${Math.round(five.utilization * 100)}%</span>`;
+    if (!usage.ctx && !five && !out) html += '<span>Uso</span>';
     usageEl.innerHTML = html;
     usageEl.title = 'Uso: contexto, limites da assinatura e tokens. Clique para detalhes.';
+    usageEl.setAttribute('aria-label', 'Uso e limites' + (usage.ctx ? `, contexto em ${Math.round(pct * 100)}%` : '') + (out ? ', orquestrador sem cota' : ''));
     if (!usagePop.hidden) renderUsagePop();
   }
 
@@ -1076,8 +1205,18 @@
       const when = usage.loading.includes(id) ? 'atualizando…' : sub ? agoText(sub.at) : '';
       return `<div class="us-row"><b>${title}</b><span><button type="button" class="linkbtn" data-act="refreshUsage">atualizar</button>${when ? ' · ' + esc(when) : ''}</span></div>`;
     };
+    const quotaAlert = (keys) =>
+      quotas
+        .filter((q) => q && keys.includes(q.key) && q.exhausted)
+        .map((q) => {
+          const auto = !!(limitsCfg && limitsCfg.autoSwitch);
+          const tip = auto ? 'A troca automática manda os pedidos para outra IA com cota.' : 'Escolha outro orquestrador ou ligue a troca automática em Configurações, aba Limites.';
+          return `<div class="us-alert" role="status"><b>${esc(q.name || 'IA')} sem cota</b>${q.untilText ? ', volta ' + esc(q.untilText) : ''}. ${esc(tip)}</div>`;
+        })
+        .join('');
     if (lims.length || claudeOn) {
       h += '<div class="us-sec">' + head(`Assinatura do Claude${usage.plans.claude ? ' (' + esc(usage.plans.claude) + ')' : ''}`, 'claude');
+      h += quotaAlert(['claude']);
       lims.forEach((w) => (h += winRow(w)));
       if (!lims.length) h += `<div class="us-hint">${usage.loading.includes('claude') ? 'Lendo o uso da assinatura…' : 'Ainda sem dados de limite.'}</div>`;
       const sub = usage.subs.claude;
@@ -1090,14 +1229,17 @@
     const gemOn = providers.some((p) => p.id === 'gemini' && p.status === 'connected');
     if (gem || gemOn) {
       h += '<div class="us-sec">' + head(`Assinatura do Antigravity${usage.plans.gemini ? ' (' + esc(usage.plans.gemini) + ')' : ''}`, 'gemini');
+      h += quotaAlert(['gemini', 'agy3p']);
       ((gem && gem.groups) || []).forEach((g) => {
         h += `<div class="us-sub" title="${esc(g.models)}">${esc(g.name)}</div>`;
-        g.windows.forEach((w) => (h += winRow(w)));
+        (g.windows || []).forEach((w) => (h += winRow(w)));
       });
       if (!gem) h += `<div class="us-hint">${usage.loading.includes('gemini') ? 'Lendo o uso da assinatura…' : 'Ainda sem dados de limite.'}</div>`;
       else h += '<div class="us-hint">Dentro de cada grupo os modelos dividem o mesmo limite. Tarefas curtas e modelos mais leves fazem o limite durar mais.</div>';
       h += '</div>';
     }
+    const gptAlert = quotaAlert(['gpt']);
+    if (gptAlert) h += '<div class="us-sec"><div class="us-row"><b>Assinatura do Codex</b></div>' + gptAlert + '</div>';
     if (t.turns) {
       const inTotal = t.input + t.cacheRead + t.cacheWrite;
       const cell = (label, v, hint) => `<div class="us-cell" title="${esc(hint)}"><span>${esc(label)}</span><b>${fmt(v)}</b></div>`;
@@ -1317,8 +1459,10 @@
   function renderFallback(fb) {
     fbChip.hidden = !fb;
     if (!fb) return;
-    fbChip.textContent = `Reserva · ${fb.from} volta ${fb.untilText || 'depois'}`;
-    fbChip.title = `${fb.from} atingiu o limite (${fb.reason}). O Apotheosys trocou sozinho para ${orchLabel}. Na próxima conversa nova ele volta para ${fb.from} se o limite já tiver zerado.`;
+    const from = String(fb.from || 'a IA principal');
+    fbChip.textContent = `Usando reserva · ${from} volta ${fb.untilText || 'depois'}`;
+    fbChip.title = `${from} atingiu o limite${fb.reason ? ' (' + fb.reason + ')' : ''}. O Apotheosys trocou sozinho para ${orchLabel || 'outra IA'}. Na próxima conversa nova ele volta para ${from} se o limite já tiver zerado. Clique para ver o uso.`;
+    fbChip.setAttribute('aria-label', fbChip.title);
   }
   fbChip.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -1351,13 +1495,14 @@
       const sel = o.value === orchestrator;
       const q = quotaFor(o.value);
       const out = q && q.exhausted;
-      const desc = out ? `Sem limite agora${q.untilText ? ', volta ' + q.untilText : ''}` : o.description || '';
+      const desc = out ? `Sem cota agora${q.untilText ? ', volta ' + q.untilText : ''}` : o.description || '';
       const it = el(
         'button',
         'pk-item' + (sel ? ' sel' : '') + (out ? ' out' : ''),
         `<div class="pk-text"><div class="pk-name">${esc(o.name)}</div><div class="pk-desc">${esc(desc)}</div></div>${sel ? ICON_CHECK : ''}`
       );
       it.type = 'button';
+      if (sel) it.setAttribute('aria-current', 'true');
       it.addEventListener('click', () => {
         closeAllPops(false);
         if (o.value === orchestrator) return;
@@ -1386,6 +1531,8 @@
           effort = lv;
           renderPicker();
           renderModelBtn();
+          const again = picker.querySelectorAll('.edot')[i];
+          if (again) again.focus({ preventScroll: true });
           post({ type: 'setConfig', configId: 'effort', value: lv });
         });
         track.appendChild(d);
@@ -1431,7 +1578,13 @@
     POPS.forEach((x) => x !== p && (x.hidden = true));
     p.hidden = false;
     syncAriaExpanded();
-    if (p === picker) renderPicker();
+    if (p === picker) {
+      renderPicker();
+      if (!fromHost) {
+        const s = picker.querySelector('.pk-item.sel') || picker.querySelector('.pk-item');
+        if (s) s.focus({ preventScroll: true });
+      }
+    }
     if (p === usagePop) {
       renderUsagePop();
       if (!fromHost) post({ type: 'refreshUsage' });
@@ -1445,6 +1598,20 @@
     else closeAllPops(false);
   }
   syncAriaExpanded();
+  picker.addEventListener('keydown', (e) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    const items = [...picker.querySelectorAll('.pk-item')];
+    if (!items.length) return;
+    e.preventDefault();
+    const idx = items.indexOf(document.activeElement);
+    let next = 0;
+    if (e.key === 'End') next = items.length - 1;
+    else if (e.key === 'ArrowDown') next = idx < 0 ? 0 : (idx + 1) % items.length;
+    else if (e.key === 'ArrowUp') next = idx < 0 ? items.length - 1 : (idx - 1 + items.length) % items.length;
+    items[next].focus();
+  });
+  modelBtn.setAttribute('aria-haspopup', 'true');
+  usageEl.setAttribute('aria-haspopup', 'true');
   modelBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     togglePop(picker);
@@ -1521,15 +1688,38 @@
   function renderWorking() {
     const label = working.querySelector('.w-label');
     const stop = $('stopLink');
+    let timeEl = working.querySelector('.w-time');
+    if (!timeEl) {
+      timeEl = el('span', 'w-time');
+      timeEl.setAttribute('aria-hidden', 'true');
+      const dots = working.querySelector('.dots');
+      working.insertBefore(timeEl, dots ? dots.nextSibling : stop);
+    }
+    if (busy && !workTimer) {
+      workTimer = setInterval(() => {
+        if (!busy) return;
+        timeEl.textContent = busySince ? fmtDur(Date.now() - busySince) : '';
+      }, 1000);
+    } else if (!busy && workTimer) {
+      clearInterval(workTimer);
+      workTimer = null;
+    }
+    timeEl.textContent = busy && busySince ? fmtDur(Date.now() - busySince) : '';
     if (busy) {
       working.hidden = false;
       working.classList.remove('bg');
-      label.textContent = bgRunning ? `Trabalhando · ${bgRunning} em segundo plano` : 'Trabalhando';
+      const waitingPerm = !!msgs.querySelector('.perm:not(.done)');
+      working.classList.toggle('waiting', waitingPerm);
+      const base = waitingPerm ? 'Esperando sua permissão' : 'Trabalhando';
+      if (label.textContent !== base + (bgRunning ? ` · ${bgRunning} em segundo plano` : '')) {
+        label.textContent = base + (bgRunning ? ` · ${bgRunning} em segundo plano` : '');
+      }
       working.title = 'Continua rodando mesmo se você fechar o chat ou a aba. Só para com Esc ou em "parar".';
       stop.textContent = 'parar (Esc)';
       stop.dataset.mode = 'cancel';
     } else if (bgRunning) {
       working.hidden = false;
+      working.classList.remove('waiting');
       working.classList.add('bg');
       label.textContent = `${bgRunning} ${bgRunning === 1 ? 'subagente rodando' : 'subagentes rodando'} em segundo plano`;
       stop.textContent = bgRunning === 1 ? 'encerrar' : 'encerrar todos';
@@ -1565,7 +1755,10 @@
   }
 
   function setBusy(b) {
+    const was = busy;
     busy = !!b;
+    if (busy && !was) busySince = turnStartedAt && Date.now() - turnStartedAt < 5000 ? turnStartedAt : Date.now();
+    if (!busy) busySince = 0;
     syncSendBtn();
     renderWorking();
     if (!busy && document.hasFocus() && (!settingsEl || settingsEl.hidden) && POPS.every((x) => x.hidden)) input.focus();
@@ -1622,6 +1815,7 @@
         attachments.splice(i, 1);
         renderAtts();
         syncSendBtn();
+        input.focus();
       });
       w.append(im, x);
       attsEl.appendChild(w);
@@ -1635,15 +1829,23 @@
       return setBanner('Formato de imagem não suportado. Use PNG, JPEG, WebP ou GIF.', 'error');
     }
     if (file.size > 8 * 1024 * 1024) return setBanner('Imagem grande demais (máximo 8 MB).', 'error');
-    if (attachments.length >= 6) return setBanner('No máximo 6 imagens por mensagem.', 'error');
+    if (attachments.length + pendingReads >= 6) return setBanner('No máximo 6 imagens por mensagem.', 'error');
+    pendingReads++;
     const r = new FileReader();
     r.onload = () => {
+      pendingReads = Math.max(0, pendingReads - 1);
       const url = String(r.result);
+      if (!isSafeImageSrc(url) || attachments.length >= 6) return;
       attachments.push({ url, mimeType: file.type, data: url.slice(url.indexOf(',') + 1) });
       renderAtts();
     };
+    r.onerror = () => {
+      pendingReads = Math.max(0, pendingReads - 1);
+      setBanner('Não consegui ler essa imagem.', 'error');
+    };
     r.readAsDataURL(file);
   }
+  let pendingReads = 0;
 
   input.addEventListener('paste', (e) => {
     const items = [...((e.clipboardData && e.clipboardData.items) || [])].filter((it) => it.kind === 'file' && /^image\//.test(it.type));
@@ -1673,6 +1875,7 @@
     }
     const imgs = attachments;
     const body = text || 'Veja a imagem.';
+    if (text) lastSent = text;
     const useFile = attach && activeFile;
     const label = useFile ? activeFile.rel + (activeFile.selection ? ' · ' + activeFile.selection : '') : null;
     if (busy) {
@@ -1899,6 +2102,14 @@
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       send();
+      return;
+    }
+    if (e.key === 'ArrowUp' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !input.value && lastSent && slashEl.hidden) {
+      e.preventDefault();
+      input.value = lastSent;
+      autosize();
+      input.setSelectionRange(input.value.length, input.value.length);
+      syncSendBtn();
     }
   });
 
@@ -1944,10 +2155,17 @@
   msgs.addEventListener('click', (e) => {
     const copy = e.target.closest('.copy');
     if (copy) {
-      const code = copy.closest('.code').querySelector('code').textContent;
-      post({ type: 'copy', text: code });
+      const box = copy.closest('.code');
+      const codeEl = box && box.querySelector('code');
+      if (!codeEl) return;
+      post({ type: 'copy', text: codeEl.textContent });
       copy.textContent = 'Copiado';
-      setTimeout(() => (copy.textContent = 'Copiar'), 1200);
+      copy.setAttribute('aria-label', 'Código copiado');
+      clearTimeout(copy._t);
+      copy._t = setTimeout(() => {
+        copy.textContent = 'Copiar';
+        copy.setAttribute('aria-label', 'Copiar código');
+      }, 1200);
       return;
     }
     const a = e.target.closest('[data-href]');
@@ -2237,7 +2455,7 @@
     h += `<div class="set-sec"><div class="set-title">Memórias (${kb.memories.length})</div>`;
     h += `<input class="kb-search" data-input="memsearch" placeholder="Buscar na memória…" aria-label="Buscar na memória" value="${esc(memFilter)}">`;
     if (kb.topics.length) {
-      h += `<div class="kb-tags topics">${kb.topics.map((t) => `<button type="button" class="tag${t.tag === memTag ? ' on' : ''}" data-tag="${esc(t.tag)}">${esc(t.tag)} <span>${t.count}</span></button>`).join('')}</div>`;
+      h += `<div class="kb-tags topics">${kb.topics.map((t) => `<button type="button" class="tag${t.tag === memTag ? ' on' : ''}" data-tag="${esc(t.tag)}" aria-pressed="${t.tag === memTag ? 'true' : 'false'}">${esc(t.tag)} <span>${Number(t.count) || 0}</span></button>`).join('')}</div>`;
     }
     h += `<div id="memList">${memList()}</div>`;
     return h + '</div>';
@@ -2373,7 +2591,7 @@
       'autoSwitch',
       limitsCfg.autoSwitch,
       'Trocar de IA sozinho no limite',
-      'Quando a IA do orquestrador bater o limite da assinatura, segue com outra que tenha limite sobrando (ex.: Claude esgotou -> Claude via Antigravity -> Gemini), levando um resumo da conversa. IA sem limite também deixa de receber agentes.'
+      'Quando a IA do orquestrador bater o limite da assinatura, segue com outra que ainda tenha cota (ex.: Claude esgotou, vai para Claude via Antigravity e depois Gemini), levando um resumo da conversa. IA sem cota também deixa de receber agentes.'
     );
     h += '<div class="set-row"><div class="set-text"><div class="set-label">Considerar esgotada a partir de</div><div class="set-hint">Trocar um pouco antes evita parar no meio de uma tarefa.</div></div><div class="seg">';
     [0.85, 0.9, 0.95, 1].forEach((v) => {
@@ -2381,7 +2599,7 @@
     });
     h += '</div></div>';
     const st = quotas
-      .map((q) => `<div class="us-row"><span>${esc(q.name)}</span><span class="${q.exhausted ? 'q-out' : ''}">${q.exhausted ? 'sem limite' + (q.untilText ? ', volta ' + esc(q.untilText) : '') : Math.round((q.worst || 0) * 100) + '% usado'}</span></div>`)
+      .map((q) => `<div class="us-row"><span>${esc(q.name)}</span><span class="${q.exhausted ? 'q-out' : ''}">${q.exhausted ? 'sem cota' + (q.untilText ? ', volta ' + esc(q.untilText) : '') : Math.round((Number(q.worst) || 0) * 100) + '% usado'}</span></div>`)
       .join('');
     if (st) h += '<div class="q-list">' + st + '</div>';
     h += '</div><div class="set-sec"><div class="set-title">Subagentes</div>';
@@ -2403,8 +2621,16 @@
 
     const ae = document.activeElement;
     let focusInput = '';
+    let focusSig = '';
     let selStart = null;
     let selEnd = null;
+    if (ae && settingsEl.contains(ae) && ae.dataset && !ae.dataset.input && U.focusSignature) {
+      try {
+        focusSig = U.focusSignature(ae);
+      } catch {
+        focusSig = '';
+      }
+    }
     if (ae && settingsEl.contains(ae) && ae.dataset && ae.dataset.input) {
       focusInput = ae.dataset.input;
       if (focusInput === 'memsearch') memFilter = ae.value;
@@ -2434,8 +2660,32 @@
           restored.setSelectionRange(selStart, selEnd != null ? selEnd : selStart);
         }
       }
+    } else if (focusSig) {
+      let again = null;
+      try {
+        again = settingsEl.querySelector(focusSig);
+      } catch {
+        again = null;
+      }
+      if (again && !again.disabled) again.focus({ preventScroll: true });
     }
   }
+
+  settingsEl.addEventListener('keydown', (e) => {
+    const tab = e.target && e.target.closest ? e.target.closest('.set-tab') : null;
+    if (!tab || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    const tabs = [...settingsEl.querySelectorAll('.set-tab')];
+    const idx = tabs.indexOf(tab);
+    if (idx < 0) return;
+    e.preventDefault();
+    let next = idx;
+    if (e.key === 'ArrowRight') next = (idx + 1) % tabs.length;
+    else if (e.key === 'ArrowLeft') next = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === 'Home') next = 0;
+    else next = tabs.length - 1;
+    tabs[next].focus();
+    tabs[next].click();
+  });
 
   settingsEl.addEventListener('input', (e) => {
     const key = e.target.dataset && e.target.dataset.input;
@@ -2563,6 +2813,10 @@
     syncAriaExpanded();
     if (!fromHost) post({ type: 'openSettings' });
     renderSettings();
+    if (!settingsEl.contains(document.activeElement)) {
+      const t = settingsEl.querySelector('.set-tab.on') || settingsEl.querySelector('button');
+      if (t) t.focus({ preventScroll: true });
+    }
   }
   accessChip.addEventListener('click', () => openSettings('acesso', false));
   if (cfgBtn) {
@@ -2600,6 +2854,7 @@
       });
       if (live) {
         replaying = false;
+        archiveAfterReplay();
         restoreScrollForActive();
         return;
       }
@@ -2618,7 +2873,19 @@
     bgRunning = 0;
     renderWorking();
     if ((events || []).length) add(el('div', 'note resumed', 'Conversa reaberta. Pode continuar de onde parou.'));
+    archiveAfterReplay();
     restoreScrollForActive();
+  }
+
+  function archiveAfterReplay() {
+    const saved = dockActive ? dockScroll.get(dockActive) : null;
+    if (saved && !saved.stick) return;
+    let guard = 20;
+    while (guard-- > 0 && liveNodes().length > ARCHIVE_MAX) {
+      const before = archived.length;
+      archiveOld(true);
+      if (archived.length === before) break;
+    }
   }
 
   const recentEl = $('recent');
@@ -2629,7 +2896,8 @@
     if (recentEl.hidden) return;
     recentEl.appendChild(el('div', 'recent-h', 'Continuar uma conversa'));
     list.forEach((s) => {
-      const b = el('button', 'recent-item', `<span class="recent-title">${esc(s.title)}</span><span class="recent-meta">${esc(s.when)} · ${s.turns} ${s.turns === 1 ? 'mensagem' : 'mensagens'}</span>`);
+      const turns = Number(s.turns) || 0;
+      const b = el('button', 'recent-item', `<span class="recent-title">${esc(s.title)}</span><span class="recent-meta">${esc(s.when)} · ${turns} ${turns === 1 ? 'mensagem' : 'mensagens'}</span>`);
       b.type = 'button';
       b.title = s.orchestratorName ? `Orquestrada por ${s.orchestratorName}` : '';
       b.addEventListener('click', () => post({ type: 'openSession', id: s.id }));
@@ -3153,6 +3421,10 @@
         break;
       case 'busy':
         setBusy(m.busy);
+        if (busy && Number(m.since) > 0 && Number(m.since) <= Date.now()) {
+          busySince = Number(m.since);
+          renderWorking();
+        }
         break;
       case 'turnEnd':
         endTurn(m);

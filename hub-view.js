@@ -44,6 +44,7 @@ class HubView {
   }
 
   async onMessage(m) {
+    if (!m || typeof m !== 'object' || typeof m.type !== 'string') return;
     const p = this.p;
     const focusChat = () => vscode.commands.executeCommand('apotheosys.chat.focus');
     switch (m.type) {

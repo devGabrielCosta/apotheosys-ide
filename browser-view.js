@@ -26,6 +26,15 @@ function normalizeUrl(raw) {
   return 'https://duckduckgo.com/?q=' + encodeURIComponent(s);
 }
 
+function canOpenUrl(url, integrated) {
+  const s = String(url || '').trim();
+  if (!s) return !!integrated;
+  if (/[\u0000-\u001f\u007f]/.test(s)) return false;
+  if (/^https?:\/\//i.test(s)) return true;
+  if (!integrated) return false;
+  return /^about:blank$/i.test(s) || /^file:\/\//i.test(s);
+}
+
 class BrowserSideView {
   constructor(context) {
     this.context = context;
@@ -55,7 +64,12 @@ class BrowserSideView {
 
   async open(raw) {
     const url = normalizeUrl(raw);
-    if (await this.hasIntegrated()) {
+    const integrated = await this.hasIntegrated();
+    if (url && !canOpenUrl(url, integrated)) {
+      vscode.window.showWarningMessage('Esse endereço não pode ser aberto por aqui. Use um link http ou https.');
+      return;
+    }
+    if (integrated) {
       await vscode.commands.executeCommand(OPEN_CMD, url ? { url } : undefined);
     } else if (url) {
       await vscode.env.openExternal(vscode.Uri.parse(url));
@@ -217,4 +231,4 @@ function registerBrowserView(context) {
   return view;
 }
 
-module.exports = { registerBrowserView, normalizeUrl, BrowserSideView };
+module.exports = { registerBrowserView, normalizeUrl, canOpenUrl, BrowserSideView };

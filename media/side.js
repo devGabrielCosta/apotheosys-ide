@@ -38,7 +38,7 @@
   }
 
   function elapsed(ms) {
-    const s = Math.max(0, Math.round(ms / 1000));
+    const s = Math.max(0, Math.round((Number(ms) || 0) / 1000));
     if (s < 60) return s + 's';
     const m = Math.floor(s / 60);
     if (m < 60) return m + ' min';
@@ -47,13 +47,15 @@
 
   function agentRow(a) {
     const st = a.status || 'running';
-    const dur = a.endedAt ? elapsed(a.endedAt - a.startedAt) : elapsed(Date.now() - a.startedAt);
+    const started = Number(a.startedAt) || 0;
+    const dur = !started ? '' : a.endedAt ? elapsed(Number(a.endedAt) - started) : elapsed(Date.now() - started);
     let h = `<div class="ag st-${esc(st)}"><div class="ag-row"><span class="ag-dot"></span><b>${esc(a.role || 'agente')}</b><span class="ag-st">${esc(AG_ST[st] || st)}</span></div>`;
     if (a.task) h += `<div class="ag-task">${esc(a.task)}</div>`;
     const meta = [];
     if (a.engine) meta.push(a.engine);
-    meta.push(dur);
-    if (a.steps) meta.push(a.steps + ' passos');
+    if (dur) meta.push(dur);
+    const steps = Number(a.steps) || 0;
+    if (steps) meta.push(steps + (steps === 1 ? ' passo' : ' passos'));
     if (a.session) meta.push(a.session);
     h += `<div class="ag-meta">${esc(meta.join(' · '))}</div>`;
     if (st === 'running' && a.activity) h += `<div class="ag-act">${esc(a.activity)}</div>`;
@@ -71,7 +73,7 @@
       const channels = hub.channels || [];
       const chSt = { running: 'orquestrando', queued: 'na fila', idle: 'ocioso' };
       h += `<div class="sec"><div class="sec-h">Orquestrador do projeto<span class="grow"></span>${link('+ novo chat', 'newChatTab')}</div>`;
-      h += `<div class="muted-line">${esc(hub.projectName || '')} · ${esc(roleTxt)}${hub.queueLength ? ` · ${hub.queueLength} na fila` : ''}</div>`;
+      h += `<div class="muted-line">${esc(hub.projectName || '')} · ${esc(roleTxt)}${Number(hub.queueLength) ? ` · ${Number(hub.queueLength)} na fila` : ''}</div>`;
       channels.forEach((c) => {
         const st = c.status || 'idle';
         const stCls = st === 'running' ? 'running' : st === 'queued' ? 'checking' : 'done';
@@ -104,18 +106,23 @@
     h += '<div class="sec">';
     providers.forEach((p) => {
       const off = p.status === 'connected' && p.enabled === false;
-      const stCls = off ? 'off' : esc(p.status || 'unknown');
+      const stCls = off ? 'off' : esc(String(p.status || 'unknown').replace(/[^\w-]/g, ''));
       const pid = esc(p.id);
-      h += `<div class="ia${off ? ' off' : ''}"><div class="ia-row"><span class="acct-dot st-${stCls}"></span><b>${esc(p.name)}</b><span class="ia-st">${off ? 'desligado' : esc(ST[p.status] || p.status)}</span>`;
+      const limits = Array.isArray(p.limits) ? p.limits : [];
+      const outLim = !off && p.status === 'connected' ? limits.find((l) => l && l.exhausted) : null;
+      const stText = off ? 'desligado' : outLim ? 'sem cota' + (outLim.until ? ', volta ' + outLim.until : '') : ST[p.status] || p.status;
+      h += `<div class="ia${off ? ' off' : ''}${outLim ? ' out' : ''}"><div class="ia-row"><span class="acct-dot st-${outLim ? 'out' : stCls}"></span><b>${esc(p.name)}</b><span class="ia-st${outLim ? ' q-out' : ''}">${esc(stText)}</span>`;
       if (p.status === 'connected') {
         h += `<button type="button" role="switch" aria-checked="${off ? 'false' : 'true'}" aria-label="${off ? 'Ligar' : 'Desligar'} ${esc(p.name)}" class="switch small${off ? '' : ' on'}" data-key="prov-${pid}" data-a="toggleProvider" data-id="${pid}" data-on="${off ? 'true' : 'false'}"><span></span></button>`;
       }
       if (p.status === 'disconnected') h += `<button type="button" class="linkbtn" data-key="login-${pid}" data-a="login" data-id="${pid}">conectar</button>`;
       if (p.status === 'missing') h += `<button type="button" class="linkbtn" data-key="install-${pid}" data-a="install" data-id="${pid}">instalar</button>`;
       h += '</div>';
-      (off ? [] : p.limits || []).forEach((l) => {
-        const util = Math.min(1, Math.max(0, Number(l.utilization) || 0));
-        h += `<div class="lim-row"><span>${esc(l.label)}</span><span class="${l.exhausted ? 'q-out' : ''}">${l.exhausted ? 'sem limite' + (l.until ? ', volta ' + esc(l.until) : '') : Math.round(util * 100) + '%'}</span></div><div class="ubar"><div class="ubar-fill${util > 0.8 ? ' warn' : util > 0.5 ? ' mid' : ''}" data-w="${Math.round(util * 1000) / 10}"></div></div>`;
+      (off ? [] : limits).forEach((l) => {
+        if (!l) return;
+        const util = l.exhausted ? 1 : Math.min(1, Math.max(0, Number(l.utilization) || 0));
+        const txt = U.quotaText ? U.quotaText(l) : l.exhausted ? 'esgotado' : Math.round(util * 100) + '%';
+        h += `<div class="lim-row"><span>${esc(l.label)}</span><span class="${l.exhausted ? 'q-out' : ''}">${esc(txt)}</span></div><div class="ubar"><div class="ubar-fill${util > 0.8 ? ' warn' : util > 0.5 ? ' mid' : ''}" data-w="${Math.round(util * 1000) / 10}"></div></div>`;
       });
       h += '</div>';
     });
@@ -193,7 +200,7 @@
     if (p.kind === 'commands') {
       h += '<div class="cmd-grid">';
       (p.commands || []).forEach((c, i) => {
-        h += `<button type="button" class="btn" data-key="cmd-${esc(p.id)}-${i}" data-a="runCommand" data-panel="${esc(p.id)}" data-index="${i}"${c.allowed ? '' : ' disabled title="Comando não permitido"'}>${esc(c.label)}</button>`;
+        h += `<button type="button" class="btn" data-key="cmd-${esc(p.id)}-${i}" data-a="runCommand" data-panel="${esc(p.id)}" data-index="${i}" title="${c.allowed ? 'Roda o comando ' + esc(c.command) : 'Comando não permitido: ' + esc(c.command)}"${c.allowed ? '' : ' disabled'}>${esc(c.label)}</button>`;
       });
       h += '</div>';
     }

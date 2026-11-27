@@ -69,7 +69,6 @@ button {
 .empty-hint {
   margin-top: 18px;
   font-size: 0.92em;
-  opacity: 0.85;
 }
 kbd {
   font-family: var(--vscode-editor-font-family);
@@ -432,7 +431,7 @@ a.loc {
   gap: 7px;
   align-items: baseline;
 }
-.pe .box {
+.pe-box {
   width: 10px;
   height: 10px;
   flex: none;
@@ -440,7 +439,7 @@ a.loc {
   border-radius: 3px;
   transform: translateY(1px);
 }
-.pe.in_progress .box {
+.pe.in_progress .pe-box {
   border-color: var(--run);
   background: var(--run);
   opacity: 0.7;
@@ -449,7 +448,7 @@ a.loc {
   color: var(--muted);
   text-decoration: line-through;
 }
-.pe.completed .box {
+.pe.completed .pe-box {
   border-color: var(--ok);
   background: var(--ok);
 }
@@ -1092,16 +1091,84 @@ a.loc {
   font-size: 0.8em;
   color: var(--muted);
   cursor: pointer;
-  opacity: 0.8;
   border-radius: 4px;
   padding: 1px 2px;
 }
 .turn-meta:hover {
-  opacity: 1;
   color: var(--fg);
 }
 .undo-btn {
   font-size: 0.8em;
+}
+.undo-btn.confirm {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 60%, transparent);
+}
+#messages > .turn.turn-done {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 320px;
+}
+.older-btn {
+  align-self: center;
+  flex: none;
+  border: 1px dashed var(--border);
+  background: none;
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 3px 12px;
+  font-size: 0.86em;
+}
+.older-btn:hover {
+  color: var(--fg);
+  border-color: var(--focus);
+}
+.jump-btn {
+  position: absolute;
+  right: 16px;
+  bottom: calc(100% + 8px);
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--vscode-editorWidget-background, var(--input-bg));
+  color: var(--fg);
+  font-size: 0.85em;
+  box-shadow: 0 4px 12px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.3));
+}
+.jump-btn[hidden] {
+  display: none;
+}
+.jump-btn svg {
+  width: 13px;
+  height: 13px;
+}
+.jump-btn:hover {
+  border-color: var(--focus);
+}
+.us-alert {
+  font-size: 0.86em;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border-left: 3px solid var(--warn);
+  background: color-mix(in srgb, var(--warn) 9%, transparent);
+}
+.us-alert b {
+  color: var(--warn);
+}
+.w-time {
+  font-variant-numeric: tabular-nums;
+}
+.w-time:empty {
+  display: none;
+}
+#working.waiting {
+  color: var(--warn);
+}
+#working.waiting .spin {
+  background: var(--warn);
 }
 .undo-btn.done-ok {
   color: var(--ok);
@@ -2226,6 +2293,10 @@ pre.packet {
 .acct-dot.st-off {
   background: transparent;
   border: 1.5px solid var(--muted);
+}
+.acct-dot.st-out {
+  background: var(--warn);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 25%, transparent);
 }
 .acct.off .acct-name,
 .ia.off b {

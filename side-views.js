@@ -161,6 +161,7 @@ class SideView {
   }
 
   async onMessage(m) {
+    if (!m || typeof m !== 'object' || typeof m.type !== 'string') return;
     const p = this.p;
     if (m.type === 'ready') {
       await this.pushNow();
@@ -241,6 +242,7 @@ function openPanelWebview(context, registry, id) {
   };
   const sub = registry.onDidChange(push);
   panel.webview.onDidReceiveMessage(async (m) => {
+    if (!m || typeof m !== 'object') return;
     if (m.type === 'ready') push();
     else if (m.type === 'runCommand') await runPanelCommand(registry, m.panel, m.index).catch(() => {});
     else if (m.type === 'removePanel') await confirmRemovePanel(registry, m.id);

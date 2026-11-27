@@ -227,7 +227,7 @@ class GitGraphPanel {
   }
 
   async onMessage(m) {
-    if (!m || !m.type) return;
+    if (!m || typeof m !== 'object' || typeof m.type !== 'string') return;
     const repo = this.currentRepo;
 
     switch (m.type) {

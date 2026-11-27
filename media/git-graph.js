@@ -119,6 +119,22 @@
     }, 3600);
   }
 
+  function applyDataStyles(rootEl) {
+    if (!rootEl || !rootEl.querySelectorAll) return;
+    rootEl.querySelectorAll('[data-bg]').forEach((n) => {
+      const v = String(n.dataset.bg || '');
+      if (/^var\(--[\w-]+(?:,\s*#[0-9a-f]{3,8})?\)$|^#[0-9a-f]{3,8}$/i.test(v)) n.style.background = v;
+    });
+    rootEl.querySelectorAll('[data-wpct]').forEach((n) => {
+      const w = Number(n.dataset.wpct);
+      n.style.width = (Number.isFinite(w) ? Math.min(100, Math.max(0, w)) : 0) + '%';
+    });
+    rootEl.querySelectorAll('[data-pl]').forEach((n) => {
+      const p = Number(n.dataset.pl);
+      if (Number.isFinite(p)) n.style.paddingLeft = Math.min(400, Math.max(0, p)) + 'px';
+    });
+  }
+
   function hideCtxMenu() {
     el.ctxMenu.hidden = true;
     el.ctxMenu.innerHTML = '';
@@ -305,7 +321,7 @@
             <span class="gg-subject" title="${U.esc(c.subject)}">${U.esc(c.subject)}</span>
           </div>
           <div class="gg-col-author" title="${U.esc(c.author)}${c.email ? ` <${U.esc(c.email)}>` : ''}">
-            <span class="gg-avatar" style="background:${hashColor(c.author)}">${U.esc(initials(c.author))}</span>
+            <span class="gg-avatar" data-bg="${U.esc(hashColor(c.author))}">${U.esc(initials(c.author))}</span>
             <span class="gg-author-name">${U.esc(c.author)}</span>
           </div>
           <div class="gg-col-date" title="${U.esc(fullDate(c.timestamp))}">${U.esc(relDate(c.timestamp))}</div>
@@ -315,6 +331,7 @@
       .join('');
 
     el.rows.innerHTML = html;
+    applyDataStyles(el.rows);
     el.loadMoreWrap.hidden = !d.hasMore;
   }
 
@@ -344,7 +361,7 @@
     return `<span class="gg-file-stats">
       ${a ? `<span class="gg-add">+${a}</span>` : ''}
       ${d ? `<span class="gg-del">-${d}</span>` : ''}
-      <span class="gg-stat-bar"><span class="gg-stat-bar-add" style="width:${aPct}%"></span><span class="gg-stat-bar-del" style="width:${dPct}%"></span></span>
+      <span class="gg-stat-bar" aria-hidden="true"><span class="gg-stat-bar-add" data-wpct="${aPct}"></span><span class="gg-stat-bar-del" data-wpct="${dPct}"></span></span>
     </span>`;
   }
 
@@ -354,7 +371,7 @@
     const dir = segs.join('/');
     const st = f.status || 'M';
     const stClass = st === '?' ? 'st-U-untracked' : `st-${st}`;
-    const pad = depth ? ` style="padding-left:${6 + depth * 14}px"` : '';
+    const pad = depth ? ` data-pl="${6 + depth * 14}"` : '';
     const subtitle = !state.treeView && dir ? `<span class="gg-file-dir">${U.esc(dir)}</span>` : '';
     const renamed = f.oldPath ? `<span class="gg-file-dir">&larr; ${U.esc(f.oldPath)}</span>` : '';
 
@@ -377,7 +394,7 @@
       const key = `${prefix}/${dName}`;
       const collapsed = state.collapsedDirs.has(key);
       const pad = 6 + depth * 14;
-      html += `<div class="gg-tree-dir" data-dir-key="${U.esc(key)}" style="padding-left:${pad}px">
+      html += `<div class="gg-tree-dir" data-dir-key="${U.esc(key)}" data-pl="${pad}" role="button" tabindex="0" aria-expanded="${collapsed ? 'false' : 'true'}">
         <span>${collapsed ? '&#9656;' : '&#9662;'}</span>
         <span>${U.esc(dName)}</span>
       </div>`;
@@ -439,7 +456,22 @@
         ${renderUncommittedGroup('Não rastreadas (Untracked)', det.untracked, 'untracked', (f) => `<button class="btn small" data-a="stage" data-path="${U.esc(f.path)}" title="Adicionar ao stage">+</button><button class="btn small" data-a="discard" data-path="${U.esc(f.path)}" data-untracked="1" title="Apagar arquivo não rastreado">&times;</button>`)}
       </div>`;
 
+      const ae = document.activeElement;
+      const hadMsgFocus = ae && ae.id === 'gg-commit-msg';
+      const selA = hadMsgFocus ? ae.selectionStart : null;
+      const selB = hadMsgFocus ? ae.selectionEnd : null;
       el.detailBody.innerHTML = infoHtml + filesHtml;
+      applyDataStyles(el.detailBody);
+      if (hadMsgFocus) {
+        const ta = document.getElementById('gg-commit-msg');
+        if (ta) {
+          ta.focus({ preventScroll: true });
+          const len = ta.value.length;
+          try {
+            ta.setSelectionRange(Math.min(selA, len), Math.min(selB, len));
+          } catch {}
+        }
+      }
       return;
     }
 
@@ -460,6 +492,7 @@
         ? renderTreeNodes(buildTree(det.files), det.files, 'compare', 0, 'cmp')
         : det.files.map((f, i) => renderFileItem(f, i, 'compare', '', 0)).join('');
       el.detailBody.innerHTML = infoHtml + `<div class="gg-detail-files"><div class="gg-section-head"><span>Arquivos alterados (${det.files.length})</span></div>${filesListHtml || '<div class="gg-empty">Sem diferenças entre esses commits.</div>'}</div>`;
+      applyDataStyles(el.detailBody);
       return;
     }
 
@@ -509,6 +542,7 @@
     </div>`;
 
     el.detailBody.innerHTML = infoHtml + filesHtml;
+    applyDataStyles(el.detailBody);
   }
 
   function selectCommit(hash, shiftOrCtrl) {
@@ -714,6 +748,16 @@
   });
 
   el.detailBody.addEventListener('keydown', (ev) => {
+    if (ev.target && ev.target.classList && ev.target.classList.contains('gg-tree-dir') && (ev.key === 'Enter' || ev.key === ' ')) {
+      ev.preventDefault();
+      const k = ev.target.dataset.dirKey;
+      if (state.collapsedDirs.has(k)) state.collapsedDirs.delete(k);
+      else state.collapsedDirs.add(k);
+      renderDetails();
+      const again = el.detailBody.querySelector(`.gg-tree-dir[data-dir-key="${CSS.escape(k)}"]`);
+      if (again) again.focus({ preventScroll: true });
+      return;
+    }
     if (ev.target && ev.target.id === 'gg-commit-msg' && (ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
       ev.preventDefault();
       if (state.details && state.details.isUncommitted && state.details.staged.length > 0) {
@@ -867,7 +911,7 @@
 
   window.addEventListener('message', (ev) => {
     const m = ev.data;
-    if (!m || !m.type) return;
+    if (!m || typeof m !== 'object' || !m.type) return;
     switch (m.type) {
       case 'graphData':
         state.repos = m.repos || [];

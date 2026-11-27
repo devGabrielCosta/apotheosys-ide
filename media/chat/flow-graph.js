@@ -295,6 +295,19 @@
       if (!f.collapsed) scheduleDraw(f);
     }
 
+    function collapseFinished(except) {
+      flows.forEach((f) => {
+        if (f === except || f.collapsed || !f.el || !f.el.isConnected) return;
+        const root = f.nodes.get('root');
+        if (root && root.status === 'running') return;
+        let running = false;
+        f.nodes.forEach((n) => {
+          if (n.status === 'running') running = true;
+        });
+        if (!running) toggleCollapse(f);
+      });
+    }
+
     function createFlow(requestText) {
       const turn = deps.ensureTurn();
       deps.closeThought();
@@ -350,6 +363,7 @@
       ]);
       f.ro = new ResizeObserver(() => scheduleDraw(f));
       f.ro.observe(f.stage);
+      collapseFinished(f);
       flows.add(f);
       flowSummary(f);
       syncTimer();

@@ -32,13 +32,17 @@
       h += '<div class="br-list">';
       terms.forEach((t) => {
         const sel = t.active ? ' sel' : '';
-        h += `<div class="br-item tm-row"><button type="button" class="linkbtn br-link${sel}" data-a="focus" data-index="${t.index}" title="Focar">${t.active ? '● ' : '○ '}${esc(t.name)}</button>`;
+        const idx = Number(t.index) || 0;
+        const nm = esc(t.name);
+        const ic = (a, title, glyph, cls) =>
+          `<button type="button" class="linkbtn ${cls || 'tm-ic'}" data-a="${a}" data-index="${idx}" title="${title}" aria-label="${title} ${nm}"><span aria-hidden="true">${glyph}</span></button>`;
+        h += `<div class="br-item tm-row"><button type="button" class="linkbtn br-link${sel}" data-a="focus" data-index="${idx}" title="Focar"${t.active ? ' aria-current="true"' : ''}><span aria-hidden="true">${t.active ? '● ' : '○ '}</span>${nm}</button>`;
         h += `<span class="tm-acts">`;
-        h += `<button type="button" class="linkbtn tm-ic" data-a="split" data-index="${t.index}" title="Dividir">⫿</button>`;
-        h += `<button type="button" class="linkbtn tm-ic" data-a="editor" data-index="${t.index}" title="Abrir no editor">⇥</button>`;
-        h += `<button type="button" class="linkbtn tm-ic" data-a="rename" data-index="${t.index}" title="Renomear">✎</button>`;
-        h += `<button type="button" class="linkbtn tm-ic" data-a="clear" data-index="${t.index}" title="Limpar">∅</button>`;
-        h += `<button type="button" class="linkbtn br-x" data-a="kill" data-index="${t.index}" title="Encerrar" aria-label="Encerrar">×</button>`;
+        h += ic('split', 'Dividir', '⫿');
+        h += ic('editor', 'Abrir no editor', '⇥');
+        h += ic('rename', 'Renomear', '✎');
+        h += ic('clear', 'Limpar', '∅');
+        h += ic('kill', 'Encerrar', '×', 'br-x');
         h += `</span></div>`;
       });
       h += '</div>';
@@ -50,9 +54,10 @@
     if (snippets.length) {
       h += '<div class="br-list">';
       snippets.forEach((s, i) => {
-        h += `<div class="br-item tm-row"><button type="button" class="linkbtn br-link" data-a="runSnippet" data-index="${i}" title="${esc(s.command)}">▶ ${esc(s.label || s.command)}</button>`;
-        h += `<span class="tm-acts"><button type="button" class="linkbtn tm-ic" data-a="runSnippetNew" data-index="${i}" title="Rodar em novo terminal">＋</button>`;
-        h += `<button type="button" class="linkbtn br-x" data-a="removeSnippet" data-index="${i}" title="Remover" aria-label="Remover">×</button></span></div>`;
+        const lbl = esc(s.label || s.command);
+        h += `<div class="br-item tm-row"><button type="button" class="linkbtn br-link" data-a="runSnippet" data-index="${i}" title="Rodar: ${esc(s.command)}"><span aria-hidden="true">▶ </span>${lbl}</button>`;
+        h += `<span class="tm-acts"><button type="button" class="linkbtn tm-ic" data-a="runSnippetNew" data-index="${i}" title="Rodar em novo terminal" aria-label="Rodar ${lbl} em novo terminal"><span aria-hidden="true">＋</span></button>`;
+        h += `<button type="button" class="linkbtn br-x" data-a="removeSnippet" data-index="${i}" title="Remover" aria-label="Remover comando ${lbl}">×</button></span></div>`;
       });
       h += '</div>';
     } else {
@@ -66,14 +71,35 @@
     if (cwds.length) {
       h += '<div class="br-sec">Abrir em pasta</div><div class="br-list">';
       cwds.forEach((c) => {
-        h += `<div class="br-item"><button type="button" class="linkbtn br-link" data-a="folder" data-path="${esc(c.path)}" title="${esc(c.path)}">📁 ${esc(c.label)}</button></div>`;
+        h += `<div class="br-item"><button type="button" class="linkbtn br-link" data-a="folder" data-path="${esc(c.path)}" title="${esc(c.path)}"><span aria-hidden="true">📁 </span>${esc(c.label)}</button></div>`;
       });
       h += '</div>';
     }
     h += '<div class="br-actions"><button type="button" class="btn" data-a="folderPick">Escolher pasta…</button></div>';
 
+    if (h === lastHtml) return;
+    lastHtml = h;
+    const ae = document.activeElement;
+    let sig = '';
+    if (ae && root.contains(ae) && U.focusSignature) {
+      try {
+        sig = U.focusSignature(ae);
+      } catch {
+        sig = '';
+      }
+    }
     root.innerHTML = h;
+    if (sig) {
+      let again = null;
+      try {
+        again = root.querySelector(sig);
+      } catch {
+        again = null;
+      }
+      if (again) again.focus({ preventScroll: true });
+    }
   }
+  let lastHtml = '';
 
   root.addEventListener('click', (e) => {
     const b = e.target.closest('[data-a]');
@@ -97,7 +123,7 @@
   });
 
   window.addEventListener('message', (e) => {
-    if (e.data && e.data.type === 'state') render(e.data);
+    if (e.data && typeof e.data === 'object' && e.data.type === 'state') render(e.data);
   });
 
   render({ shells: [], terminals: [], snippets: [], folders: [], recentCwds: [] });

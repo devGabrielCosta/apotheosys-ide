@@ -86,6 +86,7 @@ class RulesPanel {
   }
 
   async onMessage(m) {
+    if (!m || typeof m !== 'object' || typeof m.type !== 'string') return;
     const hasProject = this.hasProject();
     const cwd = hasProject ? this.cwd : null;
     const R = this.p.rules;

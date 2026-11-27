@@ -71,10 +71,18 @@
     const conflicts = (r.conflita_com || []).length;
     const eKey = esc(key);
     if (!r.valida) {
+      if (r.erro) {
+        return (
+          `<div class="pv bad" role="status"><div class="pv-head">Não deu para validar agora</div><div class="pv-why">${esc(r.motivo || 'A IA de validação não respondeu.')}</div>` +
+          `<div class="pv-actions"><button type="button" class="btn small primary" data-act="retryValidate" data-key="${eKey}">Tentar de novo</button>` +
+          `<button type="button" class="btn small" data-act="forceSave" data-key="${eKey}">Salvar sem validar</button>` +
+          `<button type="button" class="btn small" data-act="dismiss" data-key="${eKey}">Voltar e editar</button></div></div>`
+        );
+      }
       return (
-        `<div class="pv bad"><div class="pv-head">A IA não aprovou</div><div class="pv-why">${esc(r.motivo || '')}</div>` +
-        `<div class="pv-actions"><button type="button" class="btn small" data-act="forceSave" data-key="${eKey}">Salvar mesmo assim</button>` +
-        `<button type="button" class="btn small" data-act="dismiss" data-key="${eKey}">Voltar e editar</button></div></div>`
+        `<div class="pv bad" role="status"><div class="pv-head">A IA não aprovou</div><div class="pv-why">${esc(r.motivo || '')}</div>` +
+        `<div class="pv-actions"><button type="button" class="btn small" data-act="dismiss" data-key="${eKey}">Voltar e editar</button>` +
+        `<button type="button" class="btn small" data-act="forceSave" data-key="${eKey}">Salvar mesmo assim</button></div></div>`
       );
     }
     return (
@@ -191,6 +199,14 @@
     const usedCats = [...new Set(S.rules.map((r) => r.category || 'Outros'))];
     const ae = document.activeElement;
     const focusKey = ae && ae.dataset ? ae.dataset.input || ae.dataset.pv || ae.dataset.edit : '';
+    let focusSig = '';
+    if (!focusKey && ae && app.contains(ae) && U.focusSignature) {
+      try {
+        focusSig = U.focusSignature(ae);
+      } catch {
+        focusSig = '';
+      }
+    }
     const selStart = ae && typeof ae.selectionStart === 'number' ? ae.selectionStart : null;
     const selEnd = ae && typeof ae.selectionEnd === 'number' ? ae.selectionEnd : selStart;
 
@@ -211,11 +227,11 @@
       ])}<span class="grow"></span>` +
       `<button type="button" class="btn primary" data-act="validateNew"${ui.busy.new ? ' disabled' : ''}>${ui.busy.new ? '<span class="spin"></span> Validando…' : 'Validar com IA'}</button></div>` +
       (ui.preview ? previewHtml(ui.preview, 'new', sc === 'project' ? 'este projeto' : 'global') : '') +
-      `<div class="hint">A IA confere se a regra é clara e aplicável, se não briga com as outras, e reescreve de forma objetiva. Você decide se salva a versão dela ou a sua.</div></div>`;
+      `<div class="hint">A IA confere se a regra é clara e aplicável, se não briga com as outras, e reescreve de forma objetiva. Você decide se salva a versão dela ou a sua. Atalho: Ctrl+Enter valida.</div></div>`;
 
     const sg = S.suggestions;
     h += `<div class="card sugg"><div class="card-h">Sugestões para você<span class="grow"></span><button type="button" class="btn small" data-act="suggest"${ui.busy.suggest ? ' disabled' : ''}>${ui.busy.suggest ? '<span class="spin"></span> Analisando…' : sg ? 'Gerar de novo' : 'Gerar'}</button></div>`;
-    if (sg && sg.items.length) {
+    if (sg && Array.isArray(sg.items) && sg.items.length) {
       h += sg.items
         .map((s) => {
           const sScope = !S.hasProject ? 'global' : s.scope === 'project' ? 'project' : 'global';
@@ -227,7 +243,8 @@
           );
         })
         .join('');
-      h += `<div class="hint">Geradas ${esc(new Date(sg.at).toLocaleString('pt-BR'))} a partir de ${Number(sg.basis) || 0} pedidos seus.</div>`;
+      const when = Number(sg.at) ? new Date(Number(sg.at)).toLocaleString('pt-BR') : '';
+      h += `<div class="hint">Geradas${when ? ' ' + esc(when) : ''} a partir de ${Number(sg.basis) || 0} pedidos seus.</div>`;
     } else {
       h += `<div class="hint">${sg ? 'Você já usou ou dispensou todas as sugestões. Gere de novo quando tiver mais conversas.' : 'A IA lê seus pedidos recentes no Claude Code e no Apotheosys, acha o que você vive repetindo ou corrigindo e propõe regras para isso. Fica tudo entre o seu computador e a sua própria IA.'}</div>`;
     }
@@ -313,6 +330,14 @@
           elx.setSelectionRange(selStart, selEnd != null ? selEnd : selStart);
         }
       }
+    } else if (focusSig) {
+      let again = null;
+      try {
+        again = app.querySelector(focusSig);
+      } catch {
+        again = null;
+      }
+      if (again && !again.disabled) again.focus({ preventScroll: true });
     }
   }
 
@@ -473,7 +498,24 @@
       case 'dismiss':
         if (d.key === 'new') ui.preview = null;
         else if (ui.editing[d.key.slice(5)]) ui.editing[d.key.slice(5)].preview = null;
-        return render();
+        render();
+        {
+          const back = app.querySelector(d.key === 'new' ? '[data-input="new"]' : `[data-edit="${cssEsc(d.key.slice(5))}"]`);
+          if (back) back.focus();
+        }
+        return;
+      case 'retryValidate':
+        if (d.key === 'new') {
+          if (ui.preview && ui.preview.text) ui.draft = ui.draft || ui.preview.text;
+          return validateNew();
+        }
+        {
+          const id = d.key.slice(5);
+          const ed = ui.editing[id];
+          if (!ed) return;
+          ed.preview = null;
+          return revalidateEdit(id);
+        }
       case 'template': {
         const tp = S.templates[Number(d.i)];
         if (!tp) return;

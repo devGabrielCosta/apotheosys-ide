@@ -37,9 +37,11 @@
     if (pend) {
       now = `<button type="button" class="now alert" data-drag="main" data-drag-label="Principal" data-key="now" data-a="openChat"><span class="dot pulse"></span><div><b>${pend} ${pend === 1 ? 'permissão esperando' : 'permissões esperando'} você</b><span>clique para responder</span></div></button>`;
     } else if (s.busy || s.runningAgents) {
-      now = `<button type="button" class="now busy" data-drag="main" data-drag-label="Principal" data-key="now" data-a="openChat"><span class="dot pulse"></span><div><b>Trabalhando</b><span>${s.runningAgents ? `${s.runningAgents} ${s.runningAgents === 1 ? 'agente rodando' : 'agentes rodando'}` : esc(s.orchestrator || '')}</span></div></button>`;
+      const ra = Number(s.runningAgents) || 0;
+      now = `<button type="button" class="now busy" data-drag="main" data-drag-label="Principal" data-key="now" data-a="openChat"><span class="dot pulse"></span><div><b>Trabalhando</b><span>${ra ? `${ra} ${ra === 1 ? 'agente rodando' : 'agentes rodando'}` : esc(s.orchestrator || '')}</span></div></button>`;
     } else if (s.unseen) {
-      now = `<button type="button" class="now new" data-drag="main" data-drag-label="Principal" data-key="now" data-a="openChat"><span class="dot"></span><div><b>${s.unseen} ${s.unseen === 1 ? 'resposta nova' : 'respostas novas'}</b><span>${esc(s.title || 'na conversa atual')}</span></div></button>`;
+      const un = Number(s.unseen) || 1;
+      now = `<button type="button" class="now new" data-drag="main" data-drag-label="Principal" data-key="now" data-a="openChat"><span class="dot"></span><div><b>${un} ${un === 1 ? 'resposta nova' : 'respostas novas'}</b><span>${esc(s.title || 'na conversa atual')}</span></div></button>`;
     } else {
       now = `<div class="now idle" data-drag="main" data-drag-label="Principal" role="status"><span class="dot"></span><div><b>Livre</b><span>${esc(s.title ? 'conversa: ' + s.title : 'nenhuma tarefa rodando')}</span></div></div>`;
     }
@@ -56,9 +58,12 @@
     h += '<div class="sec"><div class="sec-h">IAs<span class="grow"></span><button type="button" class="linkbtn" data-key="accounts" data-a="accounts">gerenciar</button></div>';
     providers.forEach((p) => {
       const off = p.status === 'connected' && p.enabled === false;
-      const stCls = off ? 'off' : esc(p.status || 'unknown');
+      const stCls = off ? 'off' : esc(String(p.status || 'unknown').replace(/[^\w-]/g, ''));
       const pid = esc(p.id);
-      h += `<div class="ia${off ? ' off' : ''}"><div class="ia-row"><span class="acct-dot st-${stCls}"></span><b>${esc(p.name)}</b><span class="ia-st">${off ? 'desligado' : esc(ST[p.status] || p.status)}</span>`;
+      const limits = Array.isArray(p.limits) ? p.limits : [];
+      const outLim = !off && p.status === 'connected' ? limits.find((l) => l && l.exhausted) : null;
+      const stText = off ? 'desligado' : outLim ? 'sem cota' + (outLim.until ? ', volta ' + outLim.until : '') : ST[p.status] || p.status;
+      h += `<div class="ia${off ? ' off' : ''}${outLim ? ' out' : ''}"><div class="ia-row"><span class="acct-dot st-${outLim ? 'out' : stCls}"></span><b>${esc(p.name)}</b><span class="ia-st${outLim ? ' q-out' : ''}">${esc(stText)}</span>`;
       if (p.status === 'connected') {
         const checked = off ? 'false' : 'true';
         h += `<button type="button" role="switch" aria-checked="${checked}" aria-label="${off ? 'Ligar' : 'Desligar'} ${esc(p.name)}" class="switch small${off ? '' : ' on'}" data-key="prov-${pid}" data-a="toggleProvider" data-id="${pid}" data-on="${off ? 'true' : 'false'}" title="${off ? 'Ligar' : 'Desligar sem sair da conta'}"><span></span></button>`;
@@ -70,9 +75,11 @@
         h += `<button type="button" class="linkbtn" data-key="install-${pid}" data-a="install" data-id="${pid}">instalar</button>`;
       }
       h += '</div>';
-      (off ? [] : p.limits || []).forEach((l) => {
-        const util = clampRatio(l.utilization);
-        h += `<div class="lim-row"><span>${esc(l.label)}</span><span class="${l.exhausted ? 'q-out' : ''}">${l.exhausted ? 'sem limite' + (l.until ? ', volta ' + esc(l.until) : '') : Math.round(util * 100) + '%'}</span></div>${bar(util)}`;
+      (off ? [] : limits).forEach((l) => {
+        if (!l) return;
+        const util = l.exhausted ? 1 : clampRatio(l.utilization);
+        const txt = U.quotaText ? U.quotaText(l) : l.exhausted ? 'esgotado' : Math.round(util * 100) + '%';
+        h += `<div class="lim-row"><span>${esc(l.label)}</span><span class="${l.exhausted ? 'q-out' : ''}">${esc(txt)}</span></div>${bar(util)}`;
       });
       h += '</div>';
     });

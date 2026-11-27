@@ -390,6 +390,7 @@
       state.offset = 0;
       state.prefixTail = '';
       state.lastTail = '';
+      state.live = null;
       state.tailEl = document.createElement('div');
       state.tailEl.className = 'md-live';
       container.appendChild(state.tailEl);
@@ -415,6 +416,7 @@
         state.tailEl.remove();
       }
       state.tailEl = null;
+      state.live = null;
       state.offset = 0;
       state.prefixTail = '';
       state.lastTail = '';
@@ -425,9 +427,64 @@
     const tail = src.slice(state.offset);
     if (tail !== state.lastTail) {
       state.lastTail = tail;
-      state.tailEl.innerHTML = tail.trim() ? md(tail) : '';
+      if (!renderLiveCode(state, tail)) {
+        state.live = null;
+        state.tailEl.innerHTML = tail.trim() ? md(tail) : '';
+      }
     }
   }
 
-  window.ApoMd = { md, inline, renderStreaming };
+  function openFenceParts(tail) {
+    const fm = /^\s*(`{3,}|~{3,})\s*([\w+#.-]*)[^\n]*\n/.exec(tail);
+    if (!fm) return null;
+    const fence = fm[1];
+    const body = tail.slice(fm[0].length);
+    const lines = body.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].trim().startsWith(fence)) return null;
+    }
+    const lastNl = body.lastIndexOf('\n');
+    const committed = lastNl >= 0 ? body.slice(0, lastNl) : '';
+    let partial = lastNl >= 0 ? body.slice(lastNl + 1) : body;
+    if (/^\s*[`~]+\s*$/.test(partial)) partial = '';
+    return { opener: fm[0], lang: fm[2], committed, hasNl: lastNl >= 0, partial };
+  }
+
+  function renderLiveCode(state, tail) {
+    const tailEl = state.tailEl;
+    if (!tailEl || typeof document.createTextNode !== 'function') return false;
+    const parts = openFenceParts(tail);
+    if (!parts) return false;
+    let live = state.live;
+    const reuse =
+      live &&
+      live.start === state.offset &&
+      live.opener === parts.opener &&
+      live.committedNode &&
+      live.committedNode.parentNode &&
+      parts.committed.startsWith(live.committed);
+    if (!reuse) {
+      tailEl.innerHTML = codeBlock('', parts.lang);
+      const codeEl = tailEl.querySelector ? tailEl.querySelector('code') : null;
+      if (!codeEl) return false;
+      codeEl.textContent = '';
+      const committedNode = document.createTextNode('');
+      const partialNode = document.createTextNode('');
+      codeEl.appendChild(committedNode);
+      codeEl.appendChild(partialNode);
+      live = { start: state.offset, opener: parts.opener, committed: '', committedNode, partialNode };
+      state.live = live;
+    }
+    const delta = parts.committed.slice(live.committed.length);
+    if (delta) {
+      if (typeof live.committedNode.appendData === 'function') live.committedNode.appendData(delta);
+      else live.committedNode.data = (live.committedNode.data || '') + delta;
+      live.committed = parts.committed;
+    }
+    const shown = parts.partial ? (parts.committed || parts.hasNl ? '\n' : '') + parts.partial : '';
+    if (live.partialNode.data !== shown) live.partialNode.data = shown;
+    return true;
+  }
+
+  window.ApoMd = { md, inline, renderStreaming, openFenceParts };
 })();

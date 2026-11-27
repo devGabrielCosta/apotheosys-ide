@@ -19,7 +19,7 @@
     const recent = state.recent || [];
     const sub = state.integrated ? 'Páginas abrem em abas dentro da IDE.' : 'Fora da Apotheosys IDE as páginas abrem no seu navegador padrão.';
     let h = `<div class="side-top"><b>Navegador</b><span>${esc(sub)}</span></div>`;
-    h += '<form id="go" class="br-go"><input id="url" class="br-url" type="text" spellcheck="false" autocomplete="off" placeholder="Endereço ou pesquisa"><button type="submit" class="btn primary">Abrir</button></form>';
+    h += '<form id="go" class="br-go" role="search"><input id="url" class="br-url" type="text" spellcheck="false" autocomplete="off" placeholder="Endereço ou pesquisa" aria-label="Endereço ou pesquisa"><button type="submit" class="btn primary">Abrir</button></form>';
     if (state.integrated) h += '<div class="br-actions"><button type="button" class="btn" data-a="new">Nova aba</button><button type="button" class="btn" data-a="tabs">Abas abertas</button></div>';
     h += '<div class="br-hint">No chat, escreva <b>@browser</b> para a IA usar estas abas.</div>';
     const profs = state.profiles || [];
@@ -30,7 +30,7 @@
       profs.forEach((p) => {
         const sel = p.active ? ' sel' : '';
         const del = p.name ? `<button type="button" class="linkbtn br-x" data-a="removeProfile" data-name="${esc(p.name)}" title="Apagar perfil" aria-label="Apagar perfil">×</button>` : '';
-        h += `<div class="br-item"><button type="button" class="linkbtn br-link${sel}" data-a="profile" data-name="${esc(p.name)}">${p.active ? '● ' : '○ '}${esc(p.label)}</button>${del}</div>`;
+        h += `<div class="br-item"><button type="button" class="linkbtn br-link${sel}" data-a="profile" data-name="${esc(p.name)}"${p.active ? ' aria-current="true"' : ''}><span aria-hidden="true">${p.active ? '● ' : '○ '}</span>${esc(p.label)}</button>${del}</div>`;
       });
       h += '</div>';
       h += '<div class="br-actions"><button type="button" class="btn" data-a="newProfile">Novo perfil</button></div>';
@@ -92,7 +92,7 @@
 
   window.addEventListener('message', (e) => {
     const m = e.data;
-    if (m && m.type === 'state') render(m);
+    if (m && typeof m === 'object' && m.type === 'state') render(m);
   });
 
   render({ recent: [], integrated: true });

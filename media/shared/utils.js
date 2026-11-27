@@ -78,6 +78,51 @@
     return `${h}h ${m}min`;
   }
 
+  function clamp01(p) {
+    const n = Number(p);
+    if (!Number.isFinite(n)) return 0;
+    return Math.min(1, Math.max(0, n));
+  }
+
+  function quotaText(l) {
+    if (!l || typeof l !== 'object') return '';
+    if (l.exhausted) {
+      const until = String(l.until || l.untilText || '').trim();
+      return 'esgotado' + (until ? ', volta ' + until : '');
+    }
+    return Math.round(clamp01(l.utilization) * 100) + '%';
+  }
+
+  function isSafeImageSrc(u) {
+    const s = String(u == null ? '' : u).trim();
+    if (!s || /[\u0000-\u001f\u007f]/.test(s)) return false;
+    if (/^data:/i.test(s)) return /^data:image\/(png|jpeg|webp|gif);base64,[a-z0-9+/=\s]+$/i.test(s);
+    return /^(https:|vscode-resource:|vscode-webview-resource:|vscode-webview:)/i.test(s);
+  }
+
+  function archiveCount(liveCount, max, chunk) {
+    const n = Math.floor(Number(liveCount) || 0);
+    const lim = Math.max(1, Math.floor(Number(max) || 0));
+    if (n <= lim) return 0;
+    const step = Math.max(1, Math.floor(Number(chunk) || 1));
+    return Math.min(n - 1, Math.max(step, n - lim));
+  }
+
+  function focusSignature(node, skip) {
+    if (!node || !node.dataset) return '';
+    const ignore = new Set(['on'].concat(skip || []));
+    const parts = [];
+    Object.keys(node.dataset)
+      .sort()
+      .forEach((k) => {
+        if (ignore.has(k)) return;
+        const attr = 'data-' + k.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
+        parts.push(`[${attr}="${cssEsc(node.dataset[k])}"]`);
+      });
+    if (!parts.length) return '';
+    return String(node.tagName || '').toLowerCase() + parts.join('');
+  }
+
   window.ApoUtils = {
     esc,
     cssEsc,
@@ -87,5 +132,10 @@
     ALLOWED_IMG_MIME,
     fmtBytes,
     fmtDuration,
+    clamp01,
+    quotaText,
+    isSafeImageSrc,
+    archiveCount,
+    focusSignature,
   };
 })();
