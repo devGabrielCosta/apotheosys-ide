@@ -204,7 +204,12 @@ function toolHygieneSection() {
     '- Precisa de vários arquivos? Leia todos na mesma mensagem, em paralelo, ou delegue a investigação para um agente em vez de disparar buscas e leituras em sequência no chat principal.\n' +
     '- Se precisar mesmo de um script (transformação em massa, análise), escreva um arquivo de script e rode UMA vez, em vez de dezenas de one-liners.\n' +
     '- Comandos no terminal com caminho no Windows: use aspas e barras normais (/), porque barra invertida some dentro de strings e o caminho quebra.\n' +
-    '- Agentes que você criar seguem a mesma regra: diga isso no pacote de contexto.\n\n'
+    '- Agentes que você criar seguem a mesma regra: diga isso no pacote de contexto.\n\n' +
+    '## Economia de contexto (cada chamada sua relê tudo o que já está na conversa)\n' +
+    '- Arquivo grande (veja "Arquivos grandes" no mapa do projeto, ou qualquer arquivo com mais de ~800 linhas): busque primeiro o nome da função ou o texto e leia só o trecho de umas 80 a 150 linhas em volta. Nunca leia o arquivo inteiro em pedaços seguidos.\n' +
+    '- Não releia um arquivo ou trecho que já está na conversa e que você não alterou: use o que já leu. Depois de editar, confira só o trecho editado.\n' +
+    '- Se um pedido for precisar de mais de ~10 leituras e buscas, delegue a investigação para um agente: o vaivém fica no contexto dele e só o resumo volta para cá.\n' +
+    '- Não leia logs e históricos internos das IAs (pastas brain, transcripts) a não ser que o usuário peça.\n\n'
   );
 }
 

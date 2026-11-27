@@ -33,6 +33,11 @@ const IGNORED_DIRS = new Set([
 ]);
 
 const DEFAULT_TTL_MS = 5000;
+// arquivo de código acima disso (~1500 linhas) entra na lista "Arquivos grandes" do mapa, para a IA
+// buscar o trecho em vez de ler o arquivo inteiro em pedaços (e reler) a cada pedido
+const BIG_FILE_BYTES = 60 * 1024;
+const BIG_FILES_SHOWN = 6;
+const CODE_EXT = /\.(m?[jt]sx?|cjs|py|go|rs|java|kt|cs|cpp|cc|c|h|hpp|rb|php|swift|css|scss|vue|svelte)$/i;
 const FILE_CAP = 500;
 const MAX_DEPTH = 3;
 
@@ -193,6 +198,7 @@ function detectScripts(root, pkg, pm) {
 
 function scanTree(root) {
   const topDirs = [];
+  const big = [];
   let count = 0;
   const walk = (dir, depth) => {
     if (count >= FILE_CAP) return;
@@ -210,12 +216,39 @@ function scanTree(root) {
         if (depth < MAX_DEPTH) walk(path.join(dir, e.name), depth + 1);
       } else if (e.isFile()) {
         count++;
+        if (CODE_EXT.test(e.name)) {
+          const full = path.join(dir, e.name);
+          try {
+            const size = fs.statSync(full).size;
+            if (size >= BIG_FILE_BYTES) big.push({ full, size });
+          } catch {}
+        }
       }
     }
   };
   walk(root, 0);
   topDirs.sort();
-  return { topDirs, approxFiles: count, capped: count >= FILE_CAP };
+  const bigFiles = big
+    .filter((b) => !/(^|[\\/])(out[-_][^\\/]*|out|dist|build|min)[\\/]/i.test(path.relative(root, b.full)) && !/\.min\./i.test(b.full))
+    .sort((a, b) => b.size - a.size)
+    .slice(0, BIG_FILES_SHOWN * 2)
+    .map((b) => ({ rel: path.relative(root, b.full).split(path.sep).join('/'), lines: countLines(b.full), size: b.size }))
+    // gerado ou minificado (linhas enormes) não é arquivo que a IA vá editar
+    .filter((b) => b.lines >= 400 && b.size / b.lines < 300)
+    .slice(0, BIG_FILES_SHOWN)
+    .map(({ rel, lines }) => ({ rel, lines }));
+  return { topDirs, approxFiles: count, capped: count >= FILE_CAP, bigFiles };
+}
+
+function countLines(file) {
+  try {
+    const buf = fs.readFileSync(file);
+    let n = 1;
+    for (let i = 0; i < buf.length; i++) if (buf[i] === 10) n++;
+    return n;
+  } catch {
+    return 0;
+  }
 }
 
 function sizeTierOf(n) {
@@ -241,7 +274,7 @@ function buildRepoMap(cwd, opts) {
   const stack = detectStack(root, pkg);
   const packageManager = detectPackageManager(root, pkg);
   const scripts = detectScripts(root, pkg, packageManager);
-  const { topDirs, approxFiles, capped } = scanTree(root);
+  const { topDirs, approxFiles, capped, bigFiles } = scanTree(root);
   const isGit = hasGitUpwards(root);
   const data = {
     cwd: root,
@@ -252,6 +285,7 @@ function buildRepoMap(cwd, opts) {
     topDirs,
     approxFiles,
     capped,
+    bigFiles,
     sizeTier: sizeTierOf(approxFiles),
     isGit,
   };
@@ -276,7 +310,10 @@ function formatRepoMap(map) {
     .filter(([, v]) => v)
     .map(([k, v]) => `${k}: \`${v}\``);
   if (scriptParts.length) lines.push(`Scripts: ${scriptParts.join(' | ')}`);
-  return lines.slice(0, 8).join('\n');
+  if (map.bigFiles && map.bigFiles.length) {
+    lines.push(`Arquivos grandes (busque o trecho antes, nunca leia inteiro): ${map.bigFiles.map((b) => `${b.rel} (~${b.lines} linhas)`).join(', ')}`);
+  }
+  return lines.slice(0, 9).join('\n');
 }
 
 function clearRepoMapCache(cwd) {

@@ -104,3 +104,11 @@ test('orquestrador Claude manda leitura pesada para o Gemini com peso leve; o pr
   const noGemini = orchestratorPrompt({ cwd: 'C:\p', lead: 'claude', helpers: {}, access: { level: 'edits' } });
   assert.doesNotMatch(noGemini, /Leitura pesada/);
 });
+
+test('prompt traz a economia de contexto e o mapa lista arquivos grandes', () => {
+  const p = orchestratorPrompt({ cwd: 'C:\p', lead: 'gemini', helpers: {}, access: { level: 'edits' }, repoMap: { name: 'x', sizeTier: 'large', approxFiles: 300, topDirs: [], scripts: {}, stack: [], isGit: true, bigFiles: [{ rel: 'extension.js', lines: 5000 }] } });
+  assert.match(p, /## Economia de contexto/);
+  assert.match(p, /Não releia um arquivo/);
+  assert.match(p, /Arquivos grandes \(busque o trecho antes, nunca leia inteiro\): extension\.js \(~5000 linhas\)/);
+  assert.equal(DASH_RE.test(p), false);
+});

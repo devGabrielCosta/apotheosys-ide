@@ -179,3 +179,24 @@ test('isGit true ao apontar para subpasta src/ dentro de um repositorio git', ()
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test('mapa lista arquivos grandes de código e ignora gerados e minificados', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { buildRepoMap, formatRepoMap } = require('../repo-map');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'apo-big-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'grande.js'), 'const x = 1;\n'.repeat(6000));
+    fs.writeFileSync(path.join(dir, 'pequeno.js'), 'ok\n');
+    fs.writeFileSync(path.join(dir, 'app.min.js'), 'a'.repeat(200000));
+    fs.mkdirSync(path.join(dir, 'out-build'));
+    fs.writeFileSync(path.join(dir, 'out-build', 'gerado.js'), 'const y = 2;\n'.repeat(6000));
+    const map = buildRepoMap(dir, { force: true });
+    assert.deepEqual(map.bigFiles.map((b) => b.rel), ['grande.js']);
+    assert.equal(map.bigFiles[0].lines, 6001);
+    assert.match(formatRepoMap(map), /Arquivos grandes .*grande\.js \(~6001 linhas\)/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
