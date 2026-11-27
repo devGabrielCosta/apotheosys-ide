@@ -1,0 +1,6 @@
+{
+  // ide/vscode é o clone do Code-OSS que o apply-apotheosys.mjs modifica a cada build (marca, ícones
+  // e patches). Essas mudanças são geradas e não se commitam lá; o Source Control ignora esse repositório.
+  "git.ignoredRepositories": ["ide/vscode", "M:\\Code\\Pessoal\\apotheosys-vscode\\ide\\vscode"],
+  "git.repositoryScanIgnoredFolders": ["node_modules", "ide"]
+}
