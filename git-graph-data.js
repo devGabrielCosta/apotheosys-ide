@@ -108,6 +108,20 @@ async function repoSummary(root) {
   return { branch: branch === 'HEAD (no branch)' ? 'HEAD destacado' : branch, changes: lines.length, ahead, behind };
 }
 
+// o git devolve o caminho longo e o Windows às vezes entrega o curto 8.3 (C:\Users\RUNNER~1):
+// compara pelo caminho real para os dois baterem
+function canonicalPath(p) {
+  try {
+    return fs.realpathSync.native(path.resolve(p)).toLowerCase();
+  } catch {
+    return path.resolve(p).toLowerCase();
+  }
+}
+
+function samePath(a, b) {
+  return canonicalPath(a) === canonicalPath(b);
+}
+
 async function discoverRepos(workspaceFolders, opts) {
   const o = opts || {};
   const seen = new Set();
@@ -115,7 +129,7 @@ async function discoverRepos(workspaceFolders, opts) {
   const list = Array.isArray(workspaceFolders) ? workspaceFolders : [];
   const budget = { left: SCAN_MAX_DIRS };
   const add = (root, folder) => {
-    const key = path.resolve(root).toLowerCase();
+    const key = canonicalPath(root);
     if (seen.has(key)) return;
     seen.add(key);
     const rel = path.relative(path.dirname(folder), root).replace(/\\/g, '/');
@@ -124,12 +138,12 @@ async function discoverRepos(workspaceFolders, opts) {
   for (const folder of list) {
     if (!folder || !fs.existsSync(folder)) continue;
     const parent = await findGitRoot(folder);
-    if (parent) add(parent, path.resolve(parent).toLowerCase() === path.resolve(folder).toLowerCase() ? folder : parent);
+    if (parent) add(parent, samePath(parent, folder) ? folder : parent);
     const found = [];
     scanGitDirs(folder, found, budget);
     for (const dir of found) {
       const top = await findGitRoot(dir);
-      if (top && path.resolve(top).toLowerCase() === path.resolve(dir).toLowerCase()) add(top, folder);
+      if (top && samePath(top, dir)) add(top, folder);
     }
   }
   repos.sort((a, b) => a.depth - b.depth || a.rel.localeCompare(b.rel));

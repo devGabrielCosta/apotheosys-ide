@@ -193,6 +193,9 @@ test('CheckpointStore com git: rename com git mv e isolamento de prune entre wor
     fs.writeFileSync(path.join(workB, 'nota.txt'), 'base\n');
     for (let i = 0; i < 18; i++) {
       const cpB = await store.capture(workB, { label: `b-${i}` });
+      // como a extensão faz antes de cada edição; sem isso a detecção cai em mtime+tamanho, que
+      // pode empatar quando duas versões de mesmo tamanho caem no mesmo tick do relógio
+      store.noteFile(cpB.id, workB, path.join(workB, 'nota.txt'));
       fs.writeFileSync(path.join(workB, 'nota.txt'), `versao ${i}\n`);
       const finB = await store.finalize(cpB.id, workB);
       assert.equal(finB.ok, true);

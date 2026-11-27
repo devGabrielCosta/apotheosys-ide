@@ -65,7 +65,40 @@ test('prompt traz auto aperfeicoamento, segredos e onboarding', () => {
   assert.equal(DASH_RE.test(p), false);
 });
 
-test('servidor expoe ai_* e grava configuracao', () => {
+// manda as mensagens e só fecha o stdin depois de todas as respostas: fechar antes faz o servidor
+// cancelar as chamadas ainda em andamento (comportamento certo dele, mas corrida no teste)
+function askServer(msgs, env) {
+  return new Promise((resolve, reject) => {
+    const child = cp.spawn(process.execPath, [path.join(__dirname, '..', 'mcp', 'apotheosys-server.mjs')], { env: { ...process.env, ...env }, stdio: ['pipe', 'pipe', 'ignore'] });
+    const by = {};
+    const want = msgs.filter((m) => m.id !== undefined).length;
+    let buf = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error('servidor não respondeu tudo em 30s: ' + JSON.stringify(Object.keys(by))));
+    }, 30000);
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (d) => {
+      buf += d;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i);
+        buf = buf.slice(i + 1);
+        if (!line.trim()) continue;
+        const m = JSON.parse(line);
+        if (m.id !== undefined) by[m.id] = m;
+      }
+      if (Object.keys(by).length >= want) {
+        clearTimeout(timer);
+        child.stdin.end();
+        resolve(by);
+      }
+    });
+    child.stdin.write(msgs.map((m) => JSON.stringify(m)).join('\n') + '\n');
+  });
+}
+
+test('servidor expoe ai_* e grava configuracao', async () => {
   const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'apo-st-'));
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'apo-cwd-'));
   const msgs = [
@@ -77,17 +110,7 @@ test('servidor expoe ai_* e grava configuracao', () => {
     { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'ai_connect_check', arguments: { provider: 'openai' } } },
     { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'ai_connect_save', arguments: { provider: 'openai', secretName: 'ruim nome' } } },
   ];
-  const r = cp.spawnSync(process.execPath, [path.join(__dirname, '..', 'mcp', 'apotheosys-server.mjs')], {
-    input: msgs.map((m) => JSON.stringify(m)).join('\n') + '\n',
-    env: { ...process.env, APO_STORAGE: storage, APO_CWD: cwd, APO_ACCESS: 'auto' },
-    encoding: 'utf8',
-    timeout: 30000,
-  });
-  const by = {};
-  r.stdout.split('\n').filter(Boolean).forEach((l) => {
-    const m = JSON.parse(l);
-    by[m.id] = m;
-  });
+  const by = await askServer(msgs, { APO_STORAGE: storage, APO_CWD: cwd, APO_ACCESS: 'auto' });
   const names = by[2].result.tools.map((t) => t.name);
   ['ai_providers', 'ai_connect_guide', 'ai_connect_check', 'ai_connect_save'].forEach((n) => assert.ok(names.includes(n), n));
   assert.match(by[3].result.content[0].text, /openrouter/);

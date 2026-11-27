@@ -132,7 +132,8 @@ test('getGraphData, detalhes, comparacao e acoes git funcionam em repositorio re
 });
 
 test('discoverRepos acha repositorios aninhados e repoForFile escolhe o mais interno', async () => {
-  const outer = await createTempRepo();
+  // caminho real: no CI do Windows o tmpdir vem curto (RUNNER~1) e o git devolve o longo
+  const outer = fs.realpathSync.native(await createTempRepo());
   try {
     const innerDir = path.join(outer, 'packages', 'api');
     fs.mkdirSync(innerDir, { recursive: true });
