@@ -1,5 +1,45 @@
 # Changelog
 
+## 2.4.0
+
+**Economia de cota**
+- `ask_gemini` e `ask_claude` continuam a mesma conversa entre chamadas seguidas e leem o histórico do cache. `nova_conversa: true` abre outra.
+- `peso: "leve"` no `ask_gemini` usa o modelo flash mais barato da conta, e o orquestrador Claude ou GPT manda para ele a leitura pesada.
+- Compactação, validação de regras e etiquetas de memória rodam primeiro no flash do Gemini.
+- O Gemini troca de modelo sem reiniciar o processo, e o Claude só reinicia quando o esforço sobe.
+- O mapa do projeto lista os arquivos grandes, e o prompt ganhou regras de economia de contexto: buscar antes de ler, não reler e delegar investigação longa.
+- Alerta no chat a cada 20 milhões de tokens numa conversa (`apotheosys.spend.alertTokens`).
+- Painel de uso com o gasto por conversa nos últimos 7 dias, por IA.
+- Previsão na Central de quando cada janela de cota acaba no ritmo atual.
+- Limites da compactação automática configuráveis (`apotheosys.compact.*`).
+
+**Gemini (agy) com permissões de verdade**
+- O modo `plan` bloqueia escrita pelas regras de permissão do agy. O `--mode plan` sozinho não impedia gravação.
+- O modo `edit` grava só no projeto e nas pastas confiáveis. A regra `write_file(*)`, que liberava o disco todo, saiu.
+- Comandos de terminal do Gemini rodam no `--sandbox` do agy: leem e rodam `git`, mas não gravam, não apagam e não têm rede.
+- Quando o agy muda de versão, a IDE confere sozinha essas três garantias e avisa se alguma mudou (`apotheosys.gemini.probeOnUpdate`).
+
+**Modo unificado**
+- O selo da IA no chat mostra por que ela foi escolhida.
+- O roteador aprende, por tipo de tarefa, qual IA resolve sem erro e sem desfazer, e ajusta os pesos.
+- Failover sem perder o Parar e sem rodar dois pedidos em paralelo.
+
+**Confiabilidade**
+- Retomar tarefa: se a IDE fechar no meio de um turno, a próxima abertura oferece continuar de onde parou.
+- Checkpoints sem git guardam só os arquivos que a IA vai editar, em vez de copiar o projeto a cada turno.
+- Comando "Apotheosys: Gerar diagnóstico", também como botão nos erros do chat. Gera um arquivo com versões, cotas, configurações e o fim do log, sem segredos, e-mails nem caminhos do usuário.
+- Sessões apagadas no `--resume` recomeçam com o histórico completo em vez de travar.
+- Worktrees: varredura segura de sobras na ativação, e o fechamento não apaga trabalho não aplicado.
+
+**Interface**
+- As seções da barra lateral ficam dentro da Central, abrem no tamanho do conteúdo e têm uma rolagem só.
+- Chat mais leve em conversas longas, com "Mostrar mensagens anteriores" e streaming incremental de blocos de código.
+- "Ir para o fim", tempo decorrido, aviso de permissão pendente, e "Desfazer turno" com confirmação.
+
+**Desenvolvimento**
+- Workflow do GitHub Actions rodando os testes em Windows e Linux.
+- `npm run test:ui` abre a IDE de verdade e confere ativação, comandos, Central, abas, Git Graph e diagnóstico.
+
 ## 2.1.0
 
 - Aba **Ferramentas** nas configurações para gerenciar ferramentas personalizadas (Toolsmith) e servidores MCP: aprovar, ligar/desligar, abrir código e remover
