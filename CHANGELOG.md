@@ -1,5 +1,21 @@
 # Changelog
 
+## Próxima versão
+
+**O orquestrador orquestra de verdade**
+- Em pedidos que não são pequenos, a IA escolhida pelo roteador não faz mais tudo sozinha. Ela estuda o terreno por cima, mostra um plano com a IA, o modelo e o objetivo de cada parte e distribui para os agentes, que estendem o contexto lendo o que mais precisarem. Conversa, pergunta e ajuste pontual continuam sendo feitos direto.
+- **Escalonamento:** o agente que perceber que a parte passou do alcance responde ESCALAR, e a tarefa sobe de degrau levando o que ele já descobriu (Claude haiku → sonnet → opus; Gemini leve → normal → esforço alto; GPT por esforço). O resultado mostra "[escalei de X para Y]".
+- Agentes do Claude podem criar os próprios subagentes para frentes grandes dentro da parte deles.
+
+**Roteador mais esperto**
+- A intenção vem antes da palavra-chave: "explique a arquitetura" é leitura (modelo rápido), e não decisão crítica no modelo mais caro; "o teste falhou?" é pergunta, e não construção; "pode implementar o filtro?" é construção.
+- Na faixa crítica, a IA com 85% ou mais da cota usada vai para o fim da fila, em vez de começar e parar no meio.
+- O aprendizado do roteador também conta como falha quando a verificação de testes falha depois do turno ou quando você reclama do resultado ("não funcionou", "ainda tá errado", "refaz").
+
+**Correções**
+- Com o Gemini orquestrando, uma tarefa passada ao Claude ou ao GPT morria aos 3 minutos: o agy encerra qualquer chamada de ferramenta nesse prazo, e isso não é configurável. Agora, perto desse limite, a chamada responde com o código da tarefa enquanto o agente segue trabalhando, e o orquestrador busca o resultado com `ask_status` (dá para cancelar por ali também).
+- A rolagem automática do chat soltava do fim quando a resposta crescia rápido, e a mensagem mais recente ficava fora da tela. Agora ela só solta quando você rola para cima, e acompanha também imagens e cartões que crescem depois.
+
 ## 2.6.1
 
 - O aviso de versão nova só aparece quando a release está publicada, com o instalador já disponível, e traz o botão **Baixar** com o arquivo certo: o instalador no Windows, o tarball no Linux ou o `.vsix` para quem usa a extensão no VS Code.

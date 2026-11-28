@@ -1,4 +1,7 @@
-import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, text, conversationContext, CONTEXT_PARAM } from "./lib/server.mjs";
+import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, text, conversationContext, CONTEXT_PARAM, ESCALATE_TAIL, ESCALATE_PARAM, escalationRequest, nextRung, escalatedPrompt, prefixed } from "./lib/server.mjs";
+
+// degraus do escalonamento: o agente que responder ESCALAR sobe um
+const CLAUDE_LADDER = ["haiku", "sonnet", "opus"];
 
 const CLAUDE = process.env.CLAUDE_PATH || "claude";
 const DEFAULT_TIMEOUT_S = clampTimeout(process.env.CLAUDE_TIMEOUT_S, 900);
@@ -37,6 +40,7 @@ function parseResult(raw) {
 const TOOLS = [
   {
     name: "ask_claude",
+    background: true,
     description:
       "Delega uma tarefa para um agente Claude (Claude Code). Bom para implementar código, refatorar, depurar e " +
       "raciocínio longo com ferramentas. Mande um pacote enxuto: objetivo, critério de pronto, caminhos dos arquivos. " +
@@ -54,6 +58,7 @@ const TOOLS = [
           description: "Por padrão chamadas seguidas continuam a mesma sessão do Claude (ele lembra o que já leu e gasta menos). Use true para uma tarefa sem relação com a anterior.",
         },
         ...CONTEXT_PARAM,
+        ...ESCALATE_PARAM,
         timeout_seconds: { type: "number", description: `Limite de tempo (máximo 3600). Padrão: ${DEFAULT_TIMEOUT_S}.` },
       },
       required: ["prompt"],
@@ -71,10 +76,11 @@ async function askClaude(a, ctx) {
   const access = accessLevel();
   const editing = a.mode === "edit" && access !== "plan" && access !== "ask";
   let permission = "plan";
-  let tools = "Read,Glob,Grep";
+  // Task: o agente pode dividir em subagentes dele (pesquisa paralela, frentes independentes)
+  let tools = "Read,Glob,Grep,Task";
   if (editing) {
     permission = access === "full" ? "bypassPermissions" : access === "auto" ? "auto" : "acceptEdits";
-    tools = access === "full" || access === "auto" ? "Read,Edit,Write,Glob,Grep,Bash,PowerShell" : "Read,Edit,Write,Glob,Grep";
+    tools = access === "full" || access === "auto" ? "Read,Edit,Write,Glob,Grep,Bash,PowerShell,Task" : "Read,Edit,Write,Glob,Grep,Task";
   }
   const key = [cwd, permission, tools, model, agent || ""].join("|");
   const prev = reusable(key, a.nova_conversa === true);
@@ -85,7 +91,12 @@ async function askClaude(a, ctx) {
     if (agent) args.push("--agent", agent);
     return args;
   };
-  const tail = "\n\nNo final, responda só neste formato curto: RESUMO (até 5 linhas) · ARQUIVOS alterados · PENDÊNCIAS.";
+  const canEscalate = a.escalar !== false && !!nextRung(CLAUDE_LADDER, model.toLowerCase());
+  const tail =
+    "\n\nO pacote acima é o ponto de partida: leia e investigue o que mais precisar no projeto para fazer bem feito. " +
+    "Se a tarefa tiver frentes grandes e independentes, use a ferramenta Task para criar subagentes." +
+    (canEscalate ? ESCALATE_TAIL : "") +
+    "\n\nNo final, responda só neste formato curto: RESUMO (até 5 linhas) · ARQUIVOS alterados · PENDÊNCIAS.";
   const note = a.mode === "edit" && !editing ? "\n\n[O usuário não liberou edição agora: só leia e proponha.]" : "";
   ctx.progress(prev ? "Claude trabalhando (continuando a sessão)" : "Claude trabalhando");
   const run = (resume) =>
@@ -114,6 +125,14 @@ async function askClaude(a, ctx) {
   const out = (json ? String(json.result || "") : r.out).trim();
   const failed = json ? json.is_error === true : false;
   if (r.code === 0 && out && !failed) {
+    const esc = a.escalar !== false ? escalationRequest(out) : null;
+    if (esc !== null) {
+      const next = nextRung(CLAUDE_LADDER, model.toLowerCase());
+      if (!next) return text(`[O agente (${model}) pediu um modelo maior, mas este já é o maior. O que ele disse:]\n\n${esc}`);
+      ctx.progress(`Claude ${model} pediu escalonamento: subindo para ${next}`);
+      const up = await askClaude({ ...a, model: next, nova_conversa: true, prompt: escalatedPrompt(a.prompt, `o modelo ${model}`, esc) }, ctx);
+      return prefixed(up, `[escalei de ${model} para ${next}: ${esc.split(/\r?\n/)[0].slice(0, 200)}]\n\n`);
+    }
     const cont = resumed ? "[continuei a sessão anterior com o Claude; use nova_conversa: true para uma tarefa nova]\n\n" : "";
     return text(cont + out);
   }

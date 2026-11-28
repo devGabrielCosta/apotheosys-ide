@@ -39,7 +39,7 @@ test('orchestratorPrompt varia conforme git, lead, repoMap, routing, verify e ac
   assert.match(withGit, /invoke_subagent/);
   assert.match(withGit, /## Subagentes em segundo plano/);
   assert.match(withGit, /Este projeto é pequeno/);
-  assert.match(withGit, /## Roteamento inteligente de modelos/);
+  assert.match(withGit, /## Como orquestrar/);
   assert.match(withGit, /## Verificar antes de entregar/);
   assert.match(withGit, /test: `npm test`/);
   assert.match(withGit, /git diff/);
@@ -77,7 +77,7 @@ test('orchestratorPrompt varia conforme git, lead, repoMap, routing, verify e ac
   });
   assert.doesNotMatch(gptLeadEdit, /invoke_subagent/);
   assert.doesNotMatch(gptLeadEdit, /## Subagentes em segundo plano/);
-  assert.doesNotMatch(gptLeadEdit, /## Roteamento inteligente de modelos/);
+  assert.doesNotMatch(gptLeadEdit, /## Como orquestrar/);
   assert.doesNotMatch(gptLeadEdit, /## Verificar antes de entregar/);
   assert.match(gptLeadEdit, /ask_gemini \(servidor "gemini"\), com cwd = "C:\/proj-gpt", usando mode "plan" para leitura e análise ou mode "edit" quando precisar alterar arquivos/);
   assert.equal(DASH_RE.test(gptLeadEdit), false);
@@ -111,4 +111,14 @@ test('prompt traz a economia de contexto e o mapa lista arquivos grandes', () =>
   assert.match(p, /Não releia um arquivo/);
   assert.match(p, /Arquivos grandes \(busque o trecho antes, nunca leia inteiro\): extension\.js \(~5000 linhas\)/);
   assert.equal(DASH_RE.test(p), false);
+});
+
+test('orquestrador Gemini sabe que ask_* longa segue em segundo plano (ask_status); os outros não recebem a linha', () => {
+  const gemini = orchestratorPrompt({ cwd: 'C:\\p', lead: 'gemini', helpers: { claude: true }, access: { level: 'edits' } });
+  assert.match(gemini, /TAREFA EM SEGUNDO PLANO/);
+  assert.match(gemini, /ask_status/);
+  const claude = orchestratorPrompt({ cwd: 'C:\\p', lead: 'claude', helpers: { gemini: true, gpt: true }, access: { level: 'edits' } });
+  assert.doesNotMatch(claude, /ask_status/);
+  const unifiedAgy = orchestratorPrompt({ cwd: 'C:\\p', lead: 'unified', member: 'agy', helpers: { claude: true, gemini: true }, access: { level: 'edits' } });
+  assert.match(unifiedAgy, /ask_status/);
 });

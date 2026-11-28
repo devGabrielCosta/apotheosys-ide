@@ -61,6 +61,46 @@ export function conversationContext(convKey, { fresh, enabled } = {}) {
   return `[Contexto (${what}). Serve para entender o pedido; não responda a isto diretamente:]\n${lines.join("\n")}\n[Fim do contexto]\n\n`;
 }
 
+// ---------- escalonamento: o agente pede um modelo maior ----------
+// O agente que perceber que a tarefa passou do alcance dele (contexto complexo demais, várias
+// tentativas sem sair do lugar) responde começando com "ESCALAR:" + motivo + o que já descobriu.
+// A ponte roda de novo no próximo degrau (ex.: haiku -> sonnet -> opus), já com esses achados.
+export const ESCALATE_TAIL =
+  "\n\nSe perceber que a tarefa está além do que você consegue resolver bem (contexto complexo demais, causa que você não acha, " +
+  "decisão de arquitetura arriscada), NÃO entregue um resultado fraco: responda começando exatamente com \"ESCALAR:\", " +
+  "depois o motivo em uma linha e o que você já descobriu (arquivos, hipóteses, o que tentou). Um modelo maior continua de onde você parou.";
+
+export const ESCALATE_PARAM = {
+  escalar: {
+    type: "boolean",
+    description: "Padrão true: se o agente responder ESCALAR (tarefa complexa demais para o modelo), a ponte repete com o modelo/esforço seguinte, levando os achados dele. false: devolve o pedido de escalonamento sem repetir.",
+  },
+};
+
+export function escalationRequest(out) {
+  const m = /^\s*ESCALAR:\s*([\s\S]*)$/i.exec(String(out || ""));
+  return m ? m[1].trim() : null;
+}
+
+export function nextRung(ladder, current) {
+  const i = ladder.indexOf(current);
+  return i >= 0 && i < ladder.length - 1 ? ladder[i + 1] : null;
+}
+
+// junta um aviso antes do texto de um resultado MCP (mantém isError e o resto do conteúdo)
+export function prefixed(result, note) {
+  const content = Array.isArray(result && result.content) ? result.content : [];
+  const hasText = !!(content[0] && content[0].type === "text");
+  return { ...result, content: [{ type: "text", text: note + (hasText ? content[0].text : "") }, ...content.slice(hasText ? 1 : 0)] };
+}
+
+export function escalatedPrompt(prompt, fromLabel, findings) {
+  return (
+    `${prompt}\n\n[Um agente com ${fromLabel} começou esta tarefa e pediu um modelo maior. O que ele já descobriu ` +
+    `(confira antes de confiar; continue de onde ele parou, sem refazer):]\n${String(findings || "").slice(0, 6000)}`
+  );
+}
+
 export function clampTimeout(value, fallback) {
   const n = Number(value);
   const base = Number.isFinite(n) && n > 0 ? n : fallback;
@@ -257,12 +297,44 @@ export function sanitizeSchema(schema) {
   return out;
 }
 
-export function serve({ name, version, tools, call, maxConcurrent }) {
+// ---------- tarefas longas com quem chama limitado no tempo ----------
+// O agy (Gemini) derruba qualquer chamada MCP em 3 minutos, e isso não é configurável. Com
+// APO_CALL_DEADLINE_S definido, uma ferramenta marcada com background: true que passar desse prazo
+// continua rodando em segundo plano: a chamada responde logo com o código da tarefa e quem chamou
+// busca o resultado com ask_status (que também espera no máximo esse prazo por vez).
+export const STATUS_TOOL = "ask_status";
+const JOB_KEEP_MS = 60 * 60 * 1000;
+
+export function callDeadlineMs(env = process.env) {
+  const n = Number(env.APO_CALL_DEADLINE_S);
+  return Number.isFinite(n) && n > 0 ? Math.max(1, Math.min(3600, n)) * 1000 : 0;
+}
+
+const statusTool = (deadlineS) => ({
+  name: STATUS_TOOL,
+  description:
+    `Busca o resultado de uma tarefa ask_* que passou de ${deadlineS}s e continuou rodando em segundo plano. ` +
+    `Espera até ${deadlineS}s por vez: se ainda não terminou, chame de novo (pode fazer outras coisas entre as chamadas). ` +
+    "Sem 'tarefa', lista as tarefas em andamento. cancelar: true interrompe a tarefa.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      tarefa: { type: "string", description: "Código da tarefa devolvido pela chamada ask_*." },
+      cancelar: { type: "boolean", description: "true interrompe a tarefa." },
+    },
+  },
+});
+
+const secs = (ms) => `${Math.round(ms / 1000)}s`;
+
+export function serve({ name, version, tools, call, maxConcurrent, deadlineMs = callDeadlineMs() }) {
   const send = (msg) => {
     try {
       process.stdout.write(JSON.stringify(msg) + "\n");
     } catch {}
   };
+  const jobs = new Map();
+  let jobSeq = 0;
   const running = new Map();
   const children = new Set();
   const limit = Math.max(1, maxConcurrent || 3);
@@ -301,18 +373,19 @@ export function serve({ name, version, tools, call, maxConcurrent }) {
     }, 300).unref();
   };
 
+  const baseTools = () => (typeof tools === "function" ? tools() : tools);
+  const hasBackground = () => deadlineMs > 0 && baseTools().some((t) => t.background);
   const listTools = () =>
-    (typeof tools === "function" ? tools() : tools).map((t) => ({
+    [...baseTools(), ...(hasBackground() ? [statusTool(Math.round(deadlineMs / 1000))] : [])].map(({ background, ...t }) => ({
       ...t,
       inputSchema: sanitizeSchema(t.inputSchema || { type: "object", properties: {} }),
     }));
 
-  async function handleCall(id, params) {
-    const toolName = params && params.name;
-    const args = (params && params.arguments && typeof params.arguments === "object" && params.arguments) || {};
-    const progressToken = params && params._meta && params._meta.progressToken;
+  // contexto de uma execução: rastreia os processos filhos para poder cancelar
+  function makeCtx(progressToken) {
     const own = new Map();
     let cancelled = false;
+    let quiet = false;
     const ctx = {
       get cancelled() {
         return cancelled;
@@ -326,34 +399,139 @@ export function serve({ name, version, tools, call, maxConcurrent }) {
         own.delete(child);
       },
       progress(message, progress) {
-        if (progressToken === undefined || cancelled) return;
+        if (progressToken === undefined || cancelled || quiet) return;
         send({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken, progress: progress || 0, message } });
       },
     };
-    running.set(id, {
-      cancel() {
-        cancelled = true;
-        own.forEach((onCancel, child) => {
-          proc.killTree(child);
-          if (onCancel) onCancel();
-        });
-      },
-    });
-    const started = Date.now();
-    const beat = progressToken === undefined ? null : setInterval(() => ctx.progress(`rodando há ${Math.round((Date.now() - started) / 1000)}s`, Math.round((Date.now() - started) / 1000)), 15000);
+    const cancel = () => {
+      cancelled = true;
+      own.forEach((onCancel, child) => {
+        proc.killTree(child);
+        if (onCancel) onCancel();
+      });
+    };
+    // a requisição original já respondeu: o progresso dela não vale mais
+    const silence = () => (quiet = true);
+    return { ctx, cancel, silence };
+  }
+
+  async function execute(toolName, args, ctx) {
     await acquire();
     try {
-      if (cancelled) return;
-      const known = listTools().some((t) => t.name === toolName);
-      if (!known) return send({ jsonrpc: "2.0", id, error: { code: -32602, message: `Ferramenta desconhecida: ${toolName}` } });
-      const result = await call(toolName, args, ctx);
-      if (!cancelled) send({ jsonrpc: "2.0", id, result });
+      if (ctx.cancelled) return text("Cancelado.", true);
+      return await call(toolName, args, ctx);
     } catch (e) {
-      if (!cancelled) send({ jsonrpc: "2.0", id, result: text(e && e.message ? e.message : String(e), true) });
+      return text(e && e.message ? e.message : String(e), true);
+    } finally {
+      release();
+    }
+  }
+
+  const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms).unref?.());
+
+  function startJob(toolName, args, progressToken) {
+    const { ctx, cancel, silence } = makeCtx(progressToken);
+    const job = { id: `t${++jobSeq}-${Date.now().toString(36)}`, tool: toolName, started: Date.now(), done: false, result: null, cancel, silence };
+    job.promise = execute(toolName, args, ctx).then((result) => {
+      job.done = true;
+      job.finished = Date.now();
+      job.result = result;
+      // resultado nunca buscado: some depois de um tempo para não acumular
+      const t = setTimeout(() => jobs.delete(job.id), JOB_KEEP_MS);
+      if (t.unref) t.unref();
+      return result;
+    });
+    return job;
+  }
+
+  function pendingNote(job) {
+    const d = Math.round(deadlineMs / 1000);
+    return text(
+      `[TAREFA EM SEGUNDO PLANO: ${job.id}] ${job.tool} passou de ${d}s e continua rodando (o agente NÃO foi interrompido). ` +
+        `Chame ${STATUS_TOOL} com tarefa: "${job.id}" para esperar o resultado (até ${d}s por chamada; repita se ainda não acabou). ` +
+        "Enquanto isso, você pode seguir com outras frentes que não dependem dela. Não refaça esta tarefa em outro agente."
+    );
+  }
+
+  function deliver(job) {
+    jobs.delete(job.id);
+    return prefixed(job.result || text("", false), `[tarefa ${job.id} terminou em ${secs(job.finished - job.started)}]\n\n`);
+  }
+
+  async function status(args) {
+    const id = args.tarefa ? String(args.tarefa).trim() : "";
+    if (!id) {
+      const list = [...jobs.values()].map((j) => `${j.id} · ${j.tool} · ${j.done ? "terminou, resultado esperando" : `rodando há ${secs(Date.now() - j.started)}`}`);
+      return text(list.length ? list.join("\n") : "Nenhuma tarefa em segundo plano.");
+    }
+    const job = jobs.get(id);
+    if (!job) return text(`Tarefa "${id}" não encontrada: o resultado já foi entregue ou ela expirou.`, true);
+    if (args.cancelar === true) {
+      jobs.delete(id);
+      job.cancel();
+      return text(`Tarefa ${id} cancelada depois de ${secs(Date.now() - job.started)}.`);
+    }
+    if (!job.done) await Promise.race([job.promise, sleep(deadlineMs)]);
+    if (job.done) return deliver(job);
+    return text(`[TAREFA AINDA RODANDO: ${id}] há ${secs(Date.now() - job.started)}. Chame ${STATUS_TOOL} de novo com tarefa: "${id}".`);
+  }
+
+  async function handleCall(id, params) {
+    const toolName = params && params.name;
+    const args = (params && params.arguments && typeof params.arguments === "object" && params.arguments) || {};
+    const progressToken = params && params._meta && params._meta.progressToken;
+    const tool = baseTools().find((t) => t.name === toolName);
+    const isStatus = toolName === STATUS_TOOL && hasBackground();
+    if (!tool && !isStatus) return send({ jsonrpc: "2.0", id, error: { code: -32602, message: `Ferramenta desconhecida: ${toolName}` } });
+    let answered = false;
+    const reply = (result) => {
+      if (answered) return;
+      answered = true;
+      send({ jsonrpc: "2.0", id, result });
+    };
+    if (isStatus) {
+      running.set(id, { cancel: () => (answered = true) });
+      try {
+        reply(await status(args));
+      } finally {
+        running.delete(id);
+      }
+      return;
+    }
+    const started = Date.now();
+    let beatCtx = null;
+    const beat = progressToken === undefined ? null : setInterval(() => beatCtx && beatCtx.progress(`rodando há ${secs(Date.now() - started)}`, Math.round((Date.now() - started) / 1000)), 15000);
+    try {
+      if (tool.background && deadlineMs > 0) {
+        const job = startJob(toolName, args, progressToken);
+        beatCtx = { progress: (m, p) => !answered && progressToken !== undefined && send({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken, progress: p || 0, message: m } }) };
+        // enquanto a chamada original está aberta, cancelar ela cancela a tarefa
+        running.set(id, {
+          cancel() {
+            answered = true;
+            if (!job.detached) job.cancel();
+          },
+        });
+        await Promise.race([job.promise, sleep(deadlineMs)]);
+        if (answered) return;
+        if (job.done) return reply(job.result);
+        job.detached = true;
+        job.silence();
+        jobs.set(job.id, job);
+        return reply(pendingNote(job));
+      }
+      const { ctx, cancel } = makeCtx(progressToken);
+      beatCtx = ctx;
+      running.set(id, {
+        cancel() {
+          answered = true;
+          cancel();
+        },
+      });
+      reply(await execute(toolName, args, ctx));
     } finally {
       if (beat) clearInterval(beat);
       running.delete(id);
-      release();
     }
   }
 

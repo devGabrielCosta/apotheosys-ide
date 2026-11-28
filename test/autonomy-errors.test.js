@@ -61,7 +61,36 @@ test('balanceamento: peso do Gemini e saldo de cota mudam quem lidera a constru�
   st.claude.worst = 0.9;
   assert.notStrictEqual(mk().plan('implemente o login').order[0].engine, 'claude');
   assert.strictEqual(mk({ balance: false }).plan('implemente o login').order[0].engine, 'claude');
+  // crítica: qualidade primeiro, mas a IA quase sem cota (85%+ usada) vai para o fim
+  assert.strictEqual(mk().plan('revise a arquitetura').order[0].engine, 'codex');
+  st.claude.worst = 0.5;
   assert.strictEqual(mk().plan('revise a arquitetura').order[0].engine, 'claude');
+});
+
+test('roteador: intenção antes da palavra-chave', () => {
+  const cases = [
+    ['explique a arquitetura desse projeto', null, 'rapido'],
+    ['o teste falhou?', null, 'rapido'],
+    ['rode os testes e corrija o que quebrar', null, 'construcao'],
+    ['qual a melhor estratégia de cache pra esse caso?', null, 'critico'],
+    ['refatore a arquitetura para separar o backend', null, 'critico'],
+    ['pode implementar o filtro?', null, 'construcao'],
+    ['faz tudo, melhora esses pontos fracos', null, 'construcao'],
+    ['faz tudo', 'construcao', 'construcao'],
+    ['e o CORS?', 'construcao', 'construcao'],
+    ['tem um bug no login quando a senha tem acento', null, 'construcao'],
+    ['Responda só com a palavra PONG, sem usar ferramentas.', null, 'rapido'],
+  ];
+  for (const [t, prev, want] of cases) assert.strictEqual(classify(t, prev).tier, want, t);
+});
+
+test('roteador aprende com reclamação e verificação: o acerto anterior vira falha uma vez', () => {
+  const { RouterStats } = require('../router-learning');
+  const stats = new RouterStats();
+  for (let i = 0; i < 5; i++) stats.record('construcao', 'claude', true);
+  const before = stats.factor('construcao', 'claude');
+  stats.amendLast('construcao', 'claude', false);
+  assert.ok(stats.factor('construcao', 'claude') < before);
 });
 
 test('handoff leva os arquivos alterados pela IA anterior', async () => {

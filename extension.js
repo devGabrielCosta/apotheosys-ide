@@ -131,6 +131,11 @@ const VIEW_ID = 'apotheosys.chat';
 const EDITOR_PANEL_ID = 'apotheosys.chatEditor';
 const HUB_EVENTS = new Set(['session', 'providers', 'subUsage', 'busy', 'permission', 'permissionsCancelled', 'turnEnd', 'recent', 'settings', 'kb', 'reset']);
 const DEFAULT_ORCHESTRATOR = 'unified:auto';
+// o usuário dizendo que o turno anterior não resolveu (conta como falha daquela IA no roteador)
+// o agy encerra qualquer chamada de ferramenta MCP em 180s (fixo no servidor dele)
+const AGY_CALL_DEADLINE_S = 150;
+const REDO_COMPLAINT =
+  /(n[aã]o (funcionou|deu certo|resolveu|era isso|ficou bom|mudou nada)|ainda (est[aá]|t[aá]|continua) (errado|quebrado|com erro|dando erro|bugado)|continua (dando|com) (o mesmo )?erro|(t[aá]|est[aá]) errado|refa[zç]a?\b|desfaz|piorou|quebrou( tudo)?|voc[eê] (errou|quebrou))/i;
 
 const AUTONOMY = [
   { value: 'perguntar', name: 'Perguntar antes', description: 'Mostra o plano antes de criar agentes e pede permissão para editar e rodar comandos.' },
@@ -2201,12 +2206,31 @@ class ApotheosysProvider {
     if (!route || !root.routerStats || msg.stopReason === 'cancelled') return;
     const ok = msg.stopReason !== 'error' && msg.stopReason !== 'refusal';
     root.routerStats.record(route.tier, route.engine, ok);
+    // o próximo sinal (verificação falhou, usuário reclamou) ainda pode virar este turno em falha
+    root.lastRoute = ok ? route : null;
     if (msg.checkpoint && msg.checkpoint.id) {
       if (!root.routeByCheckpoint) root.routeByCheckpoint = new Map();
       root.routeByCheckpoint.set(msg.checkpoint.id, route);
       if (root.routeByCheckpoint.size > 30) root.routeByCheckpoint.delete(root.routeByCheckpoint.keys().next().value);
     }
     this.saveRouterStats();
+  }
+
+  // o turno anterior "deu certo" (sem erro), mas a verificação falhou ou o usuário reclamou em
+  // seguida: troca o acerto por falha, uma vez só
+  amendLastRoute(why) {
+    const root = this.parent || this;
+    const route = root.lastRoute;
+    if (!route || !root.routerStats) return false;
+    root.lastRoute = null;
+    root.routerStats.amendLast(route.tier, route.engine, false);
+    this.output.appendLine(`[roteador] ${route.engine} na faixa ${route.tier} conta como falha: ${why}`);
+    this.saveRouterStats();
+    return true;
+  }
+
+  noteRedoComplaint(text) {
+    if (REDO_COMPLAINT.test(String(text || '').slice(0, 300))) this.amendLastRoute('o usuário reclamou do resultado');
   }
 
   learnFromUndo(checkpointId) {
@@ -3320,12 +3344,14 @@ class ApotheosysProvider {
     const bridgeIds = bridgeIdsFor(kind);
     const mcpPath = (f) => path.join(this.context.extensionPath, 'mcp', f);
     const rt = nodeRuntime();
+    // o agy derruba chamadas MCP em 3 min: as pontes respondem antes disso e seguem em segundo plano
+    const leadEnv = (leadKind) => (leadKind === 'gemini' ? { APO_CALL_DEADLINE_S: String(AGY_CALL_DEADLINE_S) } : {});
     const toAcpList = (leadKind) => [
       ...[...bridgeIdsFor(leadKind).map((id) => [id, bridges[id]]), ...ownServers()].map(([name, b]) => ({
         name,
         command: rt.command,
         args: [mcpPath(b.file)],
-        env: Object.entries({ ...rt.env, ...b.env }).map(([k, value]) => ({ name: k, value: String(value) })),
+        env: Object.entries({ ...rt.env, ...b.env, ...leadEnv(leadKind) }).map(([k, value]) => ({ name: k, value: String(value) })),
       })),
       ...customMcps.map((s) => ({
         name: s.name,
@@ -3336,7 +3362,7 @@ class ApotheosysProvider {
     ];
     const toPlainList = (leadKind) =>
       [...bridgeIdsFor(leadKind).map((id) => [id, bridges[id]]), ...ownServers()]
-        .map(([name, b]) => ({ name, command: rt.command, args: [mcpPath(b.file)], env: { ...rt.env, ...b.env } }))
+        .map(([name, b]) => ({ name, command: rt.command, args: [mcpPath(b.file)], env: { ...rt.env, ...b.env, ...leadEnv(leadKind) } }))
         .concat(customMcps.map((s) => ({ name: s.name, command: s.command, args: Array.isArray(s.args) ? s.args.map(String) : [], env: s.env && typeof s.env === 'object' ? { ...s.env } : {} })));
     const acpServers = toAcpList(kind);
     const common = {
@@ -4477,6 +4503,7 @@ class ApotheosysProvider {
     text = String(text || '').trim();
     if (!text) return;
     this.writeBridgeContext(text);
+    if (!(opts && opts._fromOrchestrator)) this.noteRedoComplaint(text);
     this.clearIdleCompact();
     this.clearPostTurnCompact();
     if (this.compacting) {
@@ -4765,7 +4792,7 @@ class ApotheosysProvider {
             wasCancelled = true;
           } else if (vRes.ok) {
             this.verifyCycle = 0;
-          } else if (this.verifyCycle < automation.verifyMaxCycles) {
+          } else if ((this.amendLastRoute('a verificação falhou depois do turno'), this.verifyCycle < automation.verifyMaxCycles)) {
             this.verifyCycle++;
             const errSnippet =
               vRes.output.length > 3000

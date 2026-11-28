@@ -13,11 +13,22 @@ const DEFAULT_MODELS = {
   codex: { rapido: { effort: 'low' }, construcao: { effort: 'medium' }, critico: { effort: 'high' } },
   agy: { rapido: {}, construcao: {}, critico: {} },
 };
-const CRITICAL =
-  /(arquitetur|revis[aã]o final|revise o diff|revisar o diff|code review|\breview\b|trade.?off|impasse|vulnerabilidad|seguran[cç]a|estrat[eé]gi|decis[aã]o|decidir|design de sistema|n[aã]o consigo resolver|travad)/i;
-const BUILD =
-  /(implement|\bcri(e|ar|a)\b|adicion|corrij|corrig|consert|refator|debug|depur|\bbug|\bedit|alter|\bmud(e|ar|a)\b|escrev|\btestes?\b|\bfix|feature|migr|integr|instal|configur)/i;
-const FAST = /(\bbusc|procur|\bach(e|ar)\b|\bonde\b|\blist|resum|explic|o que (é|e|faz)|\bleia\b|\bler\b|\bmape|\bmostr|\bqual\b|\bquais\b|quantos|tradu)/i;
+// Intenção primeiro, palavra-chave depois: "explique a arquitetura" é leitura (não decisão crítica)
+// e "o teste falhou?" é pergunta (não construção). Só verbo de ação manda para construção.
+// revisar, auditar ou decidir: sempre crítica
+const REVIEW =
+  /(revis[aã]o final|\brevis(e|ar|ão|ao)\b|code review|\breview\b|\baudit|trade.?off|impasse|\bdecid(a|ir)\b|escolh(a|er) entre|qual (é )?(a |o )?melhor (caminho|abordagem|op[cç][aã]o|estrat[eé]gia)|n[aã]o consigo resolver|travad|ningu[eé]m (resolveu|conseguiu))/i;
+// tema pesado: crítica quando é para FAZER ou decidir; quando é só para explicar, é leitura
+const CRIT_TOPIC = /(arquitetur|vulnerab|seguran[cç]a|estrat[eé]gi|design de sistema|escalabilidad|concorr[eê]ncia|race condition|deadlock|vazamento de mem)/i;
+// verbo de ação: o usuário quer que algo mude
+const ACTION =
+  /(implement|\bcri(e|ar|a)\b|adicion|corrij|corrig|consert|refator|\bmud(e|ar|a)\b|\balter(e|ar|a)\b|escrev|\bfa[zç](a|er)?\b|\bfix|migr(e|ar|a)\b|integr(e|ar|a)\b|instal|configur|remov|apag(ue|ar|a)\b|atualiz|\bsub(a|ir)\b|publi(que|car)|gere\b|gerar|\brod(e|ar|a)\b|\bexecut|deploy|automatiz|otimiz|melhor(e|ar|a)\b)/i;
+// assunto de código sem verbo explícito ("os testes do módulo X", "bug no login")
+const BUILD = /(\bbug|\bdebug|depur|\bedit|\btestes?\b|feature|\bfix)/i;
+const QUESTION_START =
+  /^\s*(como|o que|qual|quais|onde|por ?qu[eê]|quando|quem|quanto|ser[aá] que|existe|tem como|d[aá] (pra|para)|me (explica|explique|mostra|diz|fala|conta)|explica|explique|entend)/i;
+const EXPLAIN = /(expli[cq]|entend|o que (é|e|faz|significa)|como (funciona|é|e|t[aá]|est[aá])|por ?qu[eê]|resum|\bme (mostra|diz|fala|conta)\b)/i;
+const FAST = /(\bbusc|procur|\bach(e|ar)\b|\bonde\b|\blist|resum|expli[cq]|o que (é|e|faz)|\bleia\b|\bler\b|\bmape|\bmostr|\bqual\b|\bquais\b|quantos|tradu)/i;
 const FORCE = /(?:^|\s)@(claude|codex|gpt|gemini|agy|antigravity)\b/i;
 const MAX_CONTEXT = 12000;
 const MAX_ENTRY = 3000;
@@ -29,10 +40,35 @@ const PREF_BONUS = [0.25, 0.1, 0];
 
 // previous: tier do turno anterior. Respostas curtas ("sim", "pode fazer", "continua")
 // não carregam sinal próprio e herdam a tier, para não trocar de IA no meio do trabalho.
+// "sim", "pode fazer", "continua", "faz tudo": a frase inteira é confirmação, sem pedido novo
+const AFFIRM_WORDS = new Set(
+  'sim s ok okay pode beleza blz bora manda ver vai continua continue segue siga isso perfeito show fechado certo faz faça faca fazer por favor pfv pf então entao ai aí agora tudo de boa pode-fazer'.split(' ')
+);
+function isAffirmation(t) {
+  const words = t.toLowerCase().split(/[^a-zà-ú0-9-]+/i).filter(Boolean);
+  return words.length > 0 && words.length <= 6 && words.every((w) => AFFIRM_WORDS.has(w));
+}
+
 function classify(text, previous) {
   const t = String(text || '');
-  if (CRITICAL.test(t)) return { tier: 'critico', reason: 'decisão difícil ou revisão' };
-  if (BUILD.test(t)) return { tier: 'construcao', reason: 'implementação ou mudança no código' };
+  if (t.trim().length <= SHORT_FOLLOWUP && isAffirmation(t)) {
+    return previous && previous !== 'rapido' ? { tier: previous, reason: 'continuação do pedido anterior' } : { tier: 'rapido', reason: 'conversa curta' };
+  }
+  // "e o CORS?" no meio de uma construção é continuação; só o "?" no fim não basta para virar leitura
+  const shortFollow = !!previous && previous !== 'rapido' && t.trim().length <= SHORT_FOLLOWUP;
+  const question = QUESTION_START.test(t) || (/\?\s*$/.test(t.trim()) && !shortFollow);
+  const explain = EXPLAIN.test(t);
+  const action = ACTION.test(t);
+  if (REVIEW.test(t)) return { tier: 'critico', reason: 'revisão ou decisão difícil' };
+  if (CRIT_TOPIC.test(t)) {
+    if (action) return { tier: 'critico', reason: 'mudança em arquitetura ou segurança' };
+    if (explain) return { tier: 'rapido', reason: 'explicação (leitura, sem mudança)' };
+    if (question) return { tier: 'critico', reason: 'pergunta de arquitetura ou segurança' };
+    return { tier: 'critico', reason: 'tema de arquitetura ou segurança' };
+  }
+  if (action) return { tier: 'construcao', reason: 'implementação ou mudança no código' };
+  if (question || explain) return { tier: 'rapido', reason: 'pergunta, leitura ou explicação' };
+  if (BUILD.test(t)) return { tier: 'construcao', reason: 'trabalho no código' };
   if (FAST.test(t)) return { tier: 'rapido', reason: 'busca, leitura ou resumo' };
   if (previous && previous !== 'rapido' && t.trim().length <= SHORT_FOLLOWUP) return { tier: previous, reason: 'continuação do pedido anterior' };
   if (t.length > 600) return { tier: 'construcao', reason: 'pedido longo' };
@@ -232,7 +268,13 @@ class UnifiedEngine {
   // configurado (opts.weights, ex.: { agy: 1.5 } para gastar mais Gemini). A crítica segue a preferência fixa.
   balanced(tier, avail) {
     const pref = PREFERENCE[tier];
-    if (tier === 'critico' || this.opts.balance === false) return pref;
+    const statusOf = (id) => (this.opts.statusOf ? this.opts.statusOf(id) : null);
+    if (tier === 'critico') {
+      // qualidade primeiro, mas a IA quase sem cota (85%+ usada) vai para o fim: ela pararia no meio
+      const low = (id) => headroom(statusOf(id)) < 0.15;
+      return [...pref.filter((id) => !low(id)), ...pref.filter(low)];
+    }
+    if (this.opts.balance === false) return pref;
     const weights = this.opts.weights || {};
     const score = (id) => {
       const w = Number(weights[id]);

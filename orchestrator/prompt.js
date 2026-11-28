@@ -72,11 +72,23 @@ function repoMapSection(repoMap) {
 function routingSection(routing, hasHelpers) {
   if (routing === false || !hasHelpers) return '';
   return (
-    '\n## Roteamento inteligente de modelos\n' +
-    'Escolha a camada certa para cada tarefa:\n' +
-    '- Camada rápida (Haiku, Flash ou mini): busca, mapeamento, leitura extensa e resumo.\n' +
-    '- Camada de construção (Sonnet, Pro ou Codex): edição multiarquivo, implementação, refatoração e debug.\n' +
-    '- Camada crítica (Opus ou modelo de topo): decisões de arquitetura, impasses complexos e revisão final de diff.\n'
+    '\n## Como orquestrar (pedidos que não são pequenos)\n' +
+    '1. **Estudar, por cima.** Antes de delegar, entenda o terreno: o mapa do projeto, uma busca pelos nomes que o pedido cita e a leitura dos 2 a 5 trechos centrais. ' +
+    'O objetivo é saber ONDE mexer e O QUE está em jogo, não resolver. Se o terreno for grande ou desconhecido, delegue esse estudo a um agente barato (camada rápida) e espere o mapa dele.\n' +
+    '2. **Planejar.** Quebre em partes com dono. Para cada agente defina: IA e modelo (com o porquê em poucas palavras), objetivo, arquivos e trechos de partida, critério de pronto e o que ele NÃO deve tocar. ' +
+    'Mostre o plano ao usuário numa lista curta: `1. <parte> · <IA/modelo> · <objetivo>`.\n' +
+    '3. **Delegar.** Mande o pacote de cada agente (ver "Pacote de contexto"); partes independentes vão todas na mesma mensagem, em paralelo. ' +
+    'O pacote é o ponto de partida: o agente ESTENDE o contexto sozinho, lendo e investigando o que mais precisar.\n' +
+    '4. **Integrar.** Junte os resultados, resolva conflitos, rode a verificação e, em mudança importante, peça revisão a outra IA só do diff. Responda ao usuário com o resultado, não com o relato de cada agente.\n' +
+    '\n## Escolha da IA e do modelo de cada agente\n' +
+    'Comece cada agente no degrau mais barato que dá conta da parte dele:\n' +
+    '- **Camada rápida** (Gemini com peso "leve", Claude haiku, GPT com effort low): estudar o terreno, buscar, mapear, ler muito conteúdo, resumir logs e docs.\n' +
+    '- **Camada de construção** (Claude sonnet, GPT com effort medium, Gemini normal): implementar, refatorar, depurar, escrever testes. Interface, visual e design: Gemini.\n' +
+    '- **Camada crítica** (Claude opus, GPT com effort high): arquitetura, impasse que já falhou uma vez, segurança, revisão final de diff.\n' +
+    '\n## Escalonamento\n' +
+    '- Os agentes escalam sozinhos: quem perceber que a parte passou do alcance responde ESCALAR e a ponte repete no degrau seguinte (haiku → sonnet → opus; Gemini leve → normal → esforço alto; GPT effort → maior), levando o que ele já descobriu. O resultado avisa "[escalei de X para Y]".\n' +
+    '- Agentes do Claude podem criar os próprios subagentes (ferramenta Task) para frentes grandes e independentes dentro da parte deles.\n' +
+    '- Se um agente voltar com resultado fraco ou travado e já estiver no topo da IA dele, passe a parte para o modelo crítico de outra IA com o que já foi descoberto, em vez de repetir no mesmo.\n'
   );
 }
 
@@ -193,7 +205,7 @@ function unifiedSection(self) {
     `O usuário fala com "Apotheosys", um time de IAs que responde como uma só. Um roteador escolheu você (${MEMBER_NAME[self] || 'uma das IAs'}) para liderar este turno, e outra IA pode continuar depois.\n` +
     '- Responda como Apotheosys. Só diga qual IA você é se o usuário perguntar.\n' +
     '- Um bloco [Contexto compartilhado] traz o que as outras IAs fizeram: trate como parte da conversa e continue dali, sem repetir.\n' +
-    '- O roteador já escolheu você como a melhor IA para este pedido: faça você mesmo o que couber em você. Delegue só quando houver frentes realmente independentes ou outra IA for claramente melhor no trecho (ex.: Gemini para ler muito conteúdo ou design); cada delegação relê tudo do zero e custa cota.\n' +
+    '- O roteador escolheu você para ORQUESTRAR este turno, não para fazer tudo sozinho. Siga "Como orquestrar": entenda o pedido, monte o plano e distribua cada parte para a IA e o modelo certos. Faça você mesmo só o que é pequeno (conversa, pergunta, ajuste pontual num arquivo que já está na conversa).\n' +
     '- Decisões e fatos duráveis vão para memory_save, para as outras IAs também saberem.\n'
   );
 }
@@ -234,7 +246,9 @@ function orchestratorPrompt({ cwd, lead: rawLead, member, helpers: rawHelpers = 
   const geminiCanEdit = !!(access && ['edits', 'auto', 'full'].includes(access.level));
   const routes = [];
   if (lead === 'claude') {
-    routes.push('- Agente Claude: ferramenta Task, usando os agentes de .claude/agents quando a descrição bater.');
+    routes.push(
+      '- Agente Claude: ferramenta Task, usando os agentes de .claude/agents quando a descrição bater. Escolha o modelo de cada um pelo parâmetro model (haiku para estudar e ler, sonnet para implementar, opus para o difícil); peça no pacote que ele responda ESCALAR se a parte passar do alcance, e aí relance no modelo seguinte com o que ele já descobriu.'
+    );
   } else if (helpers.claude) {
     routes.push(
       `- Agente Claude: ferramenta ask_claude (servidor "claude"), com cwd = ${cwdJson}. Forte em implementar, refatorar e depurar código. Use mode "edit" quando ele precisar alterar arquivos, model "haiku" para tarefa mecânica, "sonnet" no geral e "opus" para o que é difícil. Pode passar agent = nome de um agente de .claude/agents.`
@@ -258,6 +272,10 @@ function orchestratorPrompt({ cwd, lead: rawLead, member, helpers: rawHelpers = 
   if (routes.some((r) => /ask_(claude|gemini|gpt)/.test(r)))
     routes.push(
       '- As ferramentas ask_* já levam a conversa recente com o usuário (com_contexto, padrão true, e só o que a IA consultada ainda não viu): não recopie o histórico no prompt; mande o objetivo, os arquivos e o critério de pronto. Quando a tarefa for isolada (um subagente, uma pergunta sem relação com a conversa), passe com_contexto: false.'
+    );
+  if (lead === 'gemini' && routes.some((r) => /ask_(claude|gpt)/.test(r)))
+    routes.push(
+      '- Uma ask_* que passa de 2,5 min responde "TAREFA EM SEGUNDO PLANO" com um código: o agente continua trabalhando. Não trate como falha nem refaça em outro agente; siga com o que não depende dela e busque o resultado com ask_status (tarefa: o código), repetindo enquanto disser que ainda roda.'
     );
 
   const hasHelpers = routes.length > 0;

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, writeFileSync, unlinkSync, readFileSync } from "
 import { join } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { randomUUID } from "node:crypto";
-import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, proc, text, conversationContext, CONTEXT_PARAM } from "./lib/server.mjs";
+import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, proc, text, conversationContext, CONTEXT_PARAM, ESCALATE_TAIL, ESCALATE_PARAM, escalationRequest, escalatedPrompt, prefixed } from "./lib/server.mjs";
 
 const AGY =
   process.env.AGY_PATH ||
@@ -94,6 +94,7 @@ function parseJsonResult(raw) {
 const TOOLS = [
   {
     name: "ask_gemini",
+    background: true,
     description:
       "Envia um pedido ao Gemini (Antigravity CLI, conta Google AI Ultra do usuario) e devolve a resposta em texto. " +
       "Bom para propostas de design, layout, UI, paleta, componentes, segunda opiniao e leitura de muito conteudo. " +
@@ -117,6 +118,7 @@ const TOOLS = [
           description: "Por padrao chamadas seguidas continuam a mesma conversa do Gemini (ele lembra o que ja leu e gasta menos). Use true para um assunto sem relacao com o anterior.",
         },
         ...CONTEXT_PARAM,
+        ...ESCALATE_PARAM,
         timeout_seconds: { type: "number", description: `Limite de tempo (maximo 3600). Padrao: ${DEFAULT_TIMEOUT_S}.` },
       },
       required: ["prompt"],
@@ -201,6 +203,9 @@ async function askGemini(a, ctx) {
     }
   }
   if (effort && !["low", "medium", "high", "xhigh", "max"].includes(effort)) return text(`Esforço inválido: ${effort}.`, true);
+  // degrau atual na escada de escalonamento: leve (flash) -> normal -> esforço alto
+  const rung = lightNote ? "leve" : ["high", "xhigh", "max"].includes(effort || "") ? "alto" : "normal";
+  const nextUp = a.escalar === false ? null : rung === "leve" ? { peso: "normal", label: "o modelo normal" } : rung === "normal" ? { peso: "normal", effort: "high", label: "esforço alto" } : null;
   const timeout = clampTimeout(a.timeout_seconds, DEFAULT_TIMEOUT_S);
   const access = accessLevel();
   const allowed = ALLOWED_MODES[access] || ["plan"];
@@ -227,7 +232,7 @@ async function askGemini(a, ctx) {
     // montado a cada tentativa: numa conversa nova (ou que não reabriu) o contexto vai inteiro
     const bodyFor = (conversation) => {
       const context = conversationContext(convKey, { fresh: !conversation, enabled: a.com_contexto !== false });
-      let body = guard + context + a.prompt + (downgraded ? "\n\n[O usuario nao liberou edicao agora: so leia e proponha.]" : "");
+      let body = guard + context + a.prompt + (downgraded ? "\n\n[O usuario nao liberou edicao agora: so leia e proponha.]" : "") + (nextUp ? ESCALATE_TAIL : "");
       if (body.length > MAX_ARG || (viaCmd && /[\r\n]/.test(body))) {
         const dir = join(tmpdir(), "apotheosys");
         mkdirSync(dir, { recursive: true });
@@ -289,6 +294,16 @@ async function askGemini(a, ctx) {
       return text(`${modeNote}O Gemini NAO alterou arquivos: ${why}.${fix}${out ? `\n\nResposta dele:\n${out}` : ""}\n${errTail}`.trim(), true);
     }
     if (r.code === 0 && out && (!json || !json.status || json.status === "SUCCESS")) {
+      const esc = a.escalar !== false ? escalationRequest(out) : null;
+      if (esc !== null) {
+        if (!nextUp) return text(`[O Gemini (${model || "padrão"}, esforço ${effort || "padrão"}) pediu um modelo maior, mas este já é o degrau mais alto. O que ele disse:]\n\n${esc}`);
+        ctx.progress(`Gemini pediu escalonamento: subindo para ${nextUp.label}`);
+        const up = await askGemini(
+          { ...a, model: undefined, peso: nextUp.peso, effort: nextUp.effort || a.effort, nova_conversa: true, prompt: escalatedPrompt(a.prompt, `o Gemini ${model || ""} (${rung})`.replace("  ", " "), esc) },
+          ctx
+        );
+        return prefixed(up, `[escalei o Gemini de ${rung} para ${nextUp.label}: ${esc.split(/\r?\n/)[0].slice(0, 200)}]\n\n`);
+      }
       const prefix = downgraded ? `[Rodei em modo plan: o usuário não liberou "${rawMode}".]\n\n` : "";
       const cont = resumed ? "[continuei a conversa anterior com o Gemini; use nova_conversa: true para um assunto novo]\n\n" : "";
       return text(prefix + lightNote + cont + modeNote + out);

@@ -221,15 +221,39 @@
     const show = !stick && empty.hidden && msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight > 160;
     if (jumpBtn.hidden === show) jumpBtn.hidden = !show;
   }
+  // O evento de rolagem chega depois do quadro em que rolamos: se a resposta cresceu nesse meio
+  // tempo, a distância até o fim parece grande e "parecia que o usuário subiu". Só solta o fim
+  // quando a posição de fato SOBE (roda do mouse, arrastar, teclado); conteúdo crescendo embaixo não conta.
+  let lastTop = 0;
   msgs.addEventListener('scroll', () => {
-    stick = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 60;
+    const dist = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight;
+    if (dist < 60) stick = true;
+    else if (msgs.scrollTop < lastTop - 4) stick = false;
+    lastTop = msgs.scrollTop;
     syncJump();
   });
   function scroll(force) {
     if (force) stick = true;
-    if (stick) msgs.scrollTop = msgs.scrollHeight;
+    if (stick) {
+      msgs.scrollTop = msgs.scrollHeight;
+      lastTop = msgs.scrollTop;
+    }
     syncJump();
   }
+  // tudo que muda a altura sem passar pelo render do texto (imagem carregando, cartão de ferramenta
+  // abrindo, árvore de agentes crescendo, fonte de código): se está no fim, continua no fim
+  let followQueued = false;
+  const follow = () => {
+    if (!stick || followQueued) return;
+    followQueued = true;
+    requestAnimationFrame(() => {
+      followQueued = false;
+      if (stick) scroll();
+    });
+  };
+  if (typeof MutationObserver === 'function') new MutationObserver(follow).observe(msgs, { childList: true, subtree: true, characterData: true });
+  if (typeof ResizeObserver === 'function') new ResizeObserver(follow).observe(msgs);
+  msgs.addEventListener('load', follow, true);
 
   const dirty = new Set();
   function queueRender(block) {
