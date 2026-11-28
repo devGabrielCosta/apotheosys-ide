@@ -1,6 +1,6 @@
 # Changelog
 
-## Próxima versão
+## 2.6.0
 
 **Navegador para consoles (AWS, Google Play...)**
 - `browser_upload`: a IA anexa arquivos em campos de upload, inclusive os escondidos atrás de um botão ou de uma área de arrastar (o .aab no Play Console, um .zip na AWS).
