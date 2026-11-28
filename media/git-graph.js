@@ -95,9 +95,13 @@
     if (diff < 60) return 'agora';
     if (diff < 3600) return `${Math.floor(diff / 60)} min`;
     if (diff < 86400) return `${Math.floor(diff / 3600)} h`;
-    if (diff < 86400 * 30) return `${Math.floor(diff / 86400)} d`;
-    if (diff < 86400 * 365) return `${Math.floor(diff / (86400 * 30))} m`;
-    return `${Math.floor(diff / (86400 * 365))} a`;
+    const days = Math.floor(diff / 86400);
+    if (days < 30) return days === 1 ? 'ontem' : `${days} dias`;
+    // "5 m" confundia minuto com mês
+    const months = Math.floor(diff / (86400 * 30));
+    if (diff < 86400 * 365) return months === 1 ? '1 mês' : `${months} meses`;
+    const years = Math.floor(diff / (86400 * 365));
+    return years === 1 ? '1 ano' : `${years} anos`;
   }
 
   function fullDate(ts) {
@@ -685,7 +689,18 @@
   el.btnBranch.addEventListener('click', () => vscode.postMessage({ type: 'createBranch' }));
   el.btnStash.addEventListener('click', () => vscode.postMessage({ type: 'stashCreate' }));
   el.btnRefresh.addEventListener('click', () => vscode.postMessage({ type: 'refresh' }));
-  el.loadMore.addEventListener('click', () => vscode.postMessage({ type: 'loadMore' }));
+  // carrega mais sozinho ao chegar perto do fim da lista (o botão continua para quem preferir)
+  let loadingMore = false;
+  const requestMore = () => {
+    if (loadingMore || el.loadMoreWrap.hidden) return;
+    loadingMore = true;
+    el.loadMore.disabled = true;
+    vscode.postMessage({ type: 'loadMore' });
+  };
+  el.loadMore.addEventListener('click', requestMore);
+  el.rows.addEventListener('scroll', () => {
+    if (el.rows.scrollHeight - el.rows.scrollTop - el.rows.clientHeight < 240) requestMore();
+  });
 
   el.compareClear.addEventListener('click', () => {
     state.compareFrom = null;
@@ -917,6 +932,8 @@
         state.repos = m.repos || [];
         state.filters = m.filters || state.filters;
         state.data = m.data;
+        loadingMore = false;
+        el.loadMore.disabled = false;
         renderToolbarMeta();
         renderRows();
         if (state.selectedHash && state.data && !(state.data.commits || []).some((c) => c.hash === state.selectedHash)) {
@@ -968,6 +985,11 @@
         return;
 
       case 'toast':
+        // um erro ao carregar mais não pode deixar o botão travado
+        if (!m.ok) {
+          loadingMore = false;
+          el.loadMore.disabled = false;
+        }
         showToast(m.message, m.ok);
         return;
     }

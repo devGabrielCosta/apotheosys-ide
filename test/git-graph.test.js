@@ -158,3 +158,10 @@ test('discoverRepos acha repositorios aninhados e repoForFile escolhe o mais int
     fs.rmSync(outer, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test('git graph: elementos com hidden ficam escondidos mesmo com display definido pela classe', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const css = fs.readFileSync(path.join(__dirname, '..', 'media', 'git-graph.css'), 'utf8');
+  assert.match(css, /\.gg-page \[hidden\]\s*\{\s*display:\s*none\s*!important;?\s*\}/);
+});

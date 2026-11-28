@@ -15,6 +15,7 @@
 **Correções**
 - Com o Gemini orquestrando, uma tarefa passada ao Claude ou ao GPT morria aos 3 minutos: o agy encerra qualquer chamada de ferramenta nesse prazo, e isso não é configurável. Agora, perto desse limite, a chamada responde com o código da tarefa enquanto o agente segue trabalhando, e o orquestrador busca o resultado com `ask_status` (dá para cancelar por ali também).
 - Navegador integrado da IDE: as abas abertas pelos agentes usavam uma sessão só em memória, e um login feito nelas (Google, AWS, Play Console) sumia ao fechar a IDE. Agora usam a mesma sessão persistente das suas abas: logou uma vez, vale para todas as sessões. Com o filtro de rede de agentes ligado, elas continuam isoladas.
+- Git Graph: a barra de comparação, o painel de detalhes vazio, o aviso de lista vazia e os contadores de Pull/Push apareciam mesmo escondidos e espremiam a lista de commits. Agora a lista ocupa a tela, as datas dizem "5 meses" em vez de "5 m" e os commits seguintes carregam sozinhos ao chegar no fim.
 - A rolagem automática do chat soltava do fim quando a resposta crescia rápido, e a mensagem mais recente ficava fora da tela. Agora ela só solta quando você rola para cima, e acompanha também imagens e cartões que crescem depois.
 
 ## 2.6.1
