@@ -338,6 +338,19 @@ body.hub-page {
 .ag.st-failed .ag-dot {
   background: var(--bad);
 }
+.ag-row b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* modelo do agente: destacado ao lado do nome */
+.ag-model {
+  color: var(--fg);
+  border-color: color-mix(in srgb, var(--apo-cyan, #4fc1ff) 55%, var(--border));
+  background: color-mix(in srgb, var(--apo-cyan, #4fc1ff) 12%, transparent);
+  white-space: nowrap;
+}
 .ag-st {
   margin-left: auto;
   color: var(--muted);

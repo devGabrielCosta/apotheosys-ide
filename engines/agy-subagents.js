@@ -41,12 +41,20 @@ function freshState() {
   };
 }
 
-// "gemini-4-hydrogen-tiered-high" -> "gemini 4 hydrogen (high)": legível no painel de agentes
+// id do modelo no transcript -> o nome que o próprio agy mostra em "agy models":
+// "gemini-4-hydrogen-tiered-high" -> "Gemini 4 Hydrogen (High)",
+// "gemini-pro-orchestrator-neon" -> "Orchestrator (Neon)", "gemini-pro-orchestrator" -> "Orchestrator (Carbon)"
+const cap = (w) => (w === 'xhigh' ? 'XHigh' : /^gpt$/i.test(w) ? 'GPT' : w.charAt(0).toUpperCase() + w.slice(1));
 function modelLabel(id) {
-  const s = String(id || '').trim();
+  const s = String(id || '').trim().toLowerCase();
   if (!s) return '';
-  const m = /^(.*?)-(?:tiered-)?(low|medium|high|xhigh)$/i.exec(s);
-  return m ? `${m[1].replace(/-/g, ' ')} (${m[2].toLowerCase()})` : s.replace(/-/g, ' ');
+  const orch = /^gemini-pro-orchestrator(?:-([a-z]+))?$/.exec(s);
+  if (orch) return `Orchestrator (${cap(orch[1] || 'carbon')})`;
+  const m = /^(.*?)-(?:tiered-)?(low|medium|high|xhigh)$/.exec(s);
+  const base = (m ? m[1] : s).replace(/-tiered$/, '');
+  // claude-opus-5-5 -> Claude Opus 5.5
+  const words = base.replace(/(\d+)-(\d+)(?=$|-)/g, '$1.$2').split('-').map(cap);
+  return m ? `${words.join(' ')} (${cap(m[2])})` : words.join(' ');
 }
 
 function applyEvent(state, o) {
@@ -330,4 +338,4 @@ class AgySubagentWatcher {
   }
 }
 
-module.exports = { AgySubagentWatcher, BRAIN };
+module.exports = { AgySubagentWatcher, BRAIN, modelLabel };

@@ -10,6 +10,7 @@ const { GeminiEngine } = require('./engines/gemini');
 const { orchestratorPrompt } = require('./orchestrator/prompt');
 const { PROVIDERS, run, fetchClaudeUsage, fetchGeminiUsage, groupGptModels, unifiedChoice } = require('./providers');
 const { UnifiedEngine } = require('./engines/unified');
+const { modelLabel } = require('./engines/agy-subagents');
 const { QUOTA_OF, ENGINE_NAME } = require('./engines/index');
 const { QUOTA_NAME, quotaOf, quotaStatus, isLimitError, pickFallback, untilText, windowsFor } = require('./limits');
 const { SessionStore } = require('./sessions');
@@ -1159,7 +1160,7 @@ class ApotheosysProvider {
       const meta = this.subMeta.get(entry.role);
       entry.task = (meta && meta.task) || (sub.type && sub.role ? sub.type : entry.task || '');
       // o modelo que de fato rodou (do transcript do agy); sem ele, o que o orquestrador pediu
-      entry.model = sub.model || (meta && meta.model) || entry.model || '';
+      entry.model = sub.model || (meta && meta.model ? `pediu ${meta.model}` : '') || entry.model || '';
       entry.steps = sub.steps || 0;
       entry.activity = sub.activity || '';
       if (sub.status !== 'running' && entry.status === 'running') entry.endedAt = sub.lastAt || Date.now();
@@ -1183,6 +1184,7 @@ class ApotheosysProvider {
         : { enabled: false };
       return {
         orchestrator: this.orchestratorName(),
+        orchestratorModel: this.turnModel || '',
         projectHub: hubSnap,
         active: all.filter((x) => x.status === 'running'),
         history: all.filter((x) => x.status !== 'running').slice(0, 30),
@@ -3616,6 +3618,9 @@ class ApotheosysProvider {
     }
     if (u.sessionUpdate === 'engine_selected') {
       this.turnEngine = u.engine;
+      // o modelo que está orquestrando este turno, para o painel de agentes
+      this.turnModel = [u.name, u.model && u.model !== 'auto' ? modelLabel(u.model) : '', u.effort ? `esforço ${u.effort}` : ''].filter(Boolean).join(' · ');
+      this.scheduleSideViews();
       if (u.tier) this.turnRoute = { tier: u.tier, engine: u.engine };
       if (u.failoverFrom) this.unifiedFailover = true;
       if (u.failoverFrom)

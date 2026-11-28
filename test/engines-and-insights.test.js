@@ -108,7 +108,15 @@ test('agy-subagents: leitura incremental por byteOffset e reset ao truncar arqui
     assert.equal(r1.activity, 'read_file: src/app.js');
     assert.equal(r1.finished, false);
     // o modelo que rodou de fato, legível no painel de agentes
-    assert.equal(r1.model, 'gemini 4 hydrogen (high)');
+    assert.equal(r1.model, 'Gemini 4 Hydrogen (High)');
+    // os nomes iguais aos de "agy models"
+    const { modelLabel } = require('../engines/agy-subagents');
+    assert.equal(modelLabel('gemini-pro-orchestrator-neon'), 'Orchestrator (Neon)');
+    assert.equal(modelLabel('gemini-pro-orchestrator'), 'Orchestrator (Carbon)');
+    assert.equal(modelLabel('gemini-4-carbon-medium'), 'Gemini 4 Carbon (Medium)');
+    assert.equal(modelLabel('gemini-4-neon-xhigh'), 'Gemini 4 Neon (XHigh)');
+    assert.equal(modelLabel('gemini-3.8-flash-low'), 'Gemini 3.8 Flash (Low)');
+    assert.equal(modelLabel('claude-opus-5-5-high'), 'Claude Opus 5.5 (High)');
 
     const offsetAfterFirst = watcher.cache.get(subId).offset;
     assert.equal(offsetAfterFirst, fs.statSync(logFile).size);

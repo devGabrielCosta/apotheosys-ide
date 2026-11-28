@@ -55,11 +55,12 @@
     const st = a.status || 'running';
     const started = Number(a.startedAt) || 0;
     const dur = !started ? '' : a.endedAt ? elapsed(Number(a.endedAt) - started) : elapsed(Date.now() - started);
-    let h = `<div class="ag st-${esc(st)}"><div class="ag-row"><span class="ag-dot"></span><b>${esc(a.role || 'agente')}</b><span class="ag-st">${esc(AG_ST[st] || st)}</span></div>`;
+    // o modelo fica à vista, ao lado do nome, e não perdido na linha de detalhes
+    const model = a.model ? `<span class="side-tag ag-model" title="Modelo deste agente">${esc(a.model)}</span>` : '';
+    let h = `<div class="ag st-${esc(st)}"><div class="ag-row"><span class="ag-dot"></span><b>${esc(a.role || 'agente')}</b>${model}<span class="ag-st">${esc(AG_ST[st] || st)}</span></div>`;
     if (a.task) h += `<div class="ag-task">${esc(a.task)}</div>`;
     const meta = [];
     if (a.engine) meta.push(a.engine);
-    if (a.model) meta.push(a.model);
     if (dur) meta.push(dur);
     const steps = Number(a.steps) || 0;
     if (steps) meta.push(steps + (steps === 1 ? ' passo' : ' passos'));
@@ -74,7 +75,8 @@
     const history = s.history || [];
     const defined = s.defined || [];
     const hub = s.projectHub || null;
-    let h = head('Agentes', s.orchestrator ? 'orquestrador: ' + s.orchestrator : '');
+    const orch = s.orchestrator ? 'orquestrador: ' + s.orchestrator + (s.orchestratorModel ? ' · agora: ' + s.orchestratorModel : '') : '';
+    let h = head('Agentes', orch);
     if (hub && hub.enabled) {
       const roleTxt = hub.role === 'client' ? 'conectado ao orquestrador em outra janela' : 'orquestrador único ativo nesta janela';
       const channels = hub.channels || [];

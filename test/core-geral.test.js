@@ -690,10 +690,13 @@ test('painel de agentes: invoke_subagent do Gemini não fica "rodando" para semp
   // a chamada termina na hora ("subagente criado"): o registro dela sai, o subagente real assume
   p.recordAgent({ ...call, status: 'completed' });
   assert.equal(p.agentLog.has('tc1'), false);
-  p.recordSubagents([{ id: 'conv-1', role: 'Icon Designer', type: 'image-generator', status: 'done', steps: 6, model: 'gemini 4 flash (low)' }]);
+  // antes do transcript dizer o modelo, mostra o que o orquestrador pediu
+  p.recordSubagents([{ id: 'conv-1', role: 'Icon Designer', type: 'image-generator', status: 'running', steps: 1 }]);
+  assert.equal(p.agentLog.get('sub:conv-1').model, 'pediu flash');
+  p.recordSubagents([{ id: 'conv-1', role: 'Icon Designer', type: 'image-generator', status: 'done', steps: 6, model: 'Gemini 4 Hydrogen (High)' }]);
   const sub = p.agentLog.get('sub:conv-1');
   assert.equal(sub.task, 'Gere a folha de ícones');
-  assert.equal(sub.model, 'gemini 4 flash (low)');
+  assert.equal(sub.model, 'Gemini 4 Hydrogen (High)');
   assert.deepEqual([...p.agentLog.values()].filter((x) => x.status === 'running'), []);
   // ask_gpt: o esforço pedido aparece como modelo
   p.recordAgent({ toolCallId: 'tc2', kind: 'gpt', status: 'in_progress', rawInput: { prompt: 'x', effort: 'high' } });

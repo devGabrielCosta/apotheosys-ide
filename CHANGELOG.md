@@ -15,7 +15,7 @@
 **Conversas e agentes**
 - **Começar do zero nesta aba:** botão novo na barra do chat (e em Conversas salvas) que guarda a conversa atual e zera o contexto sem abrir outra aba.
 - Conversas salvas mostra no topo a conversa aberta nesta aba.
-- O painel de agentes mostra o modelo de cada agente (o que o orquestrador pediu e, nos subagentes do Gemini, o que de fato rodou).
+- O painel de agentes mostra, ao lado do nome de cada agente, o modelo exato que está rodando, com o mesmo nome da lista do Antigravity (por exemplo "Gemini 4 Hydrogen (High)"). Enquanto o subagente não começa, aparece o que o orquestrador pediu ("pediu flash"). No topo do painel aparece também o modelo que está orquestrando o turno.
 
 **Correções**
 - Agentes criados pelo Gemini ficavam como "rodando" para sempre no painel, ao lado do mesmo agente já concluído no histórico.
