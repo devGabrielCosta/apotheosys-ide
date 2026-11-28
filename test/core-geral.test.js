@@ -604,3 +604,76 @@ test('configurações da aba Limites: faixas e padrões, e as do package.json ex
   for (const k of [...Object.keys(NUM_SETTINGS), ...BOOL_SETTINGS]) assert.ok(props[`apotheosys.${k}`], `falta apotheosys.${k} no package.json`);
   for (const [k, [, , def]] of Object.entries(NUM_SETTINGS)) assert.equal(props[`apotheosys.${k}`].default, def, k);
 });
+
+test('mandar mensagem com a vista do chat já descartada (fechando a IDE) não lança', () => {
+  const disposed = { get webview() { throw new Error('Webview is disposed'); } };
+  const ok = [];
+  const p = Object.create(ApotheosysProvider.prototype);
+  p.parent = null;
+  p.view = disposed;
+  p.activeDock = p;
+  p.editorPanel = { webview: { postMessage: (m) => { ok.push(m); return Promise.reject(new Error('disposed')); } } };
+  assert.deepEqual(p.chatWebviews().length, 1);
+  assert.doesNotThrow(() => p.postLocal({ type: 'status', state: 'ready' }));
+  assert.equal(ok.length, 1);
+  p.tabsPayload = () => ({ type: 'tabs' });
+  p.saveDockState = () => {};
+  assert.doesNotThrow(() => p.postTabs());
+});
+
+test('nenhum onDidDispose lê .webview do objeto que acabou de ser descartado', () => {
+  const files = fs.readdirSync(path.join(__dirname, '..')).filter((f) => f.endsWith('.js'));
+  const bad = [];
+  for (const f of files) {
+    const src = fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
+    const re = /(\w+)\.onDidDispose\(\(\) => \{([\s\S]*?)\n\s{4}\}\);/g;
+    let m;
+    while ((m = re.exec(src))) if (new RegExp(`\\b${m[1]}\\.webview\\b`).test(m[2])) bad.push(`${f}: ${m[1]}.onDidDispose`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test('IA sem cota: uma notificação por bloqueio, dizendo quando volta e com quem seguiu', () => {
+  const shown = [];
+  const orig = vscodeMock.window.showInformationMessage;
+  vscodeMock.window.showInformationMessage = async (msg) => {
+    shown.push(msg);
+    return undefined;
+  };
+  try {
+    const p = Object.create(ApotheosysProvider.prototype);
+    p.parent = null;
+    p.forcedLimits = {};
+    p.output = { appendLine() {} };
+    p.orchestratorChoices = () => [{ value: 'unified:auto' }, { value: 'claude:opus' }, { value: 'gemini:gemini-3-pro' }];
+    p.quota = (k) => ({ exhausted: !!(p.forcedLimits[k] && p.forcedLimits[k].until * 1000 > Date.now()) });
+    const until = Date.now() / 1000 + 2 * 3600;
+    p.forceExhausted('claude', 'deu erro de limite', until);
+    p.forceExhausted('claude', 'deu erro de limite', until);
+    assert.equal(shown.length, 1);
+    assert.match(shown[0], /^Claude sem cota, volta .+\. O Apotheosys seguiu com Gemini\.$/);
+  } finally {
+    vscodeMock.window.showInformationMessage = orig;
+  }
+});
+
+test('contexto das consultas: grava a conversa de quem pediu, com o pedido atual, e apaga ao fechar', () => {
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'apo-bctx-'));
+  try {
+    const p = Object.create(ApotheosysProvider.prototype);
+    p.storageDir = dir;
+    p.output = { appendLine() {} };
+    p.transcript = [{ role: 'user', text: 'do próprio chat' }];
+    const other = { transcript: [{ role: 'user', text: 'oi' }, { role: 'assistant', text: 'olá' }], session: { id: 'sess-outro' } };
+    p._activeRequester = other;
+    p.writeBridgeContext('pedido novo');
+    const data = JSON.parse(fs.readFileSync(p.bridgeContextFile(), 'utf8'));
+    assert.equal(data.id, 'sess-outro');
+    assert.deepEqual(data.entries.map((e) => e.text), ['oi', 'olá', 'pedido novo']);
+    assert.equal(data.entries[2].current, true);
+    p.removeBridgeContext();
+    assert.equal(fs.existsSync(p.bridgeContextFile()), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

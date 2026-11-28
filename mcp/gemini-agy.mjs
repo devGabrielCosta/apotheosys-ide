@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, writeFileSync, unlinkSync, readFileSync } from "
 import { join } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { randomUUID } from "node:crypto";
-import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, proc, text } from "./lib/server.mjs";
+import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, proc, text, conversationContext, CONTEXT_PARAM } from "./lib/server.mjs";
 
 const AGY =
   process.env.AGY_PATH ||
@@ -116,6 +116,7 @@ const TOOLS = [
           type: "boolean",
           description: "Por padrao chamadas seguidas continuam a mesma conversa do Gemini (ele lembra o que ja leu e gasta menos). Use true para um assunto sem relacao com o anterior.",
         },
+        ...CONTEXT_PARAM,
         timeout_seconds: { type: "number", description: `Limite de tempo (maximo 3600). Padrao: ${DEFAULT_TIMEOUT_S}.` },
       },
       required: ["prompt"],
@@ -216,23 +217,29 @@ async function askGemini(a, ctx) {
         "mas NAO conseguem gravar nem apagar arquivos (nem no projeto) e nao tem rede. Para alterar arquivos use as ferramentas de editar arquivo.\n\n"
       : "IMPORTANTE: NAO rode comandos de terminal/shell (sao bloqueados no modo headless e a sessao termina sem resposta). " +
         "Use apenas as ferramentas de ler, listar, buscar e editar arquivos.\n\n";
-  let body = guard + a.prompt + (downgraded ? "\n\n[O usuario nao liberou edicao agora: so leia e proponha.]" : "");
-  let spill = null;
+  const spills = [];
   let settingsFile = null;
   const viaCmd = proc.resolveCommand(AGY).viaCmd;
   try {
-    if (body.length > MAX_ARG || (viaCmd && /[\r\n]/.test(body))) {
-      const dir = join(tmpdir(), "apotheosys");
-      mkdirSync(dir, { recursive: true });
-      spill = join(dir, `pedido-${randomUUID()}.md`);
-      writeFileSync(spill, body, { mode: 0o600 });
-      body = `${guard}O pedido completo esta no arquivo ${spill}. Leia o arquivo inteiro e siga o que ele pede.`.replace(/\r?\n+/g, " ").trim();
-    }
     if (!skipping) settingsFile = writeSettingsFile(mode === "accept-edits" ? DENY_EDITS : DENY_READONLY, ALLOW_SANDBOXED);
     const convKey = conversationKey(cwd, mode, model);
     const prev = reusable(convKey, a.nova_conversa === true);
+    // montado a cada tentativa: numa conversa nova (ou que não reabriu) o contexto vai inteiro
+    const bodyFor = (conversation) => {
+      const context = conversationContext(convKey, { fresh: !conversation, enabled: a.com_contexto !== false });
+      let body = guard + context + a.prompt + (downgraded ? "\n\n[O usuario nao liberou edicao agora: so leia e proponha.]" : "");
+      if (body.length > MAX_ARG || (viaCmd && /[\r\n]/.test(body))) {
+        const dir = join(tmpdir(), "apotheosys");
+        mkdirSync(dir, { recursive: true });
+        const spill = join(dir, `pedido-${randomUUID()}.md`);
+        spills.push(spill);
+        writeFileSync(spill, body, { mode: 0o600 });
+        body = `${guard}O pedido completo esta no arquivo ${spill}. Leia o arquivo inteiro e siga o que ele pede.`.replace(/\r?\n+/g, " ").trim();
+      }
+      return body;
+    };
     const run = (conversation) =>
-      runChild(AGY, agyArgs({ mode, access, body, timeout, model, effort, addDirs: validAddDirs(), settingsFile, cwd, conversation }), {
+      runChild(AGY, agyArgs({ mode, access, body: bodyFor(conversation), timeout, model, effort, addDirs: validAddDirs(), settingsFile, cwd, conversation }), {
         cwd,
         timeoutMs: (timeout + 30) * 1000,
         ctx,
@@ -293,7 +300,7 @@ async function askGemini(a, ctx) {
     const hint = /auth|login|sign in|credential/i.test(all) ? "\n\nO agy parece nao estar logado. Peca ao usuario para conectar o Gemini no Apotheosys." : "";
     return text(`agy saiu com codigo ${r.code}.\n${modeNote}${out}\n${errTail}${hint}`.trim(), true);
   } finally {
-    [spill, settingsFile].forEach((f) => {
+    [...spills, settingsFile].forEach((f) => {
       if (!f) return;
       try {
         unlinkSync(f);

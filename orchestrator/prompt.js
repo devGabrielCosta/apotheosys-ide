@@ -152,7 +152,10 @@ function browserSection(browser) {
     '\n## Navegador (servidor "apotheosys-browser")\n' +
     'Controla um navegador real e visível ao usuário (as abas da própria IDE, ou o Chrome dele com os logins dele). Use quando ele escrever @browser ou pedir para abrir, testar ou ler um site, com as ferramentas `browser_*`.\n' +
     '- `browser_snapshot` devolve o texto e os elementos numerados [n]; rode de novo depois de cada ação que muda a página, antes de usar os números em `browser_click` e `browser_type`.\n' +
-    '- Nunca digite senhas inventadas: se pedir login, peça ao usuário para entrar na aba. No Chrome dele, confirme antes de comprar, pagar, enviar mensagens, publicar ou apagar.\n'
+    '- Dois jeitos de trabalhar em consoles (AWS, Google Play, Firebase...): fazer sozinho, ou guiar o usuário. Para guiar, use `browser_highlight` com um balão curto ("Clique em Criar bucket") e espere com `browser_handoff`; ao fazer sozinho, explique em uma linha cada passo.\n' +
+    '- Login, senha, código 2FA, chave secreta, captcha ou confirmação de pagamento: chame `browser_handoff` com o que ele precisa fazer (e `untilUrl`/`untilText` quando souber a próxima página). Nunca peça senha no chat, nunca digite credenciais e não leia de volta o que ele digitou.\n' +
+    '- Para enviar arquivo (o .aab/.apk no Play Console, um .zip na AWS), use `browser_upload` com o caminho do arquivo e o botão ou a área de upload; depois confira com `browser_snapshot` se a página aceitou.\n' +
+    '- No Chrome dele, confirme antes de comprar, pagar, enviar mensagens, publicar uma versão para usuários finais ou apagar recursos.\n'
   );
 }
 
@@ -252,6 +255,10 @@ function orchestratorPrompt({ cwd, lead: rawLead, member, helpers: rawHelpers = 
     routes.push('- Subagentes do próprio Antigravity (invoke_subagent), para pesquisa, leitura, análise e implementação ou edição isolada de tarefas multiarquivo.');
   if (lead !== 'gpt' && helpers.gpt)
     routes.push(`- GPT: ferramenta ask_gpt (servidor "gpt"), com cwd = ${cwdJson}. Forte em código, depuração e segunda opinião técnica. mode "plan" só lê; "edit" altera arquivos.`);
+  if (routes.some((r) => /ask_(claude|gemini|gpt)/.test(r)))
+    routes.push(
+      '- As ferramentas ask_* já levam a conversa recente com o usuário (com_contexto, padrão true, e só o que a IA consultada ainda não viu): não recopie o histórico no prompt; mande o objetivo, os arquivos e o critério de pronto. Quando a tarefa for isolada (um subagente, uma pergunta sem relação com a conversa), passe com_contexto: false.'
+    );
 
   const hasHelpers = routes.length > 0;
   const others = [

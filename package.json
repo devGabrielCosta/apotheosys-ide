@@ -400,6 +400,11 @@
           "default": true,
           "description": "Quando a IA do orquestrador (ou de um agente) bater o limite da assinatura, troca sozinho para outra IA com limite sobrando, passando um resumo da conversa."
         },
+        "apotheosys.limits.notify": {
+          "type": "boolean",
+          "default": true,
+          "description": "Mostra uma notificação quando uma IA fica sem cota: quando ela volta e com qual IA o Apotheosys seguiu."
+        },
         "apotheosys.limits.threshold": {
           "type": "number",
           "default": 0.95,
@@ -678,6 +683,14 @@
             "description": "Regras em texto livre, validadas por IA, para o projeto ou para todos.\n[Abrir regras](command:apotheosys.rules)",
             "media": {
               "markdown": "media/walkthrough/rules.md"
+            }
+          },
+          {
+            "id": "browser",
+            "title": "Deixe a IA usar o navegador",
+            "description": "Ela abre sites, testa a sua interface e te guia em consoles como AWS e Google Play: faz sozinha ou destaca onde clicar. Senhas e códigos ficam com você.\nNo chat, comece o pedido com @browser.",
+            "media": {
+              "markdown": "media/walkthrough/browser.md"
             }
           },
           {

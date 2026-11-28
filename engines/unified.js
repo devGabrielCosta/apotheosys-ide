@@ -128,8 +128,15 @@ class UnifiedEngine {
     this.kind = 'unified';
     this.members = {};
     this.resumeMap = decodeResume(this.opts.resume);
-    this.transcript = [];
+    // opts.history: a conversa salva (ao reabrir). Sem ela, uma IA cuja sessão sumiu (resumeFailed)
+    // recomeçaria sem nada do que foi dito. As IAs que retomam a própria sessão já conhecem esse
+    // trecho, então contam como em dia; as que nunca participaram recebem tudo no primeiro turno.
+    this.transcript = (Array.isArray(this.opts.history) ? this.opts.history : [])
+      .filter((e) => e && typeof e.text === 'string' && e.text.trim())
+      .slice(-60)
+      .map((e) => ({ role: e.role === 'user' ? 'user' : 'assistant', text: e.text, engine: e.engine && MEMBER_IDS.includes(e.engine) ? e.engine : undefined }));
     this.seen = {};
+    Object.keys(this.resumeMap).forEach((id) => (this.seen[id] = this.transcript.length));
     this.cooldown = {};
     this.turn = null;
     this.exited = false;

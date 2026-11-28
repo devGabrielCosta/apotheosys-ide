@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import { serve, text, accessLevel, readNativeBridgeFile } from "./lib/server.mjs";
 import { Cdp, wsConnect, findChrome, userDataDir, readActivePort, KEYS, snapshotScript, locateScript } from "./lib/cdp.mjs";
 
@@ -87,6 +87,39 @@ const TOOLS = [
     name: "browser_wait",
     description: "Espera um texto ou seletor aparecer na página (ou só espera alguns segundos).",
     inputSchema: { type: "object", properties: { text: { type: "string" }, selector: { type: "string" }, seconds: { type: "number", description: "Tempo máximo (padrão 10)." }, tabId: { type: "string" } } },
+  },
+  {
+    name: "browser_upload",
+    description:
+      "Anexa arquivo(s) do computador num campo de upload da página (ex.: o .apk/.aab no Play Console, um .zip na AWS). Aponte o campo ou o botão de enviar por ref, seletor ou texto; serve também para campo escondido atrás de botão ou área de arrastar. Sem alvo, usa o único campo de arquivo da página.",
+    inputSchema: {
+      type: "object",
+      properties: { ...target.properties, files: { type: "array", items: { type: "string" }, description: "Caminhos dos arquivos (absolutos ou relativos à pasta do projeto)." } },
+      required: ["files"],
+    },
+  },
+  {
+    name: "browser_highlight",
+    description:
+      "Mostra ao usuário onde mexer: destaca o elemento com uma borda e um balão de texto (ex.: \"Cole aqui a Access Key\"), sem clicar. Use quando for guiar o usuário em vez de fazer sozinho. clear: true remove o destaque.",
+    inputSchema: { type: "object", properties: { ...target.properties, message: { type: "string", description: "Texto do balão." }, clear: { type: "boolean" } } },
+  },
+  {
+    name: "browser_handoff",
+    description:
+      "Passa a vez ao usuário e espera: traz a aba para frente, mostra uma faixa no topo da página com o que ele precisa fazer (digitar senha, código 2FA, credenciais, aprovar um pagamento, resolver captcha) e um botão \"Pronto, pode continuar\". Volta quando ele clicar no botão, quando o texto/seletor/URL esperado aparecer ou no tempo limite. Use SEMPRE para senhas, chaves secretas e 2FA: nunca peça a senha no chat nem digite credenciais.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        message: { type: "string", description: "O que o usuário deve fazer, em uma ou duas frases." },
+        untilText: { type: "string", description: "Continua sozinho quando este texto aparecer na página." },
+        untilSelector: { type: "string", description: "Continua sozinho quando este seletor existir." },
+        untilUrl: { type: "string", description: "Continua sozinho quando a URL contiver este trecho." },
+        minutes: { type: "number", description: "Tempo máximo de espera (padrão 10, máximo 30)." },
+        tabId: { type: "string" },
+      },
+      required: ["message"],
+    },
   },
   {
     name: "browser_eval",
@@ -320,12 +353,191 @@ async function pressKey(s, key) {
   await s.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...ev }, s.sid);
 }
 
+// ---------- upload, destaque e passagem de vez ao usuário ----------
+
+function resolveFiles(list) {
+  const files = (Array.isArray(list) ? list : [list]).filter((f) => typeof f === "string" && f.trim());
+  if (!files.length) throw new Error("Informe ao menos um arquivo em files.");
+  return files.map((f) => {
+    const full = resolvePath(process.cwd(), f.trim());
+    let st;
+    try {
+      st = statSync(full);
+    } catch {
+      throw new Error(`Arquivo não encontrado: ${full}`);
+    }
+    if (!st.isFile()) throw new Error(`Não é um arquivo: ${full}`);
+    return { path: full, size: st.size };
+  });
+}
+
+// acha o <input type=file> ligado ao elemento localizado (ele mesmo, um filho, o label, o form) ou o único da página
+const FILE_INPUT_SCRIPT = `(() => {
+  const isFile = (e) => e && e.tagName === 'INPUT' && String(e.type).toLowerCase() === 'file';
+  const all = [...document.querySelectorAll('input[type=file]')];
+  const el = window.__apoLast && window.__apoLast.isConnected ? window.__apoLast : null;
+  if (!el) return all.length === 1 ? all[0] : null;
+  if (isFile(el)) return el;
+  const inside = el.querySelector && el.querySelector('input[type=file]');
+  if (inside) return inside;
+  if (el.control && isFile(el.control)) return el.control;
+  for (let p = el.parentElement, i = 0; p && i < 4; p = p.parentElement, i++) {
+    const near = p.querySelectorAll('input[type=file]');
+    if (near.length === 1) return near[0];
+  }
+  return null;
+})()`;
+
+function onceEvent(cdp, method, sid, timeoutMs) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      cdp.off("event", fn);
+      resolve(null);
+    }, timeoutMs);
+    const fn = (msg) => {
+      if (msg.method !== method || (sid && msg.sessionId && msg.sessionId !== sid)) return;
+      clearTimeout(timer);
+      cdp.off("event", fn);
+      resolve(msg.params || {});
+    };
+    cdp.on("event", fn);
+  });
+}
+
+async function upload(s, a) {
+  const files = resolveFiles(a.files);
+  const paths = files.map((f) => f.path);
+  const hasTarget = a.ref != null || a.selector || a.text;
+  if (hasTarget) await locate(s, a);
+  else await evaluate(s, "window.__apoLast = null");
+  const r = await s.cdp.send("Runtime.evaluate", { expression: FILE_INPUT_SCRIPT, returnByValue: false }, s.sid);
+  const objectId = r && r.result && r.result.subtype !== "null" ? r.result.objectId : null;
+  let via = "campo de arquivo";
+  if (objectId) {
+    await s.cdp.send("DOM.setFileInputFiles", { files: paths, objectId }, s.sid);
+  } else {
+    if (!hasTarget) throw new Error("Não achei um campo de arquivo único na página. Aponte o botão ou a área de upload por ref, selector ou text.");
+    // botão que abre o seletor de arquivos do sistema: intercepta o diálogo e entrega os arquivos direto
+    await s.cdp.send("Page.setInterceptFileChooserDialog", { enabled: true }, s.sid);
+    try {
+      const opened = onceEvent(s.cdp, "Page.fileChooserOpened", s.sid, 8000);
+      const el = await locate(s, a);
+      await mouseClick(s, el.x, el.y);
+      const ev = await opened;
+      if (!ev || !ev.backendNodeId) throw new Error("Cliquei no alvo, mas nenhum seletor de arquivos abriu. Rode browser_snapshot e aponte o botão de enviar arquivo.");
+      await s.cdp.send("DOM.setFileInputFiles", { files: paths, backendNodeId: ev.backendNodeId }, s.sid);
+      via = "seletor de arquivos";
+    } finally {
+      await s.cdp.send("Page.setInterceptFileChooserDialog", { enabled: false }, s.sid).catch(() => {});
+    }
+  }
+  await sleep(500);
+  return { anexado: files.map((f) => `${f.path} (${Math.round(f.size / 1024)} KB)`), via, dica: "Confira com browser_snapshot se a página aceitou (barra de progresso, nome do arquivo)." };
+}
+
+const HL_STYLE = {
+  box: "position:fixed;border:3px solid #8b5cf6;border-radius:8px;box-shadow:0 0 0 4000px rgba(0,0,0,.18),0 0 14px 2px #8b5cf6;pointer-events:none;transition:all .12s",
+  tip: "position:fixed;max-width:340px;background:#8b5cf6;color:#fff;font:600 13px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;padding:9px 12px;border-radius:9px;box-shadow:0 6px 18px rgba(0,0,0,.3);pointer-events:none;white-space:pre-wrap",
+};
+
+function highlightScript(message, clear) {
+  return `(() => {
+  if (window.__apoHlStop) window.__apoHlStop();
+  if (${clear ? "true" : "false"}) return { ok: true };
+  const el = window.__apoLast;
+  if (!el || !el.isConnected) return { ok: false };
+  const root = document.createElement('div');
+  root.id = '__apo_hl';
+  root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483646';
+  const box = document.createElement('div');
+  box.style.cssText = ${JSON.stringify(HL_STYLE.box)};
+  root.append(box);
+  const msg = ${JSON.stringify(String(message || ""))};
+  let tip = null;
+  if (msg) { tip = document.createElement('div'); tip.textContent = msg; tip.style.cssText = ${JSON.stringify(HL_STYLE.tip)}; root.append(tip); }
+  document.documentElement.append(root);
+  const place = () => {
+    if (!el.isConnected) return window.__apoHlStop && window.__apoHlStop();
+    const r = el.getBoundingClientRect();
+    Object.assign(box.style, { left: r.left - 5 + 'px', top: r.top - 5 + 'px', width: r.width + 10 + 'px', height: r.height + 10 + 'px' });
+    if (!tip) return;
+    const below = r.bottom + 14 + tip.offsetHeight < innerHeight;
+    tip.style.left = Math.max(8, Math.min(r.left, innerWidth - tip.offsetWidth - 8)) + 'px';
+    tip.style.top = (below ? r.bottom + 14 : Math.max(8, r.top - tip.offsetHeight - 14)) + 'px';
+  };
+  place();
+  const iv = setInterval(place, 400);
+  addEventListener('scroll', place, true);
+  addEventListener('resize', place);
+  window.__apoHlStop = () => {
+    clearInterval(iv);
+    removeEventListener('scroll', place, true);
+    removeEventListener('resize', place);
+    root.remove();
+    window.__apoHlStop = null;
+  };
+  return { ok: true };
+})()`;
+}
+
+// faixa no topo da página; reaparece se a página navegar (login costuma redirecionar)
+function handoffScript(token, message, until) {
+  return `(() => {
+  const token = ${JSON.stringify(token)};
+  if (window.__apoHandoffDone === token) return { done: true };
+  let bar = document.getElementById('__apo_handoff');
+  if (!bar || bar.dataset.token !== token) {
+    if (bar) bar.remove();
+    bar = document.createElement('div');
+    bar.id = '__apo_handoff';
+    bar.dataset.token = token;
+    bar.style.cssText = 'position:fixed;left:50%;top:12px;transform:translateX(-50%);z-index:2147483647;display:flex;gap:12px;align-items:center;max-width:min(760px,94vw);background:#1f1530;color:#fff;border:2px solid #8b5cf6;border-radius:12px;padding:10px 12px 10px 16px;box-shadow:0 10px 30px rgba(0,0,0,.35);font:500 14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif';
+    const txt = document.createElement('div');
+    txt.innerHTML = '<b style="color:#c4b5fd">Sua vez</b> · ';
+    txt.append(document.createTextNode(${JSON.stringify(String(message || ""))}));
+    const btn = document.createElement('button');
+    btn.textContent = 'Pronto, pode continuar';
+    btn.style.cssText = 'flex:none;cursor:pointer;background:#8b5cf6;color:#fff;border:0;border-radius:8px;padding:8px 12px;font:600 13px system-ui,sans-serif';
+    btn.onclick = () => { window.__apoHandoffDone = token; bar.remove(); };
+    bar.append(txt, btn);
+    (document.body || document.documentElement).append(bar);
+  }
+  const u = ${JSON.stringify(until || {})};
+  const body = document.body ? document.body.innerText.toLowerCase() : '';
+  const met = (u.text && body.includes(String(u.text).toLowerCase())) || (u.selector && !!document.querySelector(u.selector)) || (u.url && location.href.includes(u.url));
+  return { done: false, met: !!met, url: location.href };
+})()`;
+}
+
+async function handoff(s, a, ctx) {
+  const minutes = Math.max(1, Math.min(30, Number(a.minutes) || 10));
+  const until = Date.now() + minutes * 60000;
+  const token = `h${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+  const cond = { text: a.untilText || null, selector: a.untilSelector || null, url: a.untilUrl || null };
+  await s.cdp.send("Target.activateTarget", { targetId: s.targetId }).catch(() => {});
+  if (ctx && ctx.progress) ctx.progress(`Esperando você no navegador: ${String(a.message).slice(0, 120)}`);
+  let last = null;
+  while (Date.now() < until) {
+    if (ctx && ctx.cancelled) return { continuou: false, motivo: "cancelado" };
+    const st = await evaluate(s, handoffScript(token, a.message, cond), 5000).catch(() => null);
+    if (st) last = st;
+    if (st && (st.done || st.met)) {
+      await evaluate(s, "(() => { const b = document.getElementById('__apo_handoff'); if (b) b.remove(); if (window.__apoHlStop) window.__apoHlStop(); })()").catch(() => {});
+      const info = await evaluate(s, "({ title: document.title, url: location.href })").catch(() => ({}));
+      return { continuou: true, motivo: st.done ? "o usuário clicou em Pronto" : "a condição esperada apareceu", ...info, lembrete: "Não leia nem repita senhas ou chaves que o usuário digitou." };
+    }
+    await sleep(700);
+  }
+  await evaluate(s, "(() => { const b = document.getElementById('__apo_handoff'); if (b) b.remove(); })()").catch(() => {});
+  return { continuou: false, motivo: `o usuário não respondeu em ${minutes} min`, url: last && last.url, dica: "Pergunte no chat se ele ainda quer seguir antes de tentar de novo." };
+}
+
 function clip(t) {
   const sText = String(t);
   return sText.length > MAX_TEXT ? sText.slice(0, MAX_TEXT) + "\n...[truncado]" : sText;
 }
 
-async function run(name, a) {
+async function run(name, a, ctx) {
   switch (name) {
     case "browser_status": {
       await connect();
@@ -453,6 +665,25 @@ async function run(name, a) {
       }
       return { encontrado: false };
     }
+    case "browser_upload": {
+      const s = await session(a.tabId);
+      return upload(s, a);
+    }
+    case "browser_highlight": {
+      const s = await session(a.tabId);
+      if (a.clear) {
+        await evaluate(s, highlightScript("", true));
+        return { destaque: "removido" };
+      }
+      const el = await locate(s, a);
+      const r = await evaluate(s, highlightScript(a.message, false));
+      if (!r || !r.ok) throw new Error("Não consegui destacar esse elemento.");
+      return { destacado: `${el.tag} "${el.label}"`, balao: a.message || null };
+    }
+    case "browser_handoff": {
+      const s = await session(a.tabId);
+      return handoff(s, a, ctx);
+    }
     case "browser_eval": {
       const s = await session(a.tabId);
       const v = await evaluate(s, String(a.expression || ""), 60000);
@@ -463,10 +694,10 @@ async function run(name, a) {
   }
 }
 
-async function call(name, args) {
+async function call(name, args, ctx) {
   if (accessLevel() === "plan" && !READ_ONLY.has(name)) return text(`Ação "${name}" bloqueada no modo somente planejamento (plan).`, true);
   try {
-    const out = await run(name, args || {});
+    const out = await run(name, args || {}, ctx);
     if (out && Array.isArray(out.content)) return out;
     return text(typeof out === "string" ? out : JSON.stringify(out, null, 2));
   } catch (e) {

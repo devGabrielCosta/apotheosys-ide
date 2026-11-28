@@ -73,6 +73,73 @@ test('handoff leva os arquivos alterados pela IA anterior', async () => {
   assert.match(u.contextFor('agy'), /arquivos alterados: src\/a\.js/);
 });
 
+test('ask_*: a IA consultada recebe a conversa, depois só o que ainda não viu; com_contexto false não leva nada', async () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'apo-ctx-'));
+  const file = path.join(dir, 'ctx.json');
+  const old = process.env.APO_CONTEXT_FILE;
+  process.env.APO_CONTEXT_FILE = file;
+  try {
+    const { conversationContext } = await import('../mcp/lib/server.mjs');
+    const write = (id, entries) => fs.writeFileSync(file, JSON.stringify({ id, entries }));
+    write('s1', [
+      { role: 'user', text: 'o bucket se chama fotos-prod' },
+      { role: 'assistant', text: 'ok, vou usar fotos-prod' },
+      { role: 'user', text: 'agora crie a policy', current: true },
+    ]);
+    const first = conversationContext('k', {});
+    assert.match(first, /fotos-prod/);
+    assert.match(first, /Usuário \(pedido atual\): agora crie a policy/);
+    // mesma conversa reaproveitada, nada novo: não repete
+    assert.equal(conversationContext('k', {}), '');
+    // turno seguinte: o pedido atual virou histórico e chegou uma resposta nova
+    write('s1', [
+      { role: 'user', text: 'o bucket se chama fotos-prod' },
+      { role: 'assistant', text: 'ok, vou usar fotos-prod' },
+      { role: 'user', text: 'agora crie a policy' },
+      { role: 'assistant', text: 'policy criada' },
+      { role: 'user', text: 'e o CORS?', current: true },
+    ]);
+    const delta = conversationContext('k', {});
+    assert.match(delta, /desde a sua última consulta/);
+    assert.match(delta, /policy criada/);
+    assert.doesNotMatch(delta, /fotos-prod/);
+    // conversa nova (ou sessão que não reabriu): tudo de novo
+    assert.match(conversationContext('k', { fresh: true }), /fotos-prod/);
+    // outro chat (id diferente) com a mesma chave: começa do zero
+    write('s2', [{ role: 'user', text: 'outro assunto' }]);
+    assert.match(conversationContext('k', {}), /outro assunto/);
+    assert.equal(conversationContext('k2', { enabled: false }), '');
+  } finally {
+    if (old === undefined) delete process.env.APO_CONTEXT_FILE;
+    else process.env.APO_CONTEXT_FILE = old;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('conversa reaberta: IA que perdeu a sessão recebe o histórico salvo, a que retomou não recebe de novo', () => {
+  const { encodeResume } = require('../engines/unified');
+  const history = [
+    { role: 'user', text: 'meu projeto usa a porta 4321' },
+    { role: 'assistant', text: 'anotado, porta 4321' },
+    { role: 'user', text: '' },
+  ];
+  const u = new UnifiedEngine({ available: ['claude', 'agy'], resume: encodeResume({ agy: 'sess-velha' }), history });
+  assert.equal(u.transcript.length, 2);
+  // agy retomou a própria sessão: nada a repetir
+  assert.equal(u.contextFor('agy'), null);
+  // a sessão do agy sumiu (resumeFailed): o contexto completo vem do histórico salvo
+  assert.match(u.contextFor('agy', null, true), /porta 4321/);
+  u.members.agy = { resumeFailed: true, sessionId: 'nova' };
+  assert.match(u.contextFor('agy'), /porta 4321/);
+  // claude nunca participou: recebe tudo
+  assert.match(u.contextFor('claude'), /Usuário: meu projeto usa a porta 4321/);
+  // o histórico passado não é alterado por fora
+  assert.equal(history.length, 3);
+});
+
 const { isLimitError } = require('../limits');
 
 test('regex de limite: pega limites reais e ignora falsos positivos', () => {

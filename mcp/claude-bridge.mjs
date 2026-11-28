@@ -1,4 +1,4 @@
-import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, text } from "./lib/server.mjs";
+import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, text, conversationContext, CONTEXT_PARAM } from "./lib/server.mjs";
 
 const CLAUDE = process.env.CLAUDE_PATH || "claude";
 const DEFAULT_TIMEOUT_S = clampTimeout(process.env.CLAUDE_TIMEOUT_S, 900);
@@ -53,6 +53,7 @@ const TOOLS = [
           type: "boolean",
           description: "Por padrão chamadas seguidas continuam a mesma sessão do Claude (ele lembra o que já leu e gasta menos). Use true para uma tarefa sem relação com a anterior.",
         },
+        ...CONTEXT_PARAM,
         timeout_seconds: { type: "number", description: `Limite de tempo (máximo 3600). Padrão: ${DEFAULT_TIMEOUT_S}.` },
       },
       required: ["prompt"],
@@ -87,7 +88,13 @@ async function askClaude(a, ctx) {
   const tail = "\n\nNo final, responda só neste formato curto: RESUMO (até 5 linhas) · ARQUIVOS alterados · PENDÊNCIAS.";
   const note = a.mode === "edit" && !editing ? "\n\n[O usuário não liberou edição agora: só leia e proponha.]" : "";
   ctx.progress(prev ? "Claude trabalhando (continuando a sessão)" : "Claude trabalhando");
-  const run = (resume) => runChild(CLAUDE, argsFor(resume), { cwd, input: a.prompt + note + tail, timeoutMs: timeout * 1000, ctx });
+  const run = (resume) =>
+    runChild(CLAUDE, argsFor(resume), {
+      cwd,
+      input: conversationContext(key, { fresh: !resume, enabled: a.com_contexto !== false }) + a.prompt + note + tail,
+      timeoutMs: timeout * 1000,
+      ctx,
+    });
   let r = await run(prev && prev.id);
   let resumed = !!prev;
   // sessão antiga sumiu ("No conversation found"): recomeça uma vez do zero em vez de falhar

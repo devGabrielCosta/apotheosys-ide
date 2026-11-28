@@ -13,6 +13,54 @@ export { proc };
 
 export const text = (t, isError) => ({ content: [{ type: "text", text: String(t) }], isError: !!isError });
 
+// ---------- contexto da conversa para as consultas entre IAs (ask_*) ----------
+// O chat grava em APO_CONTEXT_FILE a conversa recente com o usuário ({ id, entries: [{ role, text }] }).
+// Quem consulta é o orquestrador: a IA consultada recebe essa conversa, e numa conversa reaproveitada
+// só o que ela ainda não viu. Subagentes passam com_contexto: false e mandam só o que a tarefa precisa.
+const CTX_MAX = 12000;
+const CTX_ENTRY = 2000;
+const ctxSeen = new Map();
+
+const ctxKey = (e) => `${e.role}\u0000${e.text}`;
+
+export const CONTEXT_PARAM = {
+  com_contexto: {
+    type: "boolean",
+    description:
+      "Padrão true: junta a conversa recente do usuário com o orquestrador (só o que esta IA ainda não viu), para ela entender o pedido sem você repetir tudo. Subagentes e tarefas isoladas: passe false e descreva só o que a tarefa precisa (objetivo, arquivos, critério de pronto).",
+  },
+};
+
+export function conversationContext(convKey, { fresh, enabled } = {}) {
+  const file = process.env.APO_CONTEXT_FILE;
+  if (enabled === false || !file) return "";
+  let data;
+  try {
+    data = JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return "";
+  }
+  const entries = (Array.isArray(data && data.entries) ? data.entries : []).filter((e) => e && typeof e.text === "string" && e.text.trim());
+  const id = String((data && data.id) || "");
+  const prev = ctxSeen.get(convKey);
+  const seen = !fresh && prev && prev.id === id ? prev.keys : new Set();
+  const fresh_ = entries.filter((e) => !seen.has(ctxKey(e)));
+  ctxSeen.set(convKey, { id, keys: new Set([...seen, ...entries.map(ctxKey)]) });
+  if (!fresh_.length) return "";
+  const lines = [];
+  let size = 0;
+  for (let i = fresh_.length - 1; i >= 0 && size < CTX_MAX; i--) {
+    const e = fresh_[i];
+    const t = e.text.trim();
+    const who = e.current ? "Usuário (pedido atual)" : e.role === "user" ? "Usuário" : "Orquestrador";
+    const line = `${who}: ${t.length > CTX_ENTRY ? t.slice(0, CTX_ENTRY) + "…" : t}`;
+    size += line.length;
+    lines.unshift(line);
+  }
+  const what = seen.size ? "o que mudou na conversa desde a sua última consulta" : "a conversa recente do usuário com o orquestrador";
+  return `[Contexto (${what}). Serve para entender o pedido; não responda a isto diretamente:]\n${lines.join("\n")}\n[Fim do contexto]\n\n`;
+}
+
 export function clampTimeout(value, fallback) {
   const n = Number(value);
   const base = Number.isFinite(n) && n > 0 ? n : fallback;

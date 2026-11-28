@@ -54,12 +54,26 @@ function decodeClientFrames(state, chunk, onMessage) {
   }
 }
 
-async function startFakeChrome() {
+async function startFakeChrome(opts = {}) {
   const calls = [];
+  const msgs = [];
+  const events = [];
+  let intercept = false;
+  let handoffPolls = 0;
   let page = { title: 'Exemplo', url: 'about:blank' };
   const big = 'x'.repeat(70000);
   const handle = (msg) => {
     calls.push(msg.method);
+    msgs.push(msg);
+    if (msg.method === 'Page.setInterceptFileChooserDialog') intercept = !!msg.params.enabled;
+    if (msg.method === 'Input.dispatchMouseEvent' && msg.params.type === 'mousePressed' && intercept)
+      events.push({ method: 'Page.fileChooserOpened', params: { frameId: 'F', mode: 'selectSingle', backendNodeId: 77 }, sessionId: msg.sessionId });
+    if (msg.method === 'Runtime.evaluate') {
+      const e = msg.params.expression;
+      if (e.includes("input[type=file]')];")) return opts.fileInput ? { result: { type: 'object', objectId: 'OBJ1' } } : { result: { type: 'object', subtype: 'null', value: null } };
+      if (e.includes('__apoHandoffDone === token')) return { result: { value: ++handoffPolls >= (opts.handoffAfter || 2) ? { done: true } : { done: false, met: false, url: page.url } } };
+      if (e.includes('__apo_hl')) return { result: { value: { ok: true } } };
+    }
     switch (msg.method) {
       case 'Target.getTargets':
         return { targetInfos: [{ targetId: 'ABCDEF1234567890', type: 'page', title: page.title, url: page.url }] };
@@ -104,12 +118,13 @@ async function startFakeChrome() {
       decodeClientFrames(st, d, (raw) => {
         const msg = JSON.parse(raw);
         socket.write(encodeServerFrame(JSON.stringify({ id: msg.id, result: handle(msg), sessionId: msg.sessionId })));
+        while (events.length) socket.write(encodeServerFrame(JSON.stringify(events.shift())));
       })
     );
     socket.on('error', () => {});
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  return { url: `http://127.0.0.1:${server.address().port}`, calls, close: () => new Promise((r) => { upgraded.forEach((sk) => sk.destroy()); server.closeAllConnections?.(); server.close(r); }) };
+  return { url: `http://127.0.0.1:${server.address().port}`, calls, msgs, close: () => new Promise((r) => { upgraded.forEach((sk) => sk.destroy()); server.closeAllConnections?.(); server.close(r); }) };
 }
 
 function startMcp(env) {
@@ -185,6 +200,61 @@ test('conversa com o Chrome por CDP: abas, navegação, snapshot, clique e print
     const shot = await mcp.call('browser_screenshot');
     assert.equal(shot.content[0].type, 'image');
     assert.ok(shot.content[0].data.length > 70000);
+  } finally {
+    mcp.stop();
+    await fake.close();
+  }
+});
+
+test('upload: campo de arquivo direto, botão que abre o seletor e arquivo que não existe', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'apo-upload-'));
+  const apk = path.join(dir, 'app-release.aab');
+  fs.writeFileSync(apk, Buffer.alloc(4096));
+  const direct = await startFakeChrome({ fileInput: true });
+  const viaChooser = await startFakeChrome({ fileInput: false });
+  const m1 = startMcp({ APO_ACCESS: 'auto', APO_BROWSER_URL: direct.url });
+  const m2 = startMcp({ APO_ACCESS: 'auto', APO_BROWSER_URL: viaChooser.url });
+  try {
+    const r1 = await m1.call('browser_upload', { files: [apk] });
+    assert.equal(r1.isError, false, r1.content[0].text);
+    const set1 = direct.msgs.find((m) => m.method === 'DOM.setFileInputFiles');
+    assert.deepEqual(set1.params, { files: [apk], objectId: 'OBJ1' });
+    const r2 = await m2.call('browser_upload', { files: [apk], text: 'Enviar' });
+    assert.equal(r2.isError, false, r2.content[0].text);
+    assert.match(r2.content[0].text, /seletor de arquivos/);
+    const set2 = viaChooser.msgs.find((m) => m.method === 'DOM.setFileInputFiles');
+    assert.deepEqual(set2.params, { files: [apk], backendNodeId: 77 });
+    // a interceptação do diálogo é desligada no fim
+    assert.equal(viaChooser.msgs.filter((m) => m.method === 'Page.setInterceptFileChooserDialog').pop().params.enabled, false);
+    const r3 = await m1.call('browser_upload', { files: [path.join(dir, 'nao-existe.apk')] });
+    assert.equal(r3.isError, true);
+    assert.match(r3.content[0].text, /não encontrado/);
+    const m3 = startMcp({ APO_ACCESS: 'plan', APO_BROWSER_URL: direct.url });
+    const blocked = await m3.call('browser_upload', { files: [apk] }).finally(() => m3.stop());
+    assert.equal(blocked.isError, true);
+  } finally {
+    m1.stop();
+    m2.stop();
+    await direct.close();
+    await viaChooser.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('destacar elemento e passar a vez ao usuário até ele clicar em Pronto', async () => {
+  const fake = await startFakeChrome({ handoffAfter: 3 });
+  const mcp = startMcp({ APO_ACCESS: 'auto', APO_BROWSER_URL: fake.url });
+  try {
+    const hl = await mcp.call('browser_highlight', { ref: '1', message: 'Cole aqui a Access Key' });
+    assert.equal(hl.isError, false, hl.content[0].text);
+    assert.ok(fake.msgs.some((m) => m.method === 'Runtime.evaluate' && m.params.expression.includes('Cole aqui a Access Key')));
+    const ho = await mcp.call('browser_handoff', { message: 'Digite sua senha e o código 2FA' });
+    assert.equal(ho.isError, false, ho.content[0].text);
+    assert.match(ho.content[0].text, /"continuou": true/);
+    assert.match(ho.content[0].text, /clicou em Pronto/);
+    assert.ok(fake.calls.includes('Target.activateTarget'), 'traz a aba para frente');
   } finally {
     mcp.stop();
     await fake.close();

@@ -620,8 +620,14 @@ class ApotheosysProvider {
   chatWebviews() {
     const out = [];
     const host = this.dockHost();
-    if (host.view && host.activeDock === this) out.push(host.view.webview);
-    if (this.editorPanel) out.push(this.editorPanel.webview);
+    // ao fechar a IDE a vista/painel pode já ter sido descartado: ler .webview lança "Webview is disposed"
+    const take = (holder) => {
+      try {
+        if (holder && holder.webview) out.push(holder.webview);
+      } catch {}
+    };
+    if (host.view && host.activeDock === this) take(host.view);
+    take(this.editorPanel);
     return out;
   }
 
@@ -667,8 +673,10 @@ class ApotheosysProvider {
         this.clearBadge();
       }
     });
+    // guardado agora: depois do descarte, ler panel.webview lança "Webview is disposed"
+    const panelWebview = panel.webview;
     panel.onDidDispose(() => {
-      this.readyWebviews.delete(panel.webview);
+      this.readyWebviews.delete(panelWebview);
       if (this.editorPanel === panel) this.editorPanel = null;
       this.webviewReady = this.readyWebviews.size > 0;
       if (this.parent) {
@@ -717,7 +725,11 @@ class ApotheosysProvider {
       clearTimeout(this.dockTimer);
       this.dockTimer = null;
     }
-    if (this.view) this.view.webview.postMessage(this.tabsPayload());
+    if (this.view) {
+      try {
+        this.view.webview.postMessage(this.tabsPayload());
+      } catch {} // vista descartada ao fechar a IDE
+    }
     this.saveDockState();
   }
 
@@ -1249,9 +1261,11 @@ class ApotheosysProvider {
         p.clearBadge();
       }
     });
+    // guardado agora: depois do descarte, ler view.webview lança "Webview is disposed"
+    const viewWebview = view.webview;
     view.onDidDispose(() => {
       for (const p of [this, ...this.dockTabs]) {
-        p.readyWebviews.delete(view.webview);
+        p.readyWebviews.delete(viewWebview);
         p.webviewReady = p.readyWebviews.size > 0;
       }
       if (this.view === view) this.view = null;
@@ -1321,7 +1335,11 @@ class ApotheosysProvider {
     if (this.session && (msg.type === 'update' || msg.type === 'turnEnd' || msg.type === 'note')) this.store.record(this.session, msg);
     if (msg.type === 'turnEnd' && this.session) this.checkSpendAlert();
     if (msg.type === 'turnEnd') this.learnFromTurn(msg);
-    this.chatWebviews().forEach((wv) => wv.postMessage(msg));
+    this.chatWebviews().forEach((wv) => {
+      try {
+        Promise.resolve(wv.postMessage(msg)).catch(() => {});
+      } catch {}
+    });
     if (msg.type === 'busy' || msg.type === 'turnEnd' || msg.type === 'queue') this.syncWorkingGuard();
     if (this.bgHidden && msg.type === 'busy' && !msg.busy) setTimeout(() => this.dockHost().backgroundDone(this), 800);
     if (msg.type === 'turnEnd') this.scheduleIdleCompact();
@@ -2086,8 +2104,14 @@ class ApotheosysProvider {
     const current = this.context.extension.packageJSON.version;
     const gs = this.context.globalState;
     const existingUser = typeof gs.keys === 'function' && gs.keys().some((k) => k !== 'apotheosys.versionSince');
+    const firstRun = !existingUser && !gs.get('apotheosys.versionSince');
     const { state, updatedFrom } = updates.noteVersion(gs.get('apotheosys.versionSince'), current, Date.now(), existingUser);
     this.context.globalState.update('apotheosys.versionSince', state);
+    // instalação nova: abre o passo a passo (conectar as IAs, escolher autonomia) em vez de um chat vazio
+    if (firstRun) {
+      vscode.commands.executeCommand('workbench.action.openWalkthrough', `${this.context.extension.id}#apotheosys.start`, false).then(null, (e) => this.output.appendLine(`[início] ${e.message}`));
+      return;
+    }
     if (!updatedFrom) return;
     vscode.window.showInformationMessage(`Apotheosys atualizado para a ${current}.`, 'Ver novidades').then((p) => p && this.whatsNew(current));
   }
@@ -3273,15 +3297,15 @@ class ApotheosysProvider {
     const bridges = {
       claude: {
         file: 'claude-bridge.mjs',
-        env: { CLAUDE_PATH: PROVIDERS.claude.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv },
+        env: { CLAUDE_PATH: PROVIDERS.claude.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv, APO_CONTEXT_FILE: this.bridgeContextFile() },
       },
       gemini: {
         file: 'gemini-agy.mjs',
-        env: { AGY_PATH: PROVIDERS.gemini.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv },
+        env: { AGY_PATH: PROVIDERS.gemini.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv, APO_CONTEXT_FILE: this.bridgeContextFile() },
       },
       gpt: {
         file: 'codex-bridge.mjs',
-        env: { CODEX_PATH: PROVIDERS.gpt.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv },
+        env: { CODEX_PATH: PROVIDERS.gpt.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv, APO_CONTEXT_FILE: this.bridgeContextFile() },
       },
     };
     const bridgeIdsFor = (leadKind) => Object.keys(bridges).filter((id) => id !== leadKind && helpers[id] && !(leadKind === 'claude' && id === 'claude'));
@@ -3345,6 +3369,7 @@ class ApotheosysProvider {
             singlePerProject: this.singlePerProjectEnabled(),
           })),
         resume: resumeFrom && resumeFrom.sessionId,
+        history: this.transcript,
         mcpServers: (id) => toPlainList(leadOf[id] || id),
         allowedTools: (id) => (id === 'claude' ? [...bridgeIdsFor('claude').map((b) => `mcp__${b}__ask_${b}`), ...apoTools, ...ideTools, ...browserTools, ...customMcps.map((s) => `mcp__${s.name}`)] : undefined),
         available: () => this.unifiedMembers(),
@@ -4157,8 +4182,26 @@ class ApotheosysProvider {
   }
 
   forceExhausted(key, reason, until) {
+    const prev = this.forcedLimits[key];
     this.forcedLimits[key] = { reason, until: until || Date.now() / 1000 + 3600 };
     this.output.appendLine(`[limite] ${QUOTA_NAME[key]} travado até ${new Date(this.forcedLimits[key].until * 1000).toLocaleString('pt-BR')}: ${reason}`);
+    // uma notificação por bloqueio (não a cada turno que esbarra no mesmo limite)
+    if (!prev || prev.until * 1000 < Date.now()) this.notifyLimit(key, this.forcedLimits[key].until);
+  }
+
+  notifyLimit(key, until) {
+    if (config().get('limits.notify', true) === false) return;
+    const host = this.parent || this;
+    host._limitNotified = host._limitNotified || {};
+    const stamp = Math.round(until / 60);
+    if (host._limitNotified[key] === stamp) return;
+    host._limitNotified[key] = stamp;
+    const others = this.orchestratorChoices().map((c) => quotaOf(c.value)).filter((k, i, a) => k && k !== key && k !== 'unified' && a.indexOf(k) === i && !this.quota(k).exhausted);
+    const next = others.length ? `O Apotheosys seguiu com ${others.map((k) => QUOTA_NAME[k]).join(' / ')}.` : 'Nenhuma outra IA conectada tem cota agora.';
+    const when = untilText(until);
+    vscode.window.showInformationMessage(`${QUOTA_NAME[key]} sem cota${when ? `, volta ${when}` : ''}. ${next}`, 'Ver uso').then((pick) => {
+      if (pick === 'Ver uso') vscode.commands.executeCommand('apotheosys.usage');
+    }, () => {});
   }
 
   async failover(reason, tried) {
@@ -4378,9 +4421,54 @@ class ApotheosysProvider {
     }
   }
 
+  // arquivo que os bridges ask_* leem para dar à IA consultada a conversa do usuário (só deste chat)
+  bridgeContextFile() {
+    if (this._bridgeCtxFile) return this._bridgeCtxFile;
+    const dir = path.join(this.storageDir, 'bridge-ctx');
+    this._bridgeCtxFile = path.join(dir, `${crypto.randomUUID()}.json`);
+    // sobras de sessões que fecharam sem dispose (IDE derrubada): apaga as de mais de 2 dias
+    if (!ApotheosysProvider._bridgeCtxSwept) {
+      ApotheosysProvider._bridgeCtxSwept = true;
+      try {
+        const old = Date.now() - 2 * 86400000;
+        for (const f of fs.readdirSync(dir)) {
+          const full = path.join(dir, f);
+          if (f.endsWith('.json') && fs.statSync(full).mtimeMs < old) fs.unlinkSync(full);
+        }
+      } catch {}
+    }
+    return this._bridgeCtxFile;
+  }
+
+  writeBridgeContext(current) {
+    try {
+      // turno de outro chat rodando na engine deste (orquestrador único do projeto): vale a conversa de quem pediu
+      const src = this._activeRequester && this._activeRequester !== this ? this._activeRequester : this;
+      const entries = (src.transcript || [])
+        .slice(-24)
+        .filter((e) => e && typeof e.text === 'string' && e.text.trim())
+        .map((e) => ({ role: e.role === 'user' ? 'user' : 'assistant', text: e.text.length > 4000 ? e.text.slice(0, 4000) + '…' : e.text }));
+      if (current) entries.push({ role: 'user', text: current, current: true });
+      const file = this.bridgeContextFile();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const id = (src.session && src.session.id) || src.channelId || 'chat';
+      fs.writeFileSync(file, JSON.stringify({ id: String(id), entries }), { mode: 0o600 });
+    } catch (e) {
+      this.output.appendLine(`[contexto] não gravei o contexto das consultas: ${e.message}`);
+    }
+  }
+
+  removeBridgeContext() {
+    if (!this._bridgeCtxFile) return;
+    try {
+      fs.unlinkSync(this._bridgeCtxFile);
+    } catch {}
+  }
+
   async prompt(text, attach, label, images, opts) {
     text = String(text || '').trim();
     if (!text) return;
+    this.writeBridgeContext(text);
     this.clearIdleCompact();
     this.clearPostTurnCompact();
     if (this.compacting) {
@@ -5033,6 +5121,7 @@ ${isEditor ? '' : '<div id="tabstrip" class="tabstrip" role="tablist" aria-label
 
   dispose() {
     if (this.disposePromise) return this.disposePromise;
+    this.removeBridgeContext();
     clearTimeout(this.postSessionTimer);
     this.postSessionTimer = null;
     this.clearPostTurnCompact();

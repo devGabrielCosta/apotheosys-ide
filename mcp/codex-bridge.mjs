@@ -2,7 +2,7 @@ import { readFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, text } from "./lib/server.mjs";
+import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, text, conversationContext, CONTEXT_PARAM } from "./lib/server.mjs";
 
 const CODEX = process.env.CODEX_PATH || "codex";
 const DEFAULT_TIMEOUT_S = clampTimeout(process.env.CODEX_TIMEOUT_S, 900);
@@ -25,6 +25,7 @@ const TOOLS = [
         model: { type: "string", description: "Modelo opcional do Codex. Padrão: o configurado no Codex." },
         effort: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh"], description: "Esforço de raciocínio opcional: low para tarefa simples, high para a difícil." },
         timeout_seconds: { type: "number", description: `Limite de tempo (máximo 3600). Padrão: ${DEFAULT_TIMEOUT_S}.` },
+        ...CONTEXT_PARAM,
       },
       required: ["prompt"],
     },
@@ -54,7 +55,9 @@ async function askGpt(a, ctx) {
   const note = a.mode === "edit" && !editing ? "\n\n[O usuário não liberou edição agora: só leia e proponha.]" : "";
   ctx.progress("GPT trabalhando");
   try {
-    const r = await runChild(CODEX, args, { cwd, input: a.prompt + note + tail, timeoutMs: timeout * 1000, ctx });
+    // --ephemeral: o Codex não lembra de nada entre chamadas, então o contexto vai inteiro toda vez
+    const context = conversationContext(`codex|${cwd}`, { fresh: true, enabled: a.com_contexto !== false });
+    const r = await runChild(CODEX, args, { cwd, input: context + a.prompt + note + tail, timeoutMs: timeout * 1000, ctx });
     if (r.cancelled) return text("Cancelado.", true);
     if (r.timedOut) return text(`Tempo esgotado (${timeout}s).`, true);
     if (r.spawnError) return text(`Falha ao iniciar o Codex (${CODEX}): ${r.err}`, true);

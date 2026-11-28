@@ -323,6 +323,7 @@ export function locateScript({ ref, selector, text }) {
     el = cands.find((c) => String(c.innerText || c.value || c.getAttribute('aria-label') || '').trim().toLowerCase() === needle) || cands.find((c) => String(c.innerText || c.value || c.getAttribute('aria-label') || '').toLowerCase().includes(needle));
   }
   if (!el) return { ok: false };
+  window.__apoLast = el;
   el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   const r = el.getBoundingClientRect();
   const label = String(el.getAttribute('aria-label') || el.innerText || el.value || el.placeholder || el.tagName).replace(/\\s+/g, ' ').trim().slice(0, 80);

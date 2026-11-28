@@ -1,5 +1,24 @@
 # Changelog
 
+## Próxima versão
+
+**Navegador para consoles (AWS, Google Play...)**
+- `browser_upload`: a IA anexa arquivos em campos de upload, inclusive os escondidos atrás de um botão ou de uma área de arrastar (o .aab no Play Console, um .zip na AWS).
+- `browser_highlight`: em vez de clicar, a IA destaca o elemento com uma borda e um balão ("Cole aqui a Access Key") para te guiar.
+- `browser_handoff`: na hora da senha, do código 2FA ou de uma chave secreta, a IA passa a vez. Aparece uma faixa no topo da página com o que fazer e o botão "Pronto, pode continuar"; ela também segue sozinha quando a próxima página carrega.
+
+**IAs trabalhando juntas**
+- `ask_claude`, `ask_gemini` e `ask_gpt` levam a conversa recente com o usuário, e numa conversa reaproveitada só o que a IA consultada ainda não viu. Subagentes e tarefas isoladas passam `com_contexto: false` e mandam só o necessário.
+- Modo unificado: ao reabrir uma conversa, a IA cuja sessão expirou recebe o histórico salvo em vez de recomeçar sem nada.
+- Quando uma IA fica sem cota, aparece uma notificação dizendo quando ela volta e com qual IA o Apotheosys seguiu (`apotheosys.limits.notify`).
+
+**Primeira execução**
+- Numa instalação nova o passo a passo abre sozinho, agora com um passo sobre o navegador.
+
+**Correções**
+- Fechar o chat ou a IDE não deixa mais a extensão mandando mensagens para uma vista já fechada (os erros "Webview is disposed" no log), e o salvamento da sessão ao fechar não é mais interrompido.
+- O teste de interface falha se o log do extension host tiver erros da extensão.
+
 ## 2.5.1
 
 - Corrige o chat da 2.5.0, que não carregava: a seção nova da aba Limites repetia o nome de uma função e o script inteiro do chat deixava de rodar.

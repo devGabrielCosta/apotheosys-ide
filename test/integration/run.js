@@ -38,6 +38,32 @@ const args = [
   workspace,
 ];
 
+function extensionHostErrors(logsDir) {
+  const out = [];
+  const walk = (dir) => {
+    let items = [];
+    try {
+      items = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const it of items) {
+      const p = path.join(dir, it.name);
+      if (it.isDirectory()) walk(p);
+      else if (it.name === 'exthost.log') {
+        const lines = fs.readFileSync(p, 'utf8').split(/\r?\n/);
+        lines.forEach((l, i) => {
+          if (!/\[error\]/.test(l)) return;
+          const near = lines.slice(i, i + 6).join('\n');
+          if (/matheus-local\.apotheosys|[\\/]apotheosys-vscode[\\/](?!ide[\\/])/i.test(near)) out.push(l.replace(/^[\d-]+ [\d:.]+ /, '') + ' ' + (lines[i + 1] || '').trim());
+        });
+      }
+    }
+  };
+  walk(logsDir);
+  return out;
+}
+
 const withPrompt = process.argv.includes('--prompt');
 const env = { ...process.env, APO_UI_RESULT: result, APO_UI_WORKSPACE: workspace };
 if (withPrompt) env.APO_UI_PROMPT = '1';
@@ -60,6 +86,8 @@ child.on('exit', (code) => {
   try {
     console.log(`Prompt: ${fs.readFileSync(`${result}.prompt.txt`, 'utf8')}`);
   } catch {}
+  // erros da extensão que não chegam aos casos (ex.: ao desativar, quando a IDE fecha) ficam só no log
+  const hostErrors = extensionHostErrors(path.join(tmp, 'dados', 'logs'));
   try {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
   } catch {}
@@ -67,6 +95,11 @@ child.on('exit', (code) => {
     console.error(`A IDE saiu (código ${code}) sem gravar o resultado do teste.`);
     process.exit(1);
   }
+  report.results.push(
+    hostErrors.length
+      ? { name: 'o log do extension host não tem erros da extensão', ok: false, error: hostErrors.slice(0, 5).join('\n       ') }
+      : { name: 'o log do extension host não tem erros da extensão', ok: true }
+  );
   for (const r of report.results) console.log(`${r.ok ? 'ok    ' : 'FALHOU'} ${r.name}${r.ok ? '' : `\n       ${r.error}`}`);
   const failed = report.results.filter((r) => !r.ok).length;
   console.log(`\n${report.results.length - failed} ok, ${failed} falharam`);
