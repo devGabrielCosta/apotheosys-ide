@@ -9,8 +9,9 @@ import { Disposable, DisposableStore } from '../../../base/common/lifecycle.js';
 import { validatedIpcMain } from '../../../base/parts/ipc/electron-main/ipcMain.js';
 import { ILogService } from '../../log/common/log.js';
 import { IBrowserViewGroupMainService } from '../../browserView/electron-main/browserViewGroupMainService.js';
-import { getAgentBrowserViewCreationDefaults } from '../../browserView/common/browserView.js';
+import { BrowserViewStorageScope, getAgentBrowserViewCreationDefaults } from '../../browserView/common/browserView.js';
 import { CDPRequest } from '../../browserView/common/cdp/types.js';
+import { IAgentNetworkFilterService } from '../../networkFilter/common/networkFilterService.js';
 
 export const APOTHEOSYS_IDE_REQUEST_CHANNEL = 'vscode:apotheosys-ide-request';
 export const APOTHEOSYS_IDE_RESPONSE_CHANNEL = 'vscode:apotheosys-ide-response';
@@ -198,7 +199,8 @@ export class ApotheosysBridgeMainService extends Disposable {
 
 	constructor(
 		@ILogService private readonly logService: ILogService,
-		@IBrowserViewGroupMainService private readonly browserViewGroupMainService: IBrowserViewGroupMainService
+		@IBrowserViewGroupMainService private readonly browserViewGroupMainService: IBrowserViewGroupMainService,
+		@IAgentNetworkFilterService private readonly agentNetworkFilterService: IAgentNetworkFilterService
 	) {
 		super();
 
@@ -368,11 +370,17 @@ export class ApotheosysBridgeMainService extends Disposable {
 		}
 		let groupId: string;
 		try {
+			// A sessão de agente padrão fica só na memória: logins (Google, AWS, Play Console) somem ao
+			// fechar a IDE. Sem o filtro de rede de agentes, as abas dos agentes usam a sessão global,
+			// persistente e a mesma das abas do usuário: logou uma vez, vale para todas as sessões.
+			const defaults = getAgentBrowserViewCreationDefaults(CDP_SESSION_ID, CDP_SESSION_ID);
+			const session = this.agentNetworkFilterService.isEnabled() ? defaults.session : { scope: BrowserViewStorageScope.Global } as const;
 			groupId = await this.browserViewGroupMainService.createGroup(
 				{ audience: { type: 'agent', sessionId: CDP_SESSION_ID } },
 				{
 					host: { windowId: win.id },
-					...getAgentBrowserViewCreationDefaults(CDP_SESSION_ID, CDP_SESSION_ID)
+					...defaults,
+					session
 				}
 			);
 		} catch (err) {
