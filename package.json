@@ -3,10 +3,18 @@
   "displayName": "Apotheosys",
   "description": "Central de IAs no VS Code: Claude, Gemini e GPT orquestrando agentes juntos, com regras, memória, skills e limites de uso.",
   "publisher": "matheus-local",
-  "version": "2.6.0",
+  "version": "2.6.1",
   "icon": "media/logo.png",
   "license": "UNLICENSED",
   "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/matheusplm/apotheosys-ide.git"
+  },
+  "homepage": "https://github.com/matheusplm/apotheosys-ide#readme",
+  "bugs": {
+    "url": "https://github.com/matheusplm/apotheosys-ide/issues"
+  },
   "engines": {
     "vscode": "^1.100.0"
   },

@@ -12,14 +12,34 @@ test('compara versões e escolhe a tag mais nova', () => {
   assert.equal(u.latestFromTags(''), null);
 });
 
-test('latestVersion usa as tags pelo git e cai para a API quando o git falha', async () => {
+test('latestVersion: release publicada primeiro (com o arquivo deste sistema); tags por HTTPS e SSH como reserva', async () => {
+  const assets = [
+    { name: 'ApotheosysIDE-Setup-x64.exe', browser_download_url: 'https://d/setup.exe', size: 230e6 },
+    { name: 'ApotheosysIDE-linux-x64.tar.gz', browser_download_url: 'https://d/linux.tar.gz', size: 317e6 },
+    { name: 'apotheosys-9.2.0.vsix', browser_download_url: 'https://d/ext.vsix', size: 5e5 },
+  ];
+  const api = async (url) => {
+    assert.equal(url, 'https://api.github.com/repos/dono/repo/releases/latest');
+    return { tag_name: 'v9.2.0', html_url: 'https://h', draft: false, prerelease: false, assets };
+  };
+  const win = await u.latestVersion({ repo: 'dono/repo', fetchJson: api, platform: 'win32' });
+  assert.deepEqual(win, { version: '9.2.0', url: 'https://h', download: { name: 'ApotheosysIDE-Setup-x64.exe', url: 'https://d/setup.exe', size: 230e6 }, source: 'release' });
+  assert.equal((await u.latestVersion({ repo: 'dono/repo', fetchJson: api, platform: 'linux' })).download.url, 'https://d/linux.tar.gz');
+  assert.equal((await u.latestVersion({ repo: 'dono/repo', fetchJson: api, platform: 'vsix' })).download.url, 'https://d/ext.vsix');
+  // rascunho ou pré-lançamento não contam; cai para as tags
   const calls = [];
-  const okGit = await u.latestVersion({ repo: 'dono/repo', run: async (exe, args, o) => (calls.push([exe, args, o.env]), { code: 0, out: 'x\trefs/tags/v9.1.0\n' }) });
-  assert.deepEqual(okGit, { version: '9.1.0', url: 'https://github.com/dono/repo/releases' });
-  assert.equal(calls[0][1][2], 'git@github.com:dono/repo.git');
-  assert.match(calls[0][2].GIT_SSH_COMMAND, /BatchMode=yes/);
-  const viaApi = await u.latestVersion({ repo: 'dono/repo', run: async () => ({ code: 128, out: '' }), fetchJson: async () => ({ tag_name: 'v9.2.0', html_url: 'https://h' }) });
-  assert.deepEqual(viaApi, { version: '9.2.0', url: 'https://h' });
+  const run = async (exe, args, o) => {
+    calls.push([args, o.env]);
+    return args.includes('https://github.com/dono/repo.git') ? { code: 128, out: '' } : { code: 0, out: 'x\trefs/tags/v9.3.0\n' };
+  };
+  const viaTag = await u.latestVersion({ repo: 'dono/repo', fetchJson: async () => ({ tag_name: 'v9.9.9', draft: true }), run });
+  assert.deepEqual(viaTag, { version: '9.3.0', url: 'https://github.com/dono/repo/releases', download: null, source: 'tag' });
+  // HTTPS anônimo primeiro, sem prompt de senha nem janela de credenciais; SSH em modo lote depois
+  assert.deepEqual(calls[0][0], ['-c', 'credential.helper=', 'ls-remote', '--tags', 'https://github.com/dono/repo.git']);
+  assert.equal(calls[0][1].GIT_TERMINAL_PROMPT, '0');
+  assert.equal(calls[0][1].GCM_INTERACTIVE, 'never');
+  assert.equal(calls[1][0][4], 'git@github.com:dono/repo.git');
+  assert.match(calls[1][1].GIT_SSH_COMMAND, /BatchMode=yes/);
   assert.equal(await u.latestVersion({ repo: 'dono/repo', run: async () => { throw new Error('x'); }, fetchJson: async () => { throw new Error('404'); } }), null);
   assert.equal(await u.latestVersion({ repo: 'nada; rm -rf', run: async () => ({ code: 0, out: 'refs/tags/v1.0.0' }) }), null);
 });

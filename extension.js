@@ -2132,6 +2132,7 @@ class ApotheosysProvider {
     const current = this.context.extension.packageJSON.version;
     const latest = await updates.latestVersion({
       repo: c.get('updates.repo', 'matheusplm/apotheosys-ide'),
+      platform: isApotheosysIde() ? process.platform : 'vsix',
       run: (exe, args, o) => proc.run(exe, args, o),
       fetchJson: async (url) => {
         const res = await fetch(url, { headers: { 'User-Agent': 'apotheosys', Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(15000) });
@@ -2141,7 +2142,7 @@ class ApotheosysProvider {
     });
     await this.context.globalState.update('apotheosys.updateCheck', { ...st, lastCheck: Date.now(), latest: latest && latest.version });
     if (!latest) {
-      if (manual) vscode.window.showWarningMessage('Não consegui ver a versão mais nova: o repositório pede acesso pelo git (chave SSH) ou está fora do ar.');
+      if (manual) vscode.window.showWarningMessage('Não consegui ver a versão mais nova agora (sem internet, GitHub fora do ar ou limite de consultas). Tente de novo mais tarde.');
       return;
     }
     if (updates.compareVersions(current, latest.version) >= 0) {
@@ -2149,8 +2150,15 @@ class ApotheosysProvider {
       return;
     }
     if (!manual && st.dismissed === latest.version) return;
-    const pick = await vscode.window.showInformationMessage(`Saiu o Apotheosys ${latest.version} (você está na ${current}).`, 'Ver a versão', 'Ignorar esta versão');
-    if (pick === 'Ver a versão') vscode.env.openExternal(vscode.Uri.parse(latest.url));
+    const dl = latest.download;
+    const buttons = [...(dl ? ['Baixar'] : []), 'Ver a versão', 'Ignorar esta versão'];
+    const sizeMb = dl && dl.size ? ` (${Math.round(dl.size / 1048576)} MB)` : '';
+    const pick = await vscode.window.showInformationMessage(`Saiu o Apotheosys ${latest.version} (você está na ${current}).${dl ? ` Arquivo: ${dl.name}${sizeMb}.` : ''}`, ...buttons);
+    if (pick === 'Baixar') {
+      vscode.env.openExternal(vscode.Uri.parse(dl.url));
+      if (/\.vsix$/i.test(dl.name))
+        vscode.window.showInformationMessage('Depois de baixar, instale pelo comando "Extensions: Install from VSIX..." e recarregue a janela.');
+    } else if (pick === 'Ver a versão') vscode.env.openExternal(vscode.Uri.parse(latest.url));
     else if (pick === 'Ignorar esta versão') await this.context.globalState.update('apotheosys.updateCheck', { ...st, lastCheck: Date.now(), latest: latest.version, dismissed: latest.version });
   }
 

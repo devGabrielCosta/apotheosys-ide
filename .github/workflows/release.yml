@@ -1,0 +1,91 @@
+name: Release
+
+# Ao enviar uma tag de versão (git push origin v2.6.0):
+#   1. confere se a tag bate com a versão do package.json e se o CHANGELOG tem a seção dela
+#   2. roda os testes
+#   3. empacota a extensão (.vsix)
+#   4. cria a release como RASCUNHO, com as notas do CHANGELOG e o .vsix anexado
+# Os instaladores da IDE são grandes e compilados na máquina de quem lança: o
+# ide/scripts/publish-release.mjs sobe os dois para o rascunho e publica. Só a release
+# publicada dispara o aviso de versão nova para quem usa (rascunho não aparece na API).
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag já existente para (re)criar o rascunho, ex.: v2.6.0'
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  rascunho:
+    name: Rascunho da release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Baixar o código da tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Configurar Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Conferir versão e CHANGELOG
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          if [ "v$VERSION" != "$TAG" ]; then
+            echo "::error::A tag $TAG não bate com a versão do package.json (v$VERSION)."
+            exit 1
+          fi
+          # notas desde a última release publicada (sem nenhuma publicada, só a seção desta versão)
+          PREV="$(gh release view --json tagName -q .tagName 2>/dev/null | sed 's/^v//' || true)"
+          if [ "$PREV" = "$VERSION" ]; then PREV=""; fi
+          echo "Última release publicada: ${PREV:-nenhuma}"
+          node ide/scripts/release-notes.mjs "$VERSION" notas.md "$PREV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Configurar Git para os testes
+        run: |
+          git config --global user.name "CI"
+          git config --global user.email "ci@example.invalid"
+          git config --global init.defaultBranch main
+          git config --global core.autocrlf false
+
+      - name: Rodar os testes
+        run: node test/run.js
+
+      - name: Empacotar a extensão (.vsix)
+        run: npx --yes @vscode/vsce package --no-dependencies --skip-license -o "apotheosys-$VERSION.vsix"
+
+      - name: Criar ou atualizar o rascunho
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "A release $TAG já existe: atualizo as notas e o .vsix."
+            gh release edit "$TAG" --notes-file notas.md --title "Apotheosys v$VERSION"
+            gh release upload "$TAG" "apotheosys-$VERSION.vsix" --clobber
+          else
+            gh release create "$TAG" --draft --verify-tag --title "Apotheosys v$VERSION" --notes-file notas.md "apotheosys-$VERSION.vsix"
+          fi
+          {
+            echo "### Rascunho da release $TAG pronto"
+            echo ""
+            echo "Falta subir os instaladores e publicar, na máquina que compilou a IDE:"
+            echo ""
+            echo '```'
+            echo "node ide/scripts/publish-release.mjs --publish"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

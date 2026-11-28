@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.6.1
+
+- O aviso de versão nova só aparece quando a release está publicada, com o instalador já disponível, e traz o botão **Baixar** com o arquivo certo: o instalador no Windows, o tarball no Linux ou o `.vsix` para quem usa a extensão no VS Code.
+- A checagem funciona para qualquer pessoa, sem chave SSH nem login no GitHub. Se a consulta falhar, ela não abre janela pedindo senha.
+- README novo, com instalação, uso, configurações e privacidade, e o passo a passo para lançar uma versão (`docs/RELEASE.md`).
+
 ## 2.6.0
 
 **Navegador para consoles (AWS, Google Play...)**

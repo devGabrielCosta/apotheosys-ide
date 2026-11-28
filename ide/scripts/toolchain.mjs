@@ -19,7 +19,6 @@ export function resolveToolchain(vscodeDir) {
 	if (win) {
 		candidates.push(path.join(nvmHome, `v${expected}`));
 		candidates.push(path.join(nvmHome, expected));
-		candidates.push(path.join('M:\\Users\\mathe\\AppData\\Local\\nvm', `v${expected}`));
 	} else {
 		const nvmDir = process.env.NVM_DIR || path.join(os.homedir(), '.nvm');
 		candidates.push(path.join(nvmDir, 'versions', 'node', `v${expected}`, 'bin'));
