@@ -1,6 +1,6 @@
 # Changelog
 
-## Próxima versão
+## 2.7.0
 
 **O orquestrador orquestra de verdade**
 - Em pedidos que não são pequenos, a IA escolhida pelo roteador não faz mais tudo sozinha. Ela estuda o terreno por cima, mostra um plano com a IA, o modelo e o objetivo de cada parte e distribui para os agentes, que estendem o contexto lendo o que mais precisarem. Conversa, pergunta e ajuste pontual continuam sendo feitos direto.
@@ -12,7 +12,14 @@
 - Na faixa crítica, a IA com 85% ou mais da cota usada vai para o fim da fila, em vez de começar e parar no meio.
 - O aprendizado do roteador também conta como falha quando a verificação de testes falha depois do turno ou quando você reclama do resultado ("não funcionou", "ainda tá errado", "refaz").
 
+**Conversas e agentes**
+- **Começar do zero nesta aba:** botão novo na barra do chat (e em Conversas salvas) que guarda a conversa atual e zera o contexto sem abrir outra aba.
+- Conversas salvas mostra no topo a conversa aberta nesta aba.
+- O painel de agentes mostra o modelo de cada agente (o que o orquestrador pediu e, nos subagentes do Gemini, o que de fato rodou).
+
 **Correções**
+- Agentes criados pelo Gemini ficavam como "rodando" para sempre no painel, ao lado do mesmo agente já concluído no histórico.
+- O navegador integrado deixava de funcionar para os agentes ("Não consegui localizar a ponte da Apotheosys IDE") quando outra instância da IDE abria e fechava. A IDE agora recupera a ponte sozinha em poucos segundos.
 - Com o Gemini orquestrando, uma tarefa passada ao Claude ou ao GPT morria aos 3 minutos: o agy encerra qualquer chamada de ferramenta nesse prazo, e isso não é configurável. Agora, perto desse limite, a chamada responde com o código da tarefa enquanto o agente segue trabalhando, e o orquestrador busca o resultado com `ask_status` (dá para cancelar por ali também).
 - Navegador integrado da IDE: as abas abertas pelos agentes usavam uma sessão só em memória, e um login feito nelas (Google, AWS, Play Console) sumia ao fechar a IDE. Agora usam a mesma sessão persistente das suas abas: logou uma vez, vale para todas as sessões. Com o filtro de rede de agentes ligado, elas continuam isoladas.
 - Git Graph: a barra de comparação, o painel de detalhes vazio, o aviso de lista vazia e os contadores de Pull/Push apareciam mesmo escondidos e espremiam a lista de commits. Agora a lista ocupa a tela, as datas dizem "5 meses" em vez de "5 m" e os commits seguintes carregam sozinhos ao chegar no fim.

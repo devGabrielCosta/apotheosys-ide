@@ -65,7 +65,9 @@ function extensionHostErrors(logsDir) {
 }
 
 const withPrompt = process.argv.includes('--prompt');
-const env = { ...process.env, APO_UI_RESULT: result, APO_UI_WORKSPACE: workspace };
+// a ponte desta instância de teste vai para um arquivo próprio: o bridge.json padrão é o da IDE que
+// o usuário tem aberta, e sobrescrever (e apagar ao fechar) deixava os agentes dela sem navegador
+const env = { ...process.env, APO_UI_RESULT: result, APO_UI_WORKSPACE: workspace, APOTHEOSYS_BRIDGE_FILE: path.join(path.dirname(result), 'bridge.json') };
 if (withPrompt) env.APO_UI_PROMPT = '1';
 delete env.ELECTRON_RUN_AS_NODE;
 delete env.VSCODE_IPC_HOOK_CLI;

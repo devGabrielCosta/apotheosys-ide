@@ -94,6 +94,7 @@ test('agy-subagents: leitura incremental por byteOffset e reset ao truncar arqui
     const line2 = JSON.stringify({
       type: 'PLANNER_RESPONSE',
       created_at: '2026-11-20T10:00:05Z',
+      model: 'gemini-4-hydrogen-tiered-high',
       input_tokens: 100,
       output_tokens: 50,
       tool_calls: [{ name: 'read_file', args: { Path: 'src/app.js' } }],
@@ -106,6 +107,8 @@ test('agy-subagents: leitura incremental por byteOffset e reset ao truncar arqui
     assert.equal(r1.context, 150);
     assert.equal(r1.activity, 'read_file: src/app.js');
     assert.equal(r1.finished, false);
+    // o modelo que rodou de fato, legível no painel de agentes
+    assert.equal(r1.model, 'gemini 4 hydrogen (high)');
 
     const offsetAfterFirst = watcher.cache.get(subId).offset;
     assert.equal(offsetAfterFirst, fs.statSync(logFile).size);

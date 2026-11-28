@@ -184,7 +184,7 @@ function isPidAlive(pid) {
 }
 
 export function readNativeBridgeFile() {
-  const bridgeFile = join(homedir(), ".apotheosys-ide", "bridge.json");
+  const bridgeFile = process.env.APOTHEOSYS_BRIDGE_FILE || join(homedir(), ".apotheosys-ide", "bridge.json");
   if (!existsSync(bridgeFile)) return null;
   try {
     const raw = readFileSync(bridgeFile, "utf8");

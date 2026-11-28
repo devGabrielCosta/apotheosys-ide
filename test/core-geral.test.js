@@ -677,3 +677,25 @@ test('contexto das consultas: grava a conversa de quem pediu, com o pedido atual
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('painel de agentes: invoke_subagent do Gemini não fica "rodando" para sempre e passa tarefa e modelo ao subagente', () => {
+  const p = Object.create(ApotheosysProvider.prototype);
+  p.agentLog = new Map();
+  p.subMeta = new Map();
+  p.session = { title: 'Ícones' };
+  const call = { toolCallId: 'tc1', kind: 'agent', asyncAgent: true, rawInput: { subagent_type: 'Icon Designer', description: 'Gere a folha de ícones', model: 'flash' } };
+  p.recordAgent({ ...call, status: 'in_progress' });
+  assert.equal(p.agentLog.get('tc1').status, 'running');
+  assert.equal(p.agentLog.get('tc1').model, 'flash');
+  // a chamada termina na hora ("subagente criado"): o registro dela sai, o subagente real assume
+  p.recordAgent({ ...call, status: 'completed' });
+  assert.equal(p.agentLog.has('tc1'), false);
+  p.recordSubagents([{ id: 'conv-1', role: 'Icon Designer', type: 'image-generator', status: 'done', steps: 6, model: 'gemini 4 flash (low)' }]);
+  const sub = p.agentLog.get('sub:conv-1');
+  assert.equal(sub.task, 'Gere a folha de ícones');
+  assert.equal(sub.model, 'gemini 4 flash (low)');
+  assert.deepEqual([...p.agentLog.values()].filter((x) => x.status === 'running'), []);
+  // ask_gpt: o esforço pedido aparece como modelo
+  p.recordAgent({ toolCallId: 'tc2', kind: 'gpt', status: 'in_progress', rawInput: { prompt: 'x', effort: 'high' } });
+  assert.equal(p.agentLog.get('tc2').model, 'esforço high');
+});

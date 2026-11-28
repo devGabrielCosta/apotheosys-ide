@@ -3,7 +3,7 @@
   "displayName": "Apotheosys",
   "description": "Central de IAs no VS Code: Claude, Gemini e GPT orquestrando agentes juntos, com regras, memória, skills e limites de uso.",
   "publisher": "matheus-local",
-  "version": "2.6.1",
+  "version": "2.7.0",
   "icon": "media/logo.png",
   "license": "UNLICENSED",
   "private": true,
@@ -137,6 +137,11 @@
         "icon": "$(add)"
       },
       {
+        "command": "apotheosys.clearChat",
+        "title": "Apotheosys: Começar do zero nesta aba",
+        "icon": "$(clear-all)"
+      },
+      {
         "command": "apotheosys.history",
         "title": "Apotheosys: Conversas salvas",
         "icon": "$(history)"
@@ -225,6 +230,11 @@
       ],
       "view/title": [
         {
+          "command": "apotheosys.clearChat",
+          "when": "view == apotheosys.chat",
+          "group": "navigation@1"
+        },
+        {
           "command": "apotheosys.newChat",
           "when": "view == apotheosys.chat",
           "group": "more@1"
@@ -280,6 +290,11 @@
           "command": "apotheosys.history",
           "when": "activeWebviewPanelId == apotheosys.chatEditor",
           "group": "navigation@2"
+        },
+        {
+          "command": "apotheosys.clearChat",
+          "when": "activeWebviewPanelId == apotheosys.chatEditor",
+          "group": "navigation@3"
         },
         {
           "command": "apotheosys.focus",

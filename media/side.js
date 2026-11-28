@@ -59,6 +59,7 @@
     if (a.task) h += `<div class="ag-task">${esc(a.task)}</div>`;
     const meta = [];
     if (a.engine) meta.push(a.engine);
+    if (a.model) meta.push(a.model);
     if (dur) meta.push(dur);
     const steps = Number(a.steps) || 0;
     if (steps) meta.push(steps + (steps === 1 ? ' passo' : ' passos'));

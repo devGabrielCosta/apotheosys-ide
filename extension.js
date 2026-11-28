@@ -584,6 +584,8 @@ class ApotheosysProvider {
     this.ideBridge.setUiRegistry(this.uiRegistry);
     this.ideBridge.setVault(this.vault);
     this.agentLog = new Map();
+    // papel do subagente do Gemini -> tarefa e modelo que o orquestrador pediu no invoke_subagent
+    this.subMeta = new Map();
     this.sideViews = null;
     this.autonomy = context.globalState.get('autonomy', 'perguntar');
     this.efforts = context.globalState.get('efforts', {});
@@ -1128,6 +1130,18 @@ class ApotheosysProvider {
     entry.role = ri.subagent_type || entry.role || u.kind || 'agente';
     entry.task = ri.description || u.title || entry.task;
     entry.engine = entry.engine || (/^(gemini|claude|gpt)$/.test(u.kind || '') ? u.kind : '');
+    // modelo pedido pelo orquestrador: model (Claude, Gemini), peso do ask_gemini ou esforço do GPT
+    const asked = ri.model || (ri.peso ? `peso ${ri.peso}` : '') || (ri.effort ? `esforço ${ri.effort}` : '');
+    if (asked) entry.model = String(asked).slice(0, 40);
+    // invoke_subagent do Gemini termina na hora ("subagente criado") e o subagente segue sozinho,
+    // acompanhado pelo leitor do agy (recordSubagents). Este registro some, senão ficava "rodando"
+    // para sempre ao lado do de verdade; a tarefa e o modelo pedidos passam para o subagente.
+    if (u.asyncAgent && u.status === 'completed') {
+      this.subMeta.set(entry.role, { task: entry.task, model: entry.model || '' });
+      while (this.subMeta.size > 40) this.subMeta.delete(this.subMeta.keys().next().value);
+      this.agentLog.delete(u.toolCallId);
+      return;
+    }
     if (done) {
       entry.status = u.status === 'failed' ? 'failed' : 'done';
       entry.endedAt = Date.now();
@@ -1142,7 +1156,10 @@ class ApotheosysProvider {
       const prev = this.agentLog.get(key);
       const entry = prev || { id: key, startedAt: sub.startedAt || Date.now(), engine: 'gemini', session: (this.session && this.session.title) || '' };
       entry.role = sub.role || sub.type || 'subagente';
-      entry.task = sub.type && sub.role ? sub.type : entry.task || '';
+      const meta = this.subMeta.get(entry.role);
+      entry.task = (meta && meta.task) || (sub.type && sub.role ? sub.type : entry.task || '');
+      // o modelo que de fato rodou (do transcript do agy); sem ele, o que o orquestrador pediu
+      entry.model = sub.model || (meta && meta.model) || entry.model || '';
       entry.steps = sub.steps || 0;
       entry.activity = sub.activity || '';
       if (sub.status !== 'running' && entry.status === 'running') entry.endedAt = sub.lastAt || Date.now();
@@ -5020,11 +5037,30 @@ class ApotheosysProvider {
     this.syncChildSessions();
   }
 
+  // zera o contexto nesta mesma aba: a conversa atual fica em Conversas salvas e a IA começa limpa
+  async clearChat() {
+    await this.focusChatSurface();
+    if (!this.transcript.length && !this.busy) {
+      vscode.window.showInformationMessage('Esta conversa já está vazia.');
+      return;
+    }
+    const ok = await vscode.window.showWarningMessage(
+      'Começar do zero nesta aba?',
+      { modal: true, detail: `A conversa atual fica em Conversas salvas (dá para reabrir depois) e a IA começa sem o contexto dela.${this.busy ? ' O que está rodando agora será parado.' : ''}` },
+      'Começar do zero'
+    );
+    if (ok !== 'Começar do zero') return;
+    this.saveSession();
+    await this.newChat();
+    this.postRecent();
+  }
+
   async pickHistory() {
     await this.focusChatSurface();
     this.saveSession();
     const cwd = normPath(workspaceCwd());
     const trash = { iconPath: new vscode.ThemeIcon('trash'), tooltip: 'Apagar esta conversa' };
+    const current = this.session && this.transcript.length ? this.store.list().find((x) => x.id === this.session.id) : null;
     const build = () => {
       const all = this.store.list().filter((x) => !this.session || x.id !== this.session.id);
       const here = all.filter((x) => normPath(x.cwd) === cwd);
@@ -5036,16 +5072,30 @@ class ApotheosysProvider {
         id: x.id,
         buttons: [trash],
       });
+      // a conversa aberta nesta aba aparece no topo, com a opção de começar do zero
+      const top = [];
+      if (current) {
+        top.push(
+          { label: 'Nesta aba', kind: vscode.QuickPickItemKind.Separator },
+          {
+            label: `$(comment-discussion) ${current.title}`,
+            description: `atual · ${current.turns} ${current.turns === 1 ? 'mensagem' : 'mensagens'}${current.orchestratorName ? ' · ' + current.orchestratorName : ''}`,
+            current: true,
+          },
+          { label: '$(clear-all) Começar do zero nesta aba', description: 'guarda esta conversa e zera o contexto', action: 'clear' }
+        );
+      }
       const items = here.map(item);
       if (other.length) items.push({ label: 'Outras pastas', kind: vscode.QuickPickItemKind.Separator }, ...other.map(item));
-      return items;
+      if (top.length && items.length) top.push({ label: 'Salvas', kind: vscode.QuickPickItemKind.Separator });
+      return [...top, ...items];
     };
     const qp = vscode.window.createQuickPick();
     qp.placeholder = 'Abrir uma conversa salva (digite para buscar)';
     qp.matchOnDescription = true;
     qp.matchOnDetail = true;
     qp.items = build();
-    if (!qp.items.length) {
+    if (!qp.items.some((x) => x.id || x.current)) {
       qp.dispose();
       vscode.window.showInformationMessage('Ainda não tem conversa salva. Elas são salvas sozinhas depois de cada resposta.');
       return;
@@ -5062,6 +5112,10 @@ class ApotheosysProvider {
     qp.onDidAccept(() => {
       const pick = qp.selectedItems[0];
       qp.hide();
+      if (pick && pick.action === 'clear') {
+        this.clearChat().catch((err) => this.postError(err));
+        return;
+      }
       if (pick && pick.id && this.restoreSession(pick.id) && !(this.parent && this.singlePerProjectEnabled())) this.ensureStarted().catch((err) => this.postError(err));
     });
     qp.onDidHide(() => qp.dispose());
@@ -5334,6 +5388,7 @@ function activate(context) {
       provider.newDockTab();
     }),
     vscode.commands.registerCommand('apotheosys.history', onActive((p) => p.pickHistory())),
+    vscode.commands.registerCommand('apotheosys.clearChat', onActive((p) => p.clearChat())),
     vscode.commands.registerCommand('apotheosys.restart', onActive((p) => p.restart())),
     vscode.commands.registerCommand('apotheosys.settings', onActive((p) => p.openOverlay('settings'))),
     vscode.commands.registerCommand('apotheosys.rules', () => provider.openRules()),

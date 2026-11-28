@@ -205,7 +205,8 @@ export class ApotheosysBridgeMainService extends Disposable {
 		super();
 
 		this.token = crypto.randomBytes(32).toString('hex');
-		this.bridgeFilePath = path.join(os.homedir(), '.apotheosys-ide', 'bridge.json');
+		// APOTHEOSYS_BRIDGE_FILE: instâncias de teste usam um arquivo próprio, sem tocar no da IDE do usuário
+		this.bridgeFilePath = process.env.APOTHEOSYS_BRIDGE_FILE || path.join(os.homedir(), '.apotheosys-ide', 'bridge.json');
 
 		this.ipcListener = (_event: IpcMainEvent, response: IBridgeIpcResponse) => {
 			if (!response || typeof response.id !== 'string') {
@@ -246,7 +247,44 @@ export class ApotheosysBridgeMainService extends Disposable {
 			this.url = `http://127.0.0.1:${address.port}`;
 			this.writeBridgeInfo(this.url);
 			this.logService.info(`[ApotheosysBridgeMainService] ativo em ${this.url}`);
+			this.guardBridgeInfo();
 		});
+	}
+
+	// O bridge.json é um só para a máquina. Outra instância da IDE (um teste, uma segunda janela de
+	// outro perfil) grava o dela por cima e apaga ao fechar, e os agentes desta perdem o navegador e
+	// o controle da IDE ("Não consegui localizar a ponte"). Se o arquivo sumir ou apontar para um
+	// processo que já morreu, esta instância grava o dela de novo.
+	private guardTimer: ReturnType<typeof setInterval> | undefined;
+
+	private guardBridgeInfo(): void {
+		this.guardTimer = setInterval(() => {
+			if (!this.url) {
+				return;
+			}
+			let owner: number | undefined;
+			try {
+				owner = (JSON.parse(fs.readFileSync(this.bridgeFilePath, 'utf8')) as { pid?: number }).pid;
+			} catch {
+				owner = undefined;
+			}
+			if (owner === process.pid) {
+				return;
+			}
+			if (typeof owner === 'number' && owner > 0) {
+				try {
+					process.kill(owner, 0);
+					return;
+				} catch (err) {
+					if ((err as NodeJS.ErrnoException)?.code === 'EPERM') {
+						return;
+					}
+				}
+			}
+			this.logService.info('[ApotheosysBridgeMainService] bridge.json sumiu ou é de uma instância encerrada; gravando de novo');
+			this.writeBridgeInfo(this.url);
+		}, 5000);
+		this.guardTimer.unref?.();
 	}
 
 	private writeBridgeInfo(url: string): void {
@@ -607,6 +645,9 @@ export class ApotheosysBridgeMainService extends Disposable {
 	}
 
 	override dispose(): void {
+		if (this.guardTimer) {
+			clearInterval(this.guardTimer);
+		}
 		validatedIpcMain.removeListener(APOTHEOSYS_IDE_RESPONSE_CHANNEL, this.ipcListener);
 		for (const [, entry] of this.pending) {
 			clearTimeout(entry.timer);

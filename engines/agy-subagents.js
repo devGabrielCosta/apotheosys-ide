@@ -36,8 +36,17 @@ function freshState() {
     finished: false,
     sentReport: false,
     finalText: '',
+    model: '',
     info: null,
   };
+}
+
+// "gemini-4-hydrogen-tiered-high" -> "gemini 4 hydrogen (high)": legível no painel de agentes
+function modelLabel(id) {
+  const s = String(id || '').trim();
+  if (!s) return '';
+  const m = /^(.*?)-(?:tiered-)?(low|medium|high|xhigh)$/i.exec(s);
+  return m ? `${m[1].replace(/-/g, ' ')} (${m[2].toLowerCase()})` : s.replace(/-/g, ' ');
 }
 
 function applyEvent(state, o) {
@@ -48,6 +57,7 @@ function applyEvent(state, o) {
     state.activity = describe(o.tool_calls[o.tool_calls.length - 1]);
     if (o.tool_calls.some((tc) => tc && tc.name === 'send_message')) state.sentReport = true;
   }
+  if (o.type === 'PLANNER_RESPONSE' && typeof o.model === 'string' && o.model) state.model = modelLabel(o.model);
   if (o.type === 'PLANNER_RESPONSE' && (o.input_tokens || o.cache_read_tokens)) {
     state.context = (o.input_tokens || 0) + (o.cache_read_tokens || 0) + (o.output_tokens || 0);
   }
@@ -237,6 +247,7 @@ class AgySubagentWatcher {
       finished: c.finished,
       sentReport: c.sentReport,
       finalText: c.finalText.slice(0, 400),
+      model: c.model,
     };
     return c.info;
   }
