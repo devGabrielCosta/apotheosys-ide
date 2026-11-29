@@ -1,12 +1,13 @@
 # Changelog
 
-## Próxima versão
+## 2.8.3
 
 **Várias contas Google no Gemini**
 - Adicione quantas contas Google quiser em Contas (Central, seção IAs, ou "Conectar outra IA"). O login de cada uma é feito uma vez, no navegador, pela interface; o Apotheosys guarda cada login criptografado no cofre da IDE.
 - A fila de contas Google vale para a máquina toda (o Antigravity só tem um login por máquina): quando a conta da vez bate o limite, o Apotheosys troca para a próxima sozinho e segue com o resumo da conversa. Dá para escolher a conta da vez em "Usar agora".
 - Por enquanto no Windows.
-- A Central mostra a % de uso de todas as contas da fila (Claude, GPT e Gemini), não só da que está em uso, e quando uma conta sem cota volta.
+- Na Central, cada IA mostra a lista das suas contas, cada uma num cartão com os limites dela (5h, semana e, no Gemini, Claude/GPT). Para mudar a ordem de uso é só arrastar os cartões; cada conta tem "usar agora" e remover, e o "+ conta" fica no topo da lista.
+- O uso de todas as contas é lido ao abrir a IDE, então a lista já aparece preenchida.
 - O "Usar agora" de uma conta Google troca o login na hora, e a Central mostra a conta que o Antigravity está usando de fato.
 
 ## 2.8.2

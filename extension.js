@@ -1260,6 +1260,11 @@ class ApotheosysProvider {
         return this.openOverlay('accounts', m.tab);
       case 'manageAccounts':
         return this.manageAccounts(m.id);
+      case 'reorderAccounts':
+      case 'useAccount':
+      case 'addAccount':
+      case 'removeAccount':
+        return this.accountAction(m);
       case 'usage':
         return this.openOverlay('usage', m.tab);
       case 'settings':
@@ -2067,6 +2072,9 @@ class ApotheosysProvider {
           delete this.usageFetch[id];
           this.postSubUsage();
           this.postSession();
+          // a Central e a seção IAs mostram a % de cada conta: redesenha com a leitura nova
+          this.scheduleSideViews();
+          if (this.hub && this.hub.schedule) this.hub.schedule();
         });
     });
     this.postSubUsage();
@@ -2084,6 +2092,11 @@ class ApotheosysProvider {
   // resumo guardado por conta: { five, week, extra (Claude/GPT via agy), at }
   rememberAccountUsage(provider, id, u) {
     const root = this.parent || this;
+    const all = { ...(root.context.globalState.get('apotheosys.accountUsage', {}) || {}), [`${provider}:${id}`]: { ...this.usageSummary(provider, u), at: u.at || Date.now() } };
+    root.context.globalState.update('apotheosys.accountUsage', all);
+  }
+
+  usageSummary(provider, u) {
     const pick = (wins, key) => {
       const w = (wins || []).find((x) => x.key === key);
       return w && Number.isFinite(Number(w.utilization)) ? Number(w.utilization) : null;
@@ -2102,8 +2115,7 @@ class ApotheosysProvider {
       five = pick(u.windows, 'five_hour');
       week = pick(u.windows, 'seven_day');
     }
-    const all = { ...(root.context.globalState.get('apotheosys.accountUsage', {}) || {}), [`${provider}:${id}`]: { five, week, extra, at: Date.now() } };
-    root.context.globalState.update('apotheosys.accountUsage', all);
+    return { five, week, extra };
   }
 
   accountUsageOf(provider, id) {
@@ -2175,7 +2187,10 @@ class ApotheosysProvider {
     const inUse = this.usageAccountId(provider);
     return this.accountQueue(provider).map((id, i) => {
       const a = this.acctStore().get(provider, id) || { label: id };
-      const u = this.accountUsageOf(provider, id);
+      // a conta em uso também vale a leitura normal (subUsage), se for mais nova que a guardada
+      let u = this.accountUsageOf(provider, id);
+      const live = id === inUse && this.subUsage && this.subUsage[provider];
+      if (live && live.ok !== false && (live.account || MACHINE_ACCOUNT) === id && (!u || (live.at || 0) > u.at)) u = { ...this.usageSummary(provider, live), at: live.at || Date.now() };
       return {
         id,
         pos: i + 1,
@@ -4857,6 +4872,38 @@ class ApotheosysProvider {
     });
     qp.onDidHide(() => qp.dispose());
     qp.show();
+  }
+
+  // ações dos cartões de conta da Central (arrastar, usar agora, + conta, remover)
+  async accountAction(m) {
+    const [provider, acct] = String(m.id || '').split(':');
+    if (!ACCOUNT_PROVIDERS.includes(provider)) return;
+    if (m.type === 'addAccount') return this.addAccount(provider);
+    if (m.type === 'reorderAccounts') {
+      const known = this.accountQueue(provider);
+      const order = String(m.order || '').split(',').filter((id) => known.includes(id));
+      if (!order.length) return;
+      await this.saveAccountQueue(provider, [...order, ...known.filter((id) => !order.includes(id))]);
+      // a conta da vez passa a ser a primeira da nova ordem que tiver cota
+      const first = activeAccount(this.accountQueue(provider), (x) => this.acctStore().isExhausted(provider, x));
+      if (first && first !== this.activeAccountId(provider)) await this.useAccountNow(provider, first);
+      this.postProviders();
+      this.scheduleSideViews();
+      return;
+    }
+    if (!acct || !this.acctStore().get(provider, acct)) return;
+    if (m.type === 'useAccount') return this.useAccountNow(provider, acct);
+    if (m.type === 'removeAccount') {
+      const label = this.accountLabel(provider, acct);
+      const ok = await vscode.window.showWarningMessage(`Remover a conta "${label}"?`, { modal: true, detail: 'O login dela no Apotheosys é apagado. A conta em si não é afetada.' }, 'Remover');
+      if (ok !== 'Remover') return;
+      const wasActive = this.activeAccountId(provider) === acct;
+      this.acctStore().remove(provider, acct);
+      if (provider === 'gemini') await (this.parent || this).context.secrets.delete(`apotheosys.agyLogin.${acct}`).catch(() => {});
+      if (wasActive) await this.useAccountNow(provider, null);
+      this.postProviders();
+      this.scheduleSideViews();
+    }
   }
 
   async addAccount(provider) {

@@ -43,25 +43,6 @@
     return `<div class="side-top"><div class="ag-row"><b>${esc(title)}</b>${acts}</div>${sub ? `<span>${esc(sub)}</span>` : ''}</div>`;
   }
 
-  // as outras contas da fila (Claude, GPT, Gemini), cada uma com a % de uso dela
-  function otherAccounts(p, off, barHtml) {
-    const others = (p.accounts || []).filter((x) => !x.inUse);
-    if (off || p.status !== 'connected' || !others.length) return '';
-    const pct = (v) => (v == null ? '–' : Math.round(v * 100) + '%');
-    let h = '<div class="acct-others"><div class="acct-others-h">Outras contas na fila</div>';
-    others.forEach((x) => {
-      const reading = x.five == null && x.week == null && !x.exhausted;
-      const txt = x.exhausted
-        ? 'sem cota' + (x.until ? ', volta ' + x.until : '')
-        : reading
-          ? 'lendo…'
-          : '5h ' + pct(x.five) + ' · semana ' + pct(x.week) + (x.extra != null ? ' · Claude/GPT ' + pct(x.extra) : '');
-      h += `<div class="lim-row acct-other${x.exhausted ? ' out' : ''}" title="${esc(x.ago ? 'lido ' + x.ago : 'ainda sem leitura')}"><span>${esc(String(x.pos))}. ${esc(x.label)}</span><span class="${x.exhausted ? 'q-out' : ''}">${esc(txt)}</span></div>`;
-      if (!x.exhausted && x.five != null) h += barHtml(Math.min(1, Math.max(0, Number(x.five) || 0)));
-    });
-    return h + '</div>';
-  }
-
   function elapsed(ms) {
     const s = Math.max(0, Math.round((Number(ms) || 0) / 1000));
     if (s < 60) return s + 's';
@@ -146,20 +127,17 @@
       if (p.status === 'disconnected') h += `<button type="button" class="linkbtn" data-key="login-${pid}" data-a="login" data-id="${pid}">conectar</button>`;
       if (p.status === 'missing') h += `<button type="button" class="linkbtn" data-key="install-${pid}" data-a="install" data-id="${pid}">instalar</button>`;
       h += '</div>';
-      // conta em uso nesta janela (Claude e GPT podem ter várias, com uma fila por janela)
-      if (p.account && p.status === 'connected') {
-        const a = p.account;
-        const pos = a.total > 1 ? ` · ${a.pos} de ${a.total} na fila` : '';
-        h += `<div class="lim-row acct-line"><span title="Conta em uso nesta janela">Conta: ${esc(a.label || 'da máquina')}${esc(pos)}</span><button type="button" class="linkbtn" data-key="accts-${pid}" data-a="manageAccounts" data-id="${pid}">${a.total > 1 ? 'fila de contas' : '+ conta'}</button></div>`;
-      }
-      (off ? [] : limits).forEach((l) => {
-        if (!l) return;
-        const util = l.exhausted ? 1 : Math.min(1, Math.max(0, Number(l.utilization) || 0));
-        const txt = U.quotaText ? U.quotaText(l) : l.exhausted ? 'esgotado' : Math.round(util * 100) + '%';
-        h += `<div class="lim-row"><span>${esc(l.label)}</span><span class="${l.exhausted ? 'q-out' : ''}">${esc(txt)}</span></div><div class="ubar"><div class="ubar-fill${util > 0.8 ? ' warn' : util > 0.5 ? ' mid' : ''}" data-w="${Math.round(util * 1000) / 10}"></div></div>`;
-        if (l.forecast) h += `<div class="lim-fc${/acaba/.test(l.forecast) ? ' soon' : ''}">${esc(l.forecast)}</div>`;
-      });
-      h += otherAccounts(p, off, (util) => `<div class="ubar"><div class="ubar-fill${util > 0.8 ? ' warn' : util > 0.5 ? ' mid' : ''}" data-w="${Math.round(util * 1000) / 10}"></div></div>`);
+      const sideBar = (util) => `<div class="ubar"><div class="ubar-fill${util > 0.8 ? ' warn' : util > 0.5 ? ' mid' : ''}" data-w="${Math.round(util * 1000) / 10}"></div></div>`;
+      const accts = !off && p.status === 'connected' && Array.isArray(p.accounts) && p.accounts.length ? U.accountsHtml(p, sideBar) : '';
+      if (accts) h += accts;
+      else
+        (off ? [] : limits).forEach((l) => {
+          if (!l) return;
+          const util = l.exhausted ? 1 : Math.min(1, Math.max(0, Number(l.utilization) || 0));
+          const txt = U.quotaText ? U.quotaText(l) : l.exhausted ? 'esgotado' : Math.round(util * 100) + '%';
+          h += `<div class="lim-row"><span>${esc(l.label)}</span><span class="${l.exhausted ? 'q-out' : ''}">${esc(txt)}</span></div>${sideBar(util)}`;
+          if (l.forecast) h += `<div class="lim-fc${/acaba/.test(l.forecast) ? ' soon' : ''}">${esc(l.forecast)}</div>`;
+        });
       h += '</div>';
     });
     h += '</div>';
@@ -342,6 +320,9 @@
     }
     post(msg);
   });
+
+  // arrastar os cartões de conta (seção IAs) para mudar a ordem de uso
+  if (U.wireAccountDrag) U.wireAccountDrag(root, (m) => post(multi ? { ...m, kind: 'ais' } : m));
 
   window.addEventListener('message', (ev) => {
     if (!ev.data || typeof ev.data !== 'object') return;

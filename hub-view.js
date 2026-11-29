@@ -134,6 +134,11 @@ class HubView {
         return p.connectOtherAi();
       case 'manageAccounts':
         return p.manageAccounts(m.id);
+      case 'reorderAccounts':
+      case 'useAccount':
+      case 'addAccount':
+      case 'removeAccount':
+        return p.accountAction(m);
       case 'login':
         return p.login(m.id);
       case 'toggleProvider':

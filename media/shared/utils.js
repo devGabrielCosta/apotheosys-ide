@@ -123,7 +123,89 @@
     return String(node.tagName || '').toLowerCase() + parts.join('');
   }
 
+  // ---------- contas de cada IA (Central e painel lateral) ----------
+  // Lista de cartões: cada conta com as barras dela. Arrastar pela alça muda a ordem de uso.
+  // p.accounts: [{ id, pos, label, inUse, exhausted, until, five, week, extra, ago }]
+  // barHtml(util) desenha uma barra no estilo da página que chamou.
+  function accountsHtml(p, barHtml) {
+    const list = Array.isArray(p.accounts) ? p.accounts : [];
+    if (!list.length || p.status !== 'connected' || p.enabled === false) return '';
+    const pid = esc(p.id);
+    const pct = (v) => (v == null ? '–' : Math.round(clamp01(v) * 100) + '%');
+    const machineWide = p.id === 'gemini';
+    let h = `<div class="acct-list" data-prov="${pid}">`;
+    h += `<div class="acct-list-h"><span>Contas${list.length > 1 ? ' · arraste para mudar a ordem de uso' : ''}</span><button type="button" class="linkbtn" data-key="acct-add-${pid}" data-a="addAccount" data-id="${pid}">+ conta</button></div>`;
+    list.forEach((x) => {
+      const key = `${p.id}:${x.id}`;
+      const st = x.exhausted ? 'sem cota' + (x.until ? ', volta ' + x.until : '') : x.inUse ? 'em uso' : '';
+      h += `<div class="acct-card${x.inUse ? ' in-use' : ''}${x.exhausted ? ' out' : ''}" draggable="${list.length > 1 ? 'true' : 'false'}" data-acct="${esc(x.id)}" title="${esc(x.ago ? 'uso lido ' + x.ago : 'lendo o uso desta conta…')}">`;
+      h += '<div class="acct-card-row">';
+      if (list.length > 1) h += '<span class="acct-grip" aria-hidden="true">⠿</span>';
+      h += `<span class="acct-pos">${esc(String(x.pos))}</span><b class="acct-label">${esc(x.label)}</b>`;
+      if (st) h += `<span class="acct-st${x.exhausted ? ' q-out' : ''}">${esc(st)}</span>`;
+      h += '<span class="grow"></span>';
+      if (!x.inUse) h += `<button type="button" class="linkbtn" data-key="acct-use-${esc(key)}" data-a="useAccount" data-id="${esc(key)}">usar agora</button>`;
+      if (x.id !== 'machine') h += `<button type="button" class="acct-x" data-key="acct-rm-${esc(key)}" data-a="removeAccount" data-id="${esc(key)}" title="Remover esta conta" aria-label="Remover a conta ${esc(x.label)}">×</button>`;
+      h += '</div>';
+      const reading = x.five == null && x.week == null && !x.exhausted;
+      // o Codex não informa o uso da assinatura
+      if (reading) h += `<div class="acct-reading">${p.id === 'gpt' ? 'o Codex não mostra o uso da conta' : 'lendo o uso…'}</div>`;
+      else {
+        const rows = [
+          ['5h', x.five],
+          ['Semana', x.week],
+        ];
+        if (x.extra != null) rows.push(['Claude/GPT', x.extra]);
+        rows.forEach(([label, v]) => {
+          if (v == null) return;
+          h += `<div class="lim-row acct-lim"><span>${esc(label)}</span><span>${esc(pct(v))}</span></div>${barHtml(clamp01(v))}`;
+        });
+      }
+      h += '</div>';
+    });
+    if (list.length > 1) h += `<div class="acct-hint">${machineWide ? 'A ordem do Gemini vale para a máquina toda.' : 'A ordem vale para esta janela.'} Quando a conta em uso acaba, segue a próxima.</div>`;
+    return h + '</div>';
+  }
+
+  // arrastar e soltar os cartões de conta; ao soltar, manda a nova ordem
+  function wireAccountDrag(root, post) {
+    let dragged = null;
+    root.addEventListener('dragstart', (e) => {
+      const card = e.target.closest && e.target.closest('.acct-card[draggable="true"]');
+      if (!card) return;
+      dragged = card;
+      card.classList.add('dragging');
+      try {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', card.dataset.acct);
+      } catch {}
+    });
+    root.addEventListener('dragover', (e) => {
+      if (!dragged) return;
+      const card = e.target.closest && e.target.closest('.acct-card');
+      if (!card || card === dragged || card.parentNode !== dragged.parentNode) return;
+      e.preventDefault();
+      const r = card.getBoundingClientRect();
+      const before = e.clientY < r.top + r.height / 2;
+      card.parentNode.insertBefore(dragged, before ? card : card.nextSibling);
+    });
+    root.addEventListener('drop', (e) => {
+      if (dragged) e.preventDefault();
+    });
+    root.addEventListener('dragend', () => {
+      if (!dragged) return;
+      const list = dragged.closest('.acct-list');
+      dragged.classList.remove('dragging');
+      dragged = null;
+      if (!list) return;
+      const order = [...list.querySelectorAll('.acct-card')].map((c) => c.dataset.acct);
+      post({ type: 'reorderAccounts', id: list.dataset.prov, order: order.join(',') });
+    });
+  }
+
   window.ApoUtils = {
+    accountsHtml,
+    wireAccountDrag,
     esc,
     cssEsc,
     normText,

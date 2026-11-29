@@ -454,19 +454,91 @@ body.hub-page {
   color: var(--vscode-editorWarning-foreground, var(--muted));
 }
 
-/* outras contas da fila (Claude, GPT, Gemini) */
-.acct-others {
+/* contas de cada IA: cartões com as barras de cada conta; arrastar muda a ordem de uso */
+.acct-list {
   margin-top: 6px;
-  padding-top: 5px;
-  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
-.acct-others-h {
+.acct-list-h {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 0.8em;
+}
+.acct-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 8px 7px;
+  background: color-mix(in srgb, var(--soft) 40%, transparent);
+}
+.acct-card[draggable='true'] {
+  cursor: grab;
+}
+.acct-card.in-use {
+  border-color: color-mix(in srgb, var(--apo-cyan, #4fc1ff) 60%, var(--border));
+}
+.acct-card.out {
+  opacity: 0.7;
+}
+.acct-card.dragging {
+  opacity: 0.45;
+  border-style: dashed;
+}
+.acct-card-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 3px;
+}
+.acct-grip {
+  color: var(--muted);
+  cursor: grab;
+  user-select: none;
+}
+.acct-pos {
+  min-width: 16px;
+  height: 16px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.72em;
+  background: var(--soft);
+  color: var(--muted);
+}
+.acct-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.acct-st {
+  font-size: 0.78em;
+  color: var(--apo-cyan, #4fc1ff);
+}
+.acct-st.q-out {
+  color: var(--warn);
+}
+.acct-card-row .grow {
+  flex: 1;
+}
+.acct-x {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 0 2px;
+}
+.acct-x:hover {
+  color: var(--fg);
+}
+.acct-reading,
+.acct-hint {
   color: var(--muted);
   font-size: 0.78em;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  margin-bottom: 2px;
-}
-.acct-other.out {
-  opacity: 0.75;
 }
