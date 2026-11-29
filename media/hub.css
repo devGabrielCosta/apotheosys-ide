@@ -453,3 +453,20 @@ body.hub-page {
 .lim-fc.soon {
   color: var(--vscode-editorWarning-foreground, var(--muted));
 }
+
+/* outras contas da fila (Claude, GPT, Gemini) */
+.acct-others {
+  margin-top: 6px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--border);
+}
+.acct-others-h {
+  color: var(--muted);
+  font-size: 0.78em;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 2px;
+}
+.acct-other.out {
+  opacity: 0.75;
+}

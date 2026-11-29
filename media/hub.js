@@ -15,6 +15,25 @@
     return Math.min(1, Math.max(0, n));
   }
 
+  // as outras contas da fila (Claude, GPT, Gemini), cada uma com a % de uso dela
+  function otherAccounts(p, off, barHtml) {
+    const others = (p.accounts || []).filter((x) => !x.inUse);
+    if (off || p.status !== 'connected' || !others.length) return '';
+    const pct = (v) => (v == null ? '–' : Math.round(v * 100) + '%');
+    let h = '<div class="acct-others"><div class="acct-others-h">Outras contas na fila</div>';
+    others.forEach((x) => {
+      const reading = x.five == null && x.week == null && !x.exhausted;
+      const txt = x.exhausted
+        ? 'sem cota' + (x.until ? ', volta ' + x.until : '')
+        : reading
+          ? 'lendo…'
+          : '5h ' + pct(x.five) + ' · semana ' + pct(x.week) + (x.extra != null ? ' · Claude/GPT ' + pct(x.extra) : '');
+      h += `<div class="lim-row acct-other${x.exhausted ? ' out' : ''}" title="${esc(x.ago ? 'lido ' + x.ago : 'ainda sem leitura')}"><span>${esc(String(x.pos))}. ${esc(x.label)}</span><span class="${x.exhausted ? 'q-out' : ''}">${esc(txt)}</span></div>`;
+      if (!x.exhausted && x.five != null) h += barHtml(Math.min(1, Math.max(0, Number(x.five) || 0)));
+    });
+    return h + '</div>';
+  }
+
   function bar(p) {
     const safe = clampRatio(p);
     const cls = safe > 0.8 ? ' warn' : safe > 0.5 ? ' mid' : '';
@@ -80,6 +99,7 @@
         h += `<div class="lim-row"><span>${esc(l.label)}</span><span class="${l.exhausted ? 'q-out' : ''}">${esc(txt)}</span></div>${bar(util)}`;
         if (l.forecast) h += `<div class="lim-fc${/acaba/.test(l.forecast) ? ' soon' : ''}">${esc(l.forecast)}</div>`;
       });
+      h += otherAccounts(p, off, bar);
       h += '</div>';
     });
     h += '<button type="button" class="linkbtn" data-key="usage" data-a="usage">ver uso detalhado</button></div>';

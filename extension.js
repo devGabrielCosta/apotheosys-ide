@@ -1604,10 +1604,12 @@ class ApotheosysProvider {
         account: ACCOUNT_PROVIDERS.includes(pv.id)
           ? (() => {
               const q = this.accountQueue(pv.id);
-              const id = this.activeAccountId(pv.id);
+              const id = this.usageAccountId(pv.id);
               return { label: this.accountLabel(pv.id, id), pos: q.indexOf(id) + 1, total: q.length };
             })()
           : null,
+        // todas as contas da fila, com a % de uso de cada uma
+        accounts: this.accountsSummary(pv.id),
       })),
       rulesActive: k.rulesOn ? this.rules.active(kbCwd).length : 0,
       memories: this.memory.all(kbCwd).length,
@@ -1763,10 +1765,11 @@ class ApotheosysProvider {
         account: ACCOUNT_PROVIDERS.includes(p.id)
           ? (() => {
               const q = this.accountQueue(p.id);
-              const id = this.activeAccountId(p.id);
+              const id = this.usageAccountId(p.id);
               return { label: this.accountLabel(p.id, id), pos: q.indexOf(id) + 1, total: q.length };
             })()
           : null,
+        accounts: this.accountsSummary(p.id),
       })),
     });
   }
@@ -2036,10 +2039,12 @@ class ApotheosysProvider {
   // (cada leitura é um spawn frio do CLI; o roteador e o failover só precisam de um saldo recente).
   refreshUsage(force) {
     this.usageInitialized = true;
+    this.refreshOtherAccountsUsage(force).catch((e) => this.output.appendLine(`[uso] contas: ${e.message}`));
     Object.keys(USAGE_FETCHERS).forEach((id) => {
       if (!this.connected(id) || this.usageFetch[id]) return;
-      // o uso guardado é de uma conta: se esta janela está em outra, lê de novo
-      const acct = ACCOUNT_PROVIDERS.includes(id) ? this.activeAccountId(id) : null;
+      // o uso guardado é de uma conta: se esta janela está em outra, lê de novo. No Gemini vale a
+      // conta cujo login está de fato no agy agora.
+      const acct = ACCOUNT_PROVIDERS.includes(id) ? this.usageAccountId(id) : null;
       let last = this.subUsage[id];
       if (last && acct && (last.account || MACHINE_ACCOUNT) !== acct) {
         this.subUsage = { ...this.subUsage, [id]: undefined };
@@ -2049,7 +2054,10 @@ class ApotheosysProvider {
       this.usageFetch[id] = USAGE_FETCHERS[id](PROVIDERS[id].exe(config()), acct ? this.acctStore().env(id, acct) : undefined)
         .then((u) => {
           if (u.ok) {
-            if (acct) u.account = acct;
+            if (acct) {
+              u.account = acct;
+              this.rememberAccountUsage(id, acct, u);
+            }
             this.subUsage = { ...this.subUsage, [id]: u };
             this.context.globalState.update('subUsage', this.subUsage);
           } else this.output.appendLine(`[uso] não consegui ler o /usage do ${PROVIDERS[id].name}`);
@@ -2062,6 +2070,125 @@ class ApotheosysProvider {
         });
     });
     this.postSubUsage();
+  }
+
+  // ---------- uso de todas as contas (Central mostra a % de cada uma) ----------
+  // a conta cujo uso a leitura normal enxerga: no Gemini, a que tem o login no agy agora
+  usageAccountId(provider) {
+    if (provider !== 'gemini') return this.activeAccountId(provider);
+    const st = this.accountState('gemini');
+    const applied = (st && st.get('apotheosys.geminiApplied')) || MACHINE_ACCOUNT;
+    return this.acctStore().get('gemini', applied) ? applied : MACHINE_ACCOUNT;
+  }
+
+  // resumo guardado por conta: { five, week, extra (Claude/GPT via agy), at }
+  rememberAccountUsage(provider, id, u) {
+    const root = this.parent || this;
+    const pick = (wins, key) => {
+      const w = (wins || []).find((x) => x.key === key);
+      return w && Number.isFinite(Number(w.utilization)) ? Number(w.utilization) : null;
+    };
+    let five = null;
+    let week = null;
+    let extra = null;
+    if (provider === 'gemini') {
+      const groups = u.groups || [];
+      const gem = groups.find((g) => /gemini/i.test(g.name)) || groups[0];
+      const other = groups.find((g) => g !== gem);
+      five = pick(gem && gem.windows, 'five_hour');
+      week = pick(gem && gem.windows, 'seven_day');
+      extra = pick(other && other.windows, 'five_hour');
+    } else {
+      five = pick(u.windows, 'five_hour');
+      week = pick(u.windows, 'seven_day');
+    }
+    const all = { ...(root.context.globalState.get('apotheosys.accountUsage', {}) || {}), [`${provider}:${id}`]: { five, week, extra, at: Date.now() } };
+    root.context.globalState.update('apotheosys.accountUsage', all);
+  }
+
+  accountUsageOf(provider, id) {
+    const root = this.parent || this;
+    return ((root.context && root.context.globalState.get('apotheosys.accountUsage', {})) || {})[`${provider}:${id}`] || null;
+  }
+
+  // Lê o uso das contas que não estão em uso. Claude: pela pasta de cada conta (não afeta nada).
+  // Gemini: troca o login por alguns segundos, lê e devolve; só com a janela parada e a cada 10 min.
+  async refreshOtherAccountsUsage(force) {
+    if (this._otherUsageBusy) return;
+    this._otherUsageBusy = true;
+    let changed = false;
+    try {
+      for (const provider of ['claude', 'gemini']) {
+        if (!this.connected(provider) || !USAGE_FETCHERS[provider]) continue;
+        const inUse = this.usageAccountId(provider);
+        const ids = this.accountQueue(provider).filter((id) => id !== inUse);
+        if (!ids.length) continue;
+        const maxAge = provider === 'gemini' ? 10 * 60000 : force ? 5 * 60000 : 60000;
+        const stale = ids.filter((id) => {
+          const u = this.accountUsageOf(provider, id);
+          return !u || Date.now() - u.at > maxAge;
+        });
+        if (!stale.length) continue;
+        const exe = PROVIDERS[provider].exe(config());
+        if (provider === 'claude') {
+          for (const id of stale) {
+            const u = await USAGE_FETCHERS.claude(exe, this.acctStore().env('claude', id)).catch(() => null);
+            if (u && u.ok) {
+              this.rememberAccountUsage('claude', id, u);
+              changed = true;
+            }
+          }
+          continue;
+        }
+        if (!this.geminiAccountsSupported() || this.engineBusy() || this.compacting) continue;
+        const st = this.accountState('gemini');
+        const applied = this.usageAccountId('gemini');
+        // guarda o login em uso (o agy pode ter renovado) antes de emprestar o lugar
+        if (!(await this.saveGeminiLogin(applied).catch(() => false))) continue;
+        try {
+          for (const id of stale) {
+            if (!(await this.loadGeminiLogin(id).catch(() => false))) continue;
+            const u = await USAGE_FETCHERS.gemini(exe).catch(() => null);
+            if (u && u.ok) {
+              this.rememberAccountUsage('gemini', id, u);
+              changed = true;
+            }
+          }
+        } finally {
+          await this.loadGeminiLogin(applied).catch((e) => this.output.appendLine(`[uso] Gemini: não devolvi o login em uso: ${e.message}`));
+          if (st) await st.update('apotheosys.geminiApplied', applied);
+        }
+      }
+    } finally {
+      this._otherUsageBusy = false;
+      if (changed) {
+        this.postProviders();
+        this.scheduleSideViews();
+        if (this.hub && this.hub.refresh) this.hub.refresh();
+      }
+    }
+  }
+
+  // lista para a Central: todas as contas da fila, com a % de cada uma
+  accountsSummary(provider) {
+    if (!ACCOUNT_PROVIDERS.includes(provider)) return [];
+    const inUse = this.usageAccountId(provider);
+    return this.accountQueue(provider).map((id, i) => {
+      const a = this.acctStore().get(provider, id) || { label: id };
+      const u = this.accountUsageOf(provider, id);
+      return {
+        id,
+        pos: i + 1,
+        label: a.label,
+        inUse: id === inUse,
+        exhausted: this.acctStore().isExhausted(provider, id),
+        until: a.exhaustedUntil ? untilText(a.exhaustedUntil) : '',
+        five: u ? u.five : null,
+        week: u ? u.week : null,
+        extra: u ? u.extra : null,
+        ago: u ? timeAgo(new Date(u.at).toISOString()) : '',
+      };
+    });
   }
 
   async onProvidersChanged() {
@@ -3450,6 +3577,8 @@ class ApotheosysProvider {
   }
 
   async createEngine(resumeFrom) {
+    // conta Google da vez no agy (troca o login antes de o agy subir)
+    await this.applyGeminiCredential().catch((e) => this.output.appendLine(`[contas] Gemini: ${e.message}`));
     let bridgeInfo = null;
     try {
       bridgeInfo = await this.ensureIdeBridge();
@@ -3667,6 +3796,8 @@ class ApotheosysProvider {
           // outra conta da mesma IA na fila desta janela: o membro recomeça nela no próximo uso
           if (this.rotateAccount(quotaKey, this.quota(quotaKey).until || null)) {
             if (engine && engine.resetMember) engine.resetMember(id);
+            // Gemini: troca o login do agy já, antes de o membro subir de novo
+            if (quotaKey === 'gemini') this.applyGeminiCredential().catch((e) => this.output.appendLine(`[contas] Gemini: ${e.message}`));
             return;
           }
           this.forceExhausted(quotaKey, 'deu erro de limite', this.quota(quotaKey).until || null);
@@ -4495,31 +4626,119 @@ class ApotheosysProvider {
     return (this.parent || this).accountStoreOverride || accountStore;
   }
 
-  accountQueue(provider) {
+  // Claude e GPT: fila e conta da vez de cada janela (workspaceState).
+  // Gemini: da máquina (globalState), porque o agy tem um login só para a máquina toda.
+  accountState(provider) {
     const root = this.parent || this;
-    const ws = root.context && root.context.workspaceState;
-    const saved = ((ws && ws.get('apotheosys.accountQueue', {})) || {})[provider];
+    return (root.context && (provider === 'gemini' ? root.context.globalState : root.context.workspaceState)) || null;
+  }
+
+  accountQueue(provider) {
+    const st = this.accountState(provider);
+    const saved = ((st && st.get('apotheosys.accountQueue', {})) || {})[provider];
     return orderQueue(this.acctStore().list(provider), saved);
   }
 
   async saveAccountQueue(provider, queue) {
-    const root = this.parent || this;
-    const ws = root.context && root.context.workspaceState;
-    if (!ws) return;
-    const all = { ...(ws.get('apotheosys.accountQueue', {}) || {}), [provider]: queue };
-    await ws.update('apotheosys.accountQueue', all);
+    const st = this.accountState(provider);
+    if (!st) return;
+    const all = { ...(st.get('apotheosys.accountQueue', {}) || {}), [provider]: queue };
+    await st.update('apotheosys.accountQueue', all);
   }
 
-  // a conta em uso nesta janela: fica a mesma até bater o limite ou você trocar a fila
+  // a conta em uso: fica a mesma até bater o limite ou você trocar a fila
   activeAccountId(provider) {
     if (!ACCOUNT_PROVIDERS.includes(provider)) return null;
     const root = this.parent || this;
     root.activeAccounts = root.activeAccounts || {};
     const q = this.accountQueue(provider);
-    let id = root.activeAccounts[provider];
+    const st = provider === 'gemini' ? this.accountState(provider) : null;
+    let id = st ? st.get('apotheosys.geminiActive') : root.activeAccounts[provider];
     if (!id || !q.includes(id)) id = activeAccount(q, (x) => this.acctStore().isExhausted(provider, x)) || q[0] || MACHINE_ACCOUNT;
     root.activeAccounts[provider] = id;
     return id;
+  }
+
+  setActiveAccount(provider, id) {
+    const root = this.parent || this;
+    root.activeAccounts = root.activeAccounts || {};
+    root.activeAccounts[provider] = id || null;
+    if (provider === 'gemini') {
+      const st = this.accountState('gemini');
+      if (st) st.update('apotheosys.geminiActive', id || undefined);
+    }
+  }
+
+  // ---------- login do Google do agy: guardar e trocar (Windows) ----------
+  geminiAccountsSupported() {
+    return process.platform === 'win32';
+  }
+
+  async agyCred(op, payload) {
+    const root = this.parent || this;
+    const script = path.join(root.context.extensionPath, 'lib', 'wincred.ps1');
+    const r = await proc.run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Op', op, '-Target', 'gemini:antigravity'], {
+      timeoutMs: 30000,
+      input: payload ? JSON.stringify(payload) : undefined,
+    });
+    if (r.code !== 0) throw new Error(((r.err || r.out || '') + '').trim().slice(0, 300) || 'falha no Gerenciador de Credenciais do Windows');
+    return JSON.parse((r.out || '').trim() || '{}');
+  }
+
+  // o login fica criptografado no cofre da IDE (SecretStorage), nunca em arquivo comum
+  async saveGeminiLogin(id) {
+    const c = await this.agyCred('read');
+    if (!c.found || !c.blob) return false;
+    await (this.parent || this).context.secrets.store(`apotheosys.agyLogin.${id}`, JSON.stringify({ user: c.user, persist: c.persist, blob: c.blob }));
+    return true;
+  }
+
+  async loadGeminiLogin(id) {
+    const s = await (this.parent || this).context.secrets.get(`apotheosys.agyLogin.${id}`);
+    if (!s) return false;
+    await this.agyCred('write', JSON.parse(s));
+    return true;
+  }
+
+  // antes de iniciar o agy: põe no lugar o login da conta Google da vez (se mudou desde a última vez)
+  async applyGeminiCredential() {
+    if (!this.geminiAccountsSupported() || this.acctStore().list('gemini').length < 2) return;
+    const st = this.accountState('gemini');
+    if (!st) return;
+    const want = this.activeAccountId('gemini');
+    const applied = st.get('apotheosys.geminiApplied', MACHINE_ACCOUNT);
+    if (want === applied) return;
+    // guarda o login da conta que sai (o agy pode ter renovado o token dela)
+    await this.saveGeminiLogin(applied).catch((e) => this.output.appendLine(`[contas] Gemini: não guardei o login de ${applied}: ${e.message}`));
+    if (!(await this.loadGeminiLogin(want))) {
+      this.output.appendLine(`[contas] Gemini: a conta ${want} ainda não tem login salvo; seguindo com a atual`);
+      return;
+    }
+    await st.update('apotheosys.geminiApplied', want);
+    this.output.appendLine(`[contas] Gemini agora usa a conta "${this.accountLabel('gemini', want)}"`);
+  }
+
+  // Login de uma conta Google: guarda o login atual, deixa o agy sem login para o Google pedir a
+  // conta nova no navegador, guarda o login novo e devolve o que estava em uso.
+  async geminiLoginFlow(id, label) {
+    if (!this.geminiAccountsSupported()) {
+      vscode.window.showInformationMessage('Várias contas Google no Gemini funcionam no Windows por enquanto.');
+      return null;
+    }
+    const st = this.accountState('gemini');
+    const applied = (st && st.get('apotheosys.geminiApplied', MACHINE_ACCOUNT)) || MACHINE_ACCOUNT;
+    const before = await this.agyCred('read');
+    if (before.found && !(await this.saveGeminiLogin(applied))) throw new Error('não consegui guardar o login atual do Gemini; nada foi alterado');
+    await this.agyCred('delete');
+    let r = null;
+    try {
+      r = await this.uiLogin('gemini', undefined, label);
+      if (r && !(await this.saveGeminiLogin(id))) r = null;
+    } finally {
+      // volta o login que estava em uso; a conta nova entra na fila
+      if (before.found) await this.loadGeminiLogin(applied).catch((e) => vscode.window.showWarningMessage(`Não consegui devolver o login anterior do Gemini (${e.message}). Entre de novo em Conectar.`));
+    }
+    return r;
   }
 
   accountEnv(provider) {
@@ -4542,7 +4761,7 @@ class ApotheosysProvider {
     this.acctStore().markExhausted(provider, cur, until || Date.now() / 1000 + 3600);
     const next = activeAccount(q, (x) => this.acctStore().isExhausted(provider, x));
     if (!next || next === cur) return false;
-    root.activeAccounts[provider] = next;
+    this.setActiveAccount(provider, next);
     // limites e uso lidos eram da conta anterior
     delete this.forcedLimits[provider];
     if (this.subUsage && this.subUsage[provider]) this.subUsage = { ...this.subUsage, [provider]: undefined };
@@ -4585,7 +4804,7 @@ class ApotheosysProvider {
         };
       });
       return [
-        { label: `Fila de ${name} nesta janela (de cima para baixo)`, kind: vscode.QuickPickItemKind.Separator },
+        { label: `Fila de ${name} ${provider === 'gemini' ? 'nesta máquina' : 'nesta janela'} (de cima para baixo)`, kind: vscode.QuickPickItemKind.Separator },
         ...items,
         { label: '', kind: vscode.QuickPickItemKind.Separator },
         { label: `$(add) Adicionar conta de ${name}`, action: 'add' },
@@ -4621,8 +4840,8 @@ class ApotheosysProvider {
       if (item.action === 'add') return this.addAccount(provider);
       const a = this.acctStore().get(provider, item.id);
       const acts = [
-        { label: '$(play) Usar agora nesta janela', act: 'use' },
-        ...(a.machine ? [] : [{ label: '$(sign-in) Fazer login nesta conta', description: 'abre o login no terminal', act: 'login' }]),
+        { label: provider === 'gemini' ? '$(play) Usar agora' : '$(play) Usar agora nesta janela', act: 'use' },
+        ...(a.machine ? [] : [{ label: '$(sign-in) Fazer login nesta conta', description: 'abre o login no navegador', act: 'login' }]),
         { label: '$(edit) Renomear', act: 'rename' },
       ];
       const pick = await vscode.window.showQuickPick(acts, { placeHolder: a.label });
@@ -4642,68 +4861,43 @@ class ApotheosysProvider {
 
   async addAccount(provider) {
     const name = QUOTA_NAME[provider];
-    if (provider === 'gemini') {
-      const ok = await vscode.window.showWarningMessage(
-        'Várias contas Google no Gemini é experimental.',
-        {
-          modal: true,
-          detail:
-            'O Antigravity guarda o login num lugar só da máquina. O Apotheosys confere antes se esta versão do agy separa a conta nova; se não separar, ele cancela sem fazer login e nada muda. ' +
-            'Mesmo assim, se depois do login a sua conta Google de sempre trocar, é só entrar nela de novo em Conectar.',
-        },
-        'Continuar'
-      );
-      if (ok !== 'Continuar') return;
-    }
-    const label = await vscode.window.showInputBox({ prompt: `Nome para a nova conta de ${name}`, placeHolder: 'ex.: trabalho, pessoal 2, cliente X' });
-    if (label === undefined) return;
-    const a = this.acctStore().add(provider, label);
-    if (provider === 'gemini' && !(await this.geminiScopeIsolated(a.id))) {
-      this.acctStore().remove(provider, a.id);
-      vscode.window.showWarningMessage(
-        'O Antigravity desta máquina ainda não separa contas: com a conta nova ele continuou na sua conta Google de sempre. Cancelei sem fazer login, nada foi alterado. Quando o agy ganhar esse suporte, isto passa a funcionar sozinho.'
-      );
+    if (provider === 'gemini' && !this.geminiAccountsSupported()) {
+      vscode.window.showInformationMessage('Várias contas Google no Gemini funcionam no Windows por enquanto.');
       return;
     }
-    const q = this.accountQueue(provider);
-    await this.saveAccountQueue(provider, q);
+    const label = await vscode.window.showInputBox({ prompt: `Nome para a nova conta de ${name}`, placeHolder: provider === 'gemini' ? 'ex.: pessoal, trabalho, estudos' : 'ex.: trabalho, pessoal 2, cliente X' });
+    if (label === undefined) return;
+    const a = this.acctStore().add(provider, label);
+    await this.saveAccountQueue(provider, this.accountQueue(provider));
     this.loginAccount(provider, a.id);
   }
 
-  // Conta Google extra (experimental): antes de logar, a conta nova tem que aparecer DESLOGADA.
-  // Se aparecer logada, o agy ignorou o escopo e está lendo a conta da máquina; logar ali poderia
-  // trocar a conta da máquina, então não seguimos.
-  async geminiScopeIsolated(id) {
-    const p = PROVIDERS.gemini;
-    const env = this.acctStore().env('gemini', id);
-    const r = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Conferindo se o Antigravity separa contas…' }, () =>
-      p.detect(p.exe(config()), { ...this.detectCtx(p), env }).catch(() => null)
-    );
-    const isolated = !!r && r.status !== 'connected' && r.status !== 'missing';
-    this.output.appendLine(`[contas] Gemini: escopo ${isolated ? 'separado' : 'não separado'} (${r ? r.status : 'sem resposta'})`);
-    return isolated;
-  }
-
-  // login de uma conta extra: o CLI roda com a pasta daquela conta, a da máquina não muda
+  // login de uma conta extra pela interface. Claude e GPT: o CLI roda com a pasta daquela conta.
+  // Gemini: o agy pede a conta nova no navegador e o login dela fica guardado no cofre da IDE.
   loginAccount(provider, id) {
     const a = this.acctStore().get(provider, id);
-    if (!PROVIDERS[provider] || !a || a.machine) return;
-    this.uiLogin(provider, this.acctStore().env(provider, id), a.label).then(
-      async (r) => {
-        if (!r) return;
-        this.acctStore().update(provider, id, { email: r.email || '', plan: r.plan || '', checkedAt: Date.now() });
-        // Gemini (experimental): a conta da máquina tem que continuar logada depois do login da extra
-        if (provider === 'gemini') {
-          const p = PROVIDERS.gemini;
-          const machine = await p.detect(p.exe(config()), { ...this.detectCtx(p), env: {} }).catch(() => null);
-          if (!machine || machine.status !== 'connected')
-            vscode.window.showWarningMessage('Depois do login da conta nova, o Antigravity da máquina ficou sem login. Entre de novo na sua conta Google de sempre em Conectar.');
+    if (!PROVIDERS[provider] || !a) return;
+    if (a.machine && provider !== 'gemini') return;
+    const go = provider === 'gemini' ? this.geminiLoginFlow(id, a.label) : this.uiLogin(provider, this.acctStore().env(provider, id), a.label);
+    go.then(
+      (r) => {
+        if (!r) {
+          // conta nova que nunca logou: não fica na lista
+          if (!a.machine && !a.email && !a.checkedAt) this.acctStore().remove(provider, id);
+          this.postProviders();
+          this.scheduleSideViews();
+          return;
         }
-        vscode.window.showInformationMessage(`A conta "${a.label}" entrou na fila de contas de ${PROVIDERS[provider].name} desta janela.`);
+        this.acctStore().update(provider, id, { email: r.email || '', plan: r.plan || '', checkedAt: Date.now() });
+        const where = provider === 'gemini' ? 'na fila de contas Google' : `na fila de contas de ${PROVIDERS[provider].name} desta janela`;
+        vscode.window.showInformationMessage(`A conta "${a.label}" está pronta e entrou ${where}.`);
         this.postProviders();
         this.scheduleSideViews();
       },
-      (e) => this.output.appendLine(`[contas] login de ${a.label}: ${e.message}`)
+      (e) => {
+        vscode.window.showWarningMessage(`Não deu para conectar a conta "${a.label}": ${e.message}`);
+        this.output.appendLine(`[contas] login de ${a.label}: ${e.message}`);
+      }
     );
   }
 
@@ -4712,9 +4906,11 @@ class ApotheosysProvider {
     const root = this.parent || this;
     root.activeAccounts = root.activeAccounts || {};
     const prev = this.activeAccountId(provider);
-    root.activeAccounts[provider] = id || null;
+    this.setActiveAccount(provider, id || null);
     const now = this.activeAccountId(provider);
     if (id) this.acctStore().clearExhausted(provider, id);
+    // Gemini: troca o login do agy já, para a Central e as leituras de uso mostrarem a conta certa
+    if (provider === 'gemini') await this.applyGeminiCredential().catch((e) => this.output.appendLine(`[contas] Gemini: ${e.message}`));
     delete this.forcedLimits[provider];
     if (this.subUsage && this.subUsage[provider]) this.subUsage = { ...this.subUsage, [provider]: undefined };
     if (provider === 'claude') this.liveLimits = {};

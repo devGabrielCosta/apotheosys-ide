@@ -80,21 +80,28 @@ test('conectar e instalar são pela interface: nada abre terminal', () => {
   assert.match(ext, /'Colar código'/);
 });
 
-test('Gemini com várias contas (experimental): escopo do agy e conferência antes de logar', () => {
+test('Gemini com várias contas: o login de cada conta Google fica no cofre da IDE e é trocado no agy', () => {
   const { home, store } = tmpStore();
   try {
     const g = store.add('gemini', 'pessoal 2');
-    // o agy recebe um nome de escopo, não uma pasta
-    assert.deepEqual(store.env('gemini', g.id), { ANTIGRAVITY_CREDENTIAL_SCOPE: `apotheosys-${g.id}` });
-    assert.deepEqual(store.env('gemini', MACHINE), {});
+    // nada de variável de ambiente: a troca é do login guardado do agy
+    assert.deepEqual(store.env('gemini', g.id), {});
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
-  const ext = fs.readFileSync(path.join(__dirname, '..', 'extension.js'), 'utf8');
-  // se a conta nova já aparece logada, o agy ignorou o escopo: cancela sem logar
-  assert.match(ext, /const isolated = !!r && r\.status !== 'connected' && r\.status !== 'missing';/);
-  assert.match(ext, /provider === 'gemini' && !\(await this\.geminiScopeIsolated\(a\.id\)\)/);
-  // o motor do Gemini, os membros agy/agyc e a ponte ask_gemini recebem a conta da vez
-  assert.match(ext, /agy: \(\) => this\.accountEnv\('gemini'\), agyc: \(\) => this\.accountEnv\('gemini'\)/);
-  assert.match(ext, /env: \{ \.\.\.this\.accountEnv\('gemini'\), AGY_PATH/);
+  const root = path.join(__dirname, '..');
+  const ext = fs.readFileSync(path.join(root, 'extension.js'), 'utf8');
+  // login guardado no SecretStorage da IDE, nunca em arquivo comum
+  const has = (src, s) => assert.ok(src.includes(s), `faltou: ${s}`);
+  has(ext, 'context.secrets.store(`apotheosys.agyLogin.${id}`');
+  // antes de o agy subir, entra o login da conta da vez
+  has(ext, 'await this.applyGeminiCredential()');
+  // login de conta nova: guarda o atual e devolve no fim, mesmo se cancelar
+  has(ext, 'if (before.found && !(await this.saveGeminiLogin(applied))) throw');
+  has(ext, 'if (before.found) await this.loadGeminiLogin(applied)');
+  // fila do Gemini é da máquina
+  has(ext, "provider === 'gemini' ? root.context.globalState : root.context.workspaceState");
+  // o script do cofre do Windows lê o segredo pelo stdin, nunca pela linha de comando
+  const ps = fs.readFileSync(path.join(root, 'lib', 'wincred.ps1'), 'utf8');
+  has(ps, '[Console]::In.ReadToEnd()');
 });
