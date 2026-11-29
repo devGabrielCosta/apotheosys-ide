@@ -190,7 +190,7 @@ function selfImproveSection(access, ideControl, kb) {
   }
   lines.push(
     '- Conectar IAs: `ai_providers` mostra o status; conduza com `ai_connect_guide`, `ai_connect_check`, `vault_request` e `ai_connect_save`.',
-    '- Quando houver só uma IA conectada e for natural, ofereça em uma linha: "Quer conectar outra IA? Posso te ajudar, me diz qual". Não insista se o usuário recusar.'
+    '- Quando houver só uma IA conectada e for natural, lembre em uma linha que dá para conectar outra IA ou outra conta pelo botão "Conectar outra IA" na Central (seção IAs). A conexão é feita pela interface; só conduza pelo chat se o usuário pedir ajuda. Não insista se o usuário recusar.'
   );
   if (access && access.level === 'plan') lines.push('- Em "Só planejar" não altere nada: apenas descreva o que faria.');
   return lines.join('\n') + '\n';

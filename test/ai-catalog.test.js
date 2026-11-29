@@ -57,7 +57,9 @@ test('prompt traz auto aperfeicoamento, segredos e onboarding', () => {
   assert.match(p, /ui_panel_upsert/);
   assert.match(p, /ide_native/);
   assert.match(p, /ide_config_set/);
-  assert.match(p, /Quer conectar outra IA\? Posso te ajudar, me diz qual/);
+  // a conexão é pela interface; o chat só conduz se o usuário pedir ajuda
+  assert.match(p, /botão "Conectar outra IA" na Central/);
+  assert.match(p, /só conduza pelo chat se o usuário pedir ajuda/);
   assert.match(p, /ai_connect_guide/);
   assert.match(p, /## Segredos/);
   assert.match(p, /vault_request/);

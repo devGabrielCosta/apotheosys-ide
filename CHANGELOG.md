@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.8.1
+
+**Conectar pela interface**
+- "Conectar outra IA" abre um menu com o que dá para fazer com cada IA: instalar, conectar ou adicionar outra conta. Antes isso ia para o chat; agora o chat só entra se você escolher "Pedir ajuda no chat".
+
 ## 2.8.0
 
 **Claude via Antigravity no modo unificado**

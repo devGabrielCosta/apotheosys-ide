@@ -1119,8 +1119,31 @@ class ApotheosysProvider {
     await this.prompt(text, false, null, []);
   }
 
-  connectOtherAi() {
-    return this.promptInChat('Quero conectar outra IA');
+  // Conectar é pela interface: instalar, fazer login ou adicionar outra conta. O chat só entra se
+  // o usuário pedir ajuda.
+  async connectOtherAi() {
+    const items = [];
+    Object.values(PROVIDERS).forEach((pv) => {
+      const st = (this.providers[pv.id] || {}).status || 'checking';
+      if (st === 'missing') items.push({ label: `$(cloud-download) Instalar ${pv.name}`, description: pv.via, run: () => this.install(pv.id) });
+      else if (st === 'disconnected') items.push({ label: `$(sign-in) Conectar ${pv.name}`, description: `abre o login do ${pv.via}`, run: () => this.login(pv.id) });
+      else if (st === 'connected') {
+        const extra = ACCOUNT_PROVIDERS.includes(pv.id);
+        items.push({
+          label: `$(check) ${pv.name}`,
+          description: extra ? `conectado · conta: ${this.accountLabel(pv.id)}` : 'conectado',
+          run: extra ? () => this.manageAccounts(pv.id) : null,
+        });
+        if (extra) items.push({ label: `$(person-add) Adicionar outra conta de ${pv.name}`, description: 'fica na fila de contas desta janela', run: () => this.addAccount(pv.id) });
+      } else items.push({ label: `$(sync~spin) ${pv.name}`, description: 'verificando…', run: null });
+    });
+    items.push(
+      { label: '', kind: vscode.QuickPickItemKind.Separator },
+      { label: '$(account) Ver todas as IAs e contas', run: () => this.openOverlay('accounts') },
+      { label: '$(comment-discussion) Pedir ajuda no chat', description: 'a IA explica o passo a passo', run: () => this.promptInChat('Quero conectar outra IA') }
+    );
+    const pick = await vscode.window.showQuickPick(items, { placeHolder: 'Conectar uma IA ou adicionar outra conta' });
+    if (pick && pick.run) return pick.run();
   }
 
   scheduleSideViews() {
