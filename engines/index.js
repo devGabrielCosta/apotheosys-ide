@@ -1,12 +1,13 @@
 'use strict';
 const { isLimitError } = require('../limits');
 
-const MEMBER_IDS = ['claude', 'codex', 'agy'];
-const ALIAS = { claude: 'claude', codex: 'codex', gpt: 'codex', agy: 'agy', gemini: 'agy', antigravity: 'agy' };
-const QUOTA_OF = { claude: 'claude', codex: 'gpt', agy: 'gemini' };
-const PROVIDER_OF = { claude: 'claude', codex: 'gpt', agy: 'gemini' };
-const ENGINE_NAME = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity', unified: 'Apotheosys' };
-const DEFAULT_MODEL = { claude: 'sonnet', codex: null, agy: null };
+// agyc: Claude pelo Antigravity (agy com os modelos Claude, cota separada "Claude e GPT")
+const MEMBER_IDS = ['claude', 'codex', 'agy', 'agyc'];
+const ALIAS = { claude: 'claude', codex: 'codex', gpt: 'codex', agy: 'agy', gemini: 'agy', antigravity: 'agy', agyc: 'agyc', agy3p: 'agyc' };
+const QUOTA_OF = { claude: 'claude', codex: 'gpt', agy: 'gemini', agyc: 'agy3p' };
+const PROVIDER_OF = { claude: 'claude', codex: 'gpt', agy: 'gemini', agyc: 'gemini' };
+const ENGINE_NAME = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity', agyc: 'Claude (via Antigravity)', unified: 'Apotheosys' };
+const DEFAULT_MODEL = { claude: 'sonnet', codex: null, agy: null, agyc: null };
 const CLAUDE_TOOLS = ['Task', 'Bash', 'PowerShell', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'TodoWrite', 'NotebookEdit'];
 const AGY_EFFORT = /-(low|medium|high|xhigh)$/;
 
@@ -104,6 +105,8 @@ function instanceOptions(id, req, deps, handlers) {
     addDirs: req.addDirs || [],
     log: deps.log || (() => {}),
     resume: req.resume || null,
+    // conta da vez: CLAUDE_CONFIG_DIR / CODEX_HOME de uma conta extra (vazio = conta da máquina)
+    env: (typeof deps.env === 'function' ? deps.env() : deps.env) || undefined,
     ...handlers,
   };
   if (id === 'claude') {
@@ -137,11 +140,11 @@ function effortRank(effort) {
 // o ensure respawna só quando ele sobe (descer mantém o processo e o cache).
 // O Antigravity (ACP) também troca com session/set_model; no Gemini o esforço vem embutido no id
 // do modelo (gemini-x-high), então os dois saem da chave e vão juntos no set_model.
-const LIVE_MODEL = new Set(['claude', 'agy']);
+const LIVE_MODEL = new Set(['claude', 'agy', 'agyc']);
 
 function liveModelOf(id, req) {
   if (id === 'claude') return req.model || null;
-  if (id === 'agy') return agyModel(req.model, req.effort);
+  if (id === 'agy' || id === 'agyc') return agyModel(req.model, req.effort);
   return null;
 }
 
@@ -271,7 +274,7 @@ class EngineRunner {
           this.lastModel = wantModel;
         } catch (e) {
           if (this.deps.log) this.deps.log(`[${id}] não consegui trocar para o modelo ${wantModel}: ${e.message}\n`);
-          if (id === 'agy') {
+          if (id === 'agy' || id === 'agyc') {
             // sem set_model nesta versão do agy: volta ao jeito antigo (reabre a sessão com o modelo na linha de comando)
             this.disposeLive();
             inst = await this.ensure(r);

@@ -61,6 +61,8 @@ class GeminiEngine {
       command: this.exe,
       args: this.args,
       cwd: o.cwd,
+      // conta da vez (CODEX_HOME de uma conta extra do GPT); vazio = conta da máquina
+      env: o.env || undefined,
       label: this.kind === 'gpt' ? 'codex-acp' : 'agy',
       log: o.log,
       onNotification: (method, params) => {

@@ -273,3 +273,35 @@ test('a regex de limite dos bridges MCP é idêntica à de limits.js', () => {
     assert.strictEqual(grab(src(`mcp/${b}.mjs`), 'LIMIT'), ref, b);
   });
 });
+
+test('modo unificado: Claude via Antigravity entra logo depois do Claude da assinatura, com cota própria', () => {
+  const { UnifiedEngine, modelsFromChoices } = require('../engines/unified');
+  const { QUOTA_OF, ENGINE_NAME, engineIdOf } = require('../engines/index');
+  assert.equal(QUOTA_OF.agyc, 'agy3p');
+  assert.equal(ENGINE_NAME.agyc, 'Claude (via Antigravity)');
+  assert.equal(engineIdOf('agyc'), 'agyc');
+  const choices = [
+    { value: 'gemini:gemini-4-neon', efforts: ['low', 'medium', 'high'] },
+    { value: 'gemini:gemini-3.8-flash', efforts: ['low', 'medium', 'high'] },
+    { value: 'gemini:claude-opus-5-5', efforts: ['low', 'medium', 'high'] },
+    { value: 'gemini:claude-sonnet-5-5', efforts: ['low', 'medium', 'high'] },
+  ];
+  const m = modelsFromChoices(choices);
+  // os modelos Claude do agy não viram "modelo Gemini"
+  assert.ok(!/claude/.test(JSON.stringify(m.agy)));
+  assert.equal(m.agyc.critico.model, 'claude-opus-5-5');
+  assert.equal(m.agyc.construcao.model, 'claude-sonnet-5-5');
+  const status = { claude: { exhausted: false, worst: 0.2 }, agy3p: { exhausted: false, worst: 0 }, gemini: { exhausted: false, worst: 0.9 }, gpt: { exhausted: false, worst: 0.3 } };
+  const u = new UnifiedEngine({ available: ['claude', 'gpt', 'gemini', 'agyc'], statusOf: (id) => status[QUOTA_OF[id]], choices, balance: false, log() {} });
+  const crit = u.plan('revise a arquitetura do módulo de pagamentos e decida');
+  assert.deepEqual(crit.order.map((x) => x.engine).slice(0, 2), ['claude', 'agyc']);
+  // assinatura do Claude sem cota: o Claude pelo Antigravity assume a frente
+  status.claude = { exhausted: true, worst: 1 };
+  const u2 = new UnifiedEngine({ available: ['claude', 'gpt', 'gemini', 'agyc'], statusOf: (id) => status[QUOTA_OF[id]], choices, balance: false, log() {} });
+  const p2 = u2.plan('implemente o filtro por data na listagem');
+  assert.equal(p2.order[0].engine, 'agyc');
+  assert.equal(p2.order[0].model, 'claude-sonnet-5-5');
+  // com @agyc o usuário escolhe ele
+  status.claude = { exhausted: false, worst: 0.1 };
+  assert.equal(new UnifiedEngine({ available: ['claude', 'agyc'], statusOf: (id) => status[QUOTA_OF[id]], choices, log() {} }).plan('@agyc revise isto').order[0].engine, 'agyc');
+});

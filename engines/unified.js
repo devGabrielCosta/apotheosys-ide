@@ -4,14 +4,17 @@ const { MEMBER_IDS, QUOTA_OF, ENGINE_NAME, engineIdOf, createEngine } = require(
 const TIERS = ['rapido', 'construcao', 'critico'];
 const TIER_NAME = { rapido: 'rápida', construcao: 'construção', critico: 'crítica' };
 const PREFERENCE = {
-  rapido: ['agy', 'claude', 'codex'],
-  construcao: ['claude', 'codex', 'agy'],
-  critico: ['claude', 'codex', 'agy'],
+  // Claude via Antigravity: logo depois do Claude da assinatura no que pede qualidade; por último na
+  // tier rápida, que não precisa de Claude
+  rapido: ['agy', 'claude', 'codex', 'agyc'],
+  construcao: ['claude', 'agyc', 'codex', 'agy'],
+  critico: ['claude', 'agyc', 'codex', 'agy'],
 };
 const DEFAULT_MODELS = {
   claude: { rapido: { model: 'haiku' }, construcao: { model: 'sonnet' }, critico: { model: 'opus', effort: 'high' } },
   codex: { rapido: { effort: 'low' }, construcao: { effort: 'medium' }, critico: { effort: 'high' } },
   agy: { rapido: {}, construcao: {}, critico: {} },
+  agyc: { rapido: { model: 'claude-sonnet-5-5', effort: 'low' }, construcao: { model: 'claude-sonnet-5-5', effort: 'medium' }, critico: { model: 'claude-opus-5-5', effort: 'high' } },
 };
 // Intenção primeiro, palavra-chave depois: "explique a arquitetura" é leitura (não decisão crítica)
 // e "o teste falhou?" é pergunta (não construção). Só verbo de ação manda para construção.
@@ -29,7 +32,7 @@ const QUESTION_START =
   /^\s*(como|o que|qual|quais|onde|por ?qu[eê]|quando|quem|quanto|ser[aá] que|existe|tem como|d[aá] (pra|para)|me (explica|explique|mostra|diz|fala|conta)|explica|explique|entend)/i;
 const EXPLAIN = /(expli[cq]|entend|o que (é|e|faz|significa)|como (funciona|é|e|t[aá]|est[aá])|por ?qu[eê]|resum|\bme (mostra|diz|fala|conta)\b)/i;
 const FAST = /(\bbusc|procur|\bach(e|ar)\b|\bonde\b|\blist|resum|expli[cq]|o que (é|e|faz)|\bleia\b|\bler\b|\bmape|\bmostr|\bqual\b|\bquais\b|quantos|tradu)/i;
-const FORCE = /(?:^|\s)@(claude|codex|gpt|gemini|agy|antigravity)\b/i;
+const FORCE = /(?:^|\s)@(claude|codex|gpt|gemini|agyc|agy|antigravity)\b/i;
 const MAX_CONTEXT = 12000;
 const MAX_ENTRY = 3000;
 const LIMIT_COOLDOWN_MS = 30 * 60 * 1000;
@@ -98,8 +101,19 @@ function effortFrom(choice, want) {
 
 function modelsFromChoices(choices) {
   const list = choices || [];
-  const out = { claude: {}, codex: {}, agy: {} };
-  const gem = list.filter((c) => /^gemini:/i.test(c.value));
+  const out = { claude: {}, codex: {}, agy: {}, agyc: {} };
+  // só os modelos Gemini do agy; os Claude de lá são do membro agyc
+  const gem = list.filter((c) => /^gemini:gemini/i.test(c.value));
+  const viaAgy = list.filter((c) => /^gemini:claude/i.test(c.value));
+  if (viaAgy.length) {
+    const sonnet = pick(viaAgy, /sonnet/i) || viaAgy[0];
+    const opus = pick(viaAgy, /opus/i) || sonnet;
+    out.agyc = {
+      rapido: { model: sonnet.value.slice(7), effort: 'low' },
+      construcao: { model: sonnet.value.slice(7), effort: effortFrom(sonnet, 'medium') || 'medium' },
+      critico: { model: opus.value.slice(7), effort: 'high' },
+    };
+  }
   if (gem.length) {
     const fast = pick(gem, /flash|lite/i) || gem[0];
     const build = pick(gem, /pro|neon|hydrogen|orchestrator/i) || gem.find((c) => !/flash|lite/i.test(c.value)) || gem[0];
@@ -221,7 +235,7 @@ class UnifiedEngine {
     const o = this.opts;
     let m = o.members && o.members[id];
     if (!m && o.createMember) m = o.createMember(id, { resume: this.resumeMap[id] || null });
-    if (!m) m = createEngine(id, { exe: o.exe && o.exe[id], log: o.log, resume: this.resumeMap[id] || null, onModels: o.onModels && ((list) => o.onModels(id, list)) });
+    if (!m) m = createEngine(id, { exe: o.exe && o.exe[id], env: o.env && o.env[id], log: o.log, resume: this.resumeMap[id] || null, onModels: o.onModels && ((list) => o.onModels(id, list)) });
     this.members[id] = m;
     return m;
   }
@@ -465,6 +479,20 @@ class UnifiedEngine {
   }
 
   async setConfig() {
+  }
+
+  // a IA trocou de conta (a anterior bateu o limite): a sessão era da outra conta, então o membro
+  // recomeça do zero na próxima vez, recebendo a conversa inteira
+  resetMember(id) {
+    const m = this.members[id];
+    delete this.members[id];
+    delete this.resumeMap[id];
+    this.seen[id] = 0;
+    if (m && m.dispose) {
+      try {
+        m.dispose();
+      } catch {}
+    }
   }
 
   dispose() {

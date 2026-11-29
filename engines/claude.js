@@ -183,7 +183,7 @@ class ClaudeEngine {
     const args = buildClaudeArgs(o, this.mcpConfigFile);
     const model = safeArg(o.model, 'model');
     o.log(`[claude] ${this.exe} (modelo ${model}, autonomia ${o.autonomy})\n`);
-    this.proc = guardStreams(spawnSafe(this.exe, args, { cwd: o.cwd, group: true }));
+    this.proc = guardStreams(spawnSafe(this.exe, args, { cwd: o.cwd, group: true, env: o.env || undefined }));
     this.proc.stdout.setEncoding('utf8');
     this.proc.stdout.on('data', (d) => this.onData(d));
     this.proc.stderr.setEncoding('utf8');
@@ -387,6 +387,12 @@ class ClaudeEngine {
       if (b.type !== 'tool_result' || this.hidden.has(b.tool_use_id)) continue;
       const report = meta.handbackReport && meta.handbackReport.text;
       const text = report || resultText(b.content);
+      // Agente em segundo plano: a chamada volta na hora com "Async agent launched" e o agente segue
+      // trabalhando. Não é "concluído": o fim chega depois, pelas mensagens task_* (onTask).
+      if (!b.is_error && /^\s*Async agent launched/i.test(text)) {
+        this.emit({ sessionUpdate: 'tool_call_update', toolCallId: b.tool_use_id, status: 'in_progress', asyncAgent: true, background: true });
+        continue;
+      }
       this.emit({
         sessionUpdate: 'tool_call_update',
         toolCallId: b.tool_use_id,

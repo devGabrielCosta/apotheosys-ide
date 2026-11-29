@@ -5,8 +5,9 @@ const { findClaude } = require('./engines/claude');
 const { findAgy } = require('./engines/gemini');
 const { findOnPath, onPath } = require('./engines/locate');
 
-function run(exe, args, timeoutMs, input) {
-  return proc.run(exe, args, { timeoutMs, input });
+// env: a conta da vez (CLAUDE_CONFIG_DIR / CODEX_HOME de uma conta extra)
+function run(exe, args, timeoutMs, input, env) {
+  return proc.run(exe, args, { timeoutMs, input, env });
 }
 
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -55,8 +56,8 @@ const PROVIDERS = {
     exe: (cfg) => findClaude(cfg.get('claudePath')),
     loginArgs: ['auth', 'login'],
     logoutArgs: ['auth', 'logout'],
-    async detect(exe) {
-      const r = await run(exe, ['auth', 'status'], 20000);
+    async detect(exe, ctx) {
+      const r = await run(exe, ['auth', 'status'], 20000, undefined, ctx && ctx.env);
       if (r.missing) return { status: 'missing', detail: 'Claude Code não encontrado' };
       let info = null;
       try {
@@ -69,6 +70,7 @@ const PROVIDERS = {
         status: 'connected',
         detail: [plan && plan.charAt(0).toUpperCase() + plan.slice(1), info.email].filter(Boolean).join(' · '),
         plan,
+        email: info.email || '',
         models: CLAUDE_MODELS.map((m) => ({
           value: 'claude:' + m.id,
           name: m.name,
@@ -116,7 +118,7 @@ const PROVIDERS = {
     loginArgs: ['login'],
     logoutArgs: ['logout'],
     async detect(exe, ctx) {
-      const r = await run(exe, ['login', 'status'], 20000);
+      const r = await run(exe, ['login', 'status'], 20000, undefined, ctx && ctx.env);
       if (r.missing) return { status: 'missing', detail: 'Codex CLI não encontrado' };
       const text = `${r.out}\n${r.err}`;
       if (/not logged in/i.test(text) || !/logged in/i.test(text)) return { status: 'disconnected', detail: 'Não conectado' };
@@ -177,8 +179,8 @@ function unifiedChoice(connectedIds) {
   return ids.length ? { ...UNIFIED_CHOICE, members: ids } : null;
 }
 
-async function fetchClaudeUsage(exe) {
-  const r = await run(exe, ['-p', '/usage', '--output-format', 'json', '--no-session-persistence'], 40000);
+async function fetchClaudeUsage(exe, env) {
+  const r = await run(exe, ['-p', '/usage', '--output-format', 'json', '--no-session-persistence'], 40000, undefined, env);
   let text = '';
   try {
     text = JSON.parse(r.out.slice(r.out.indexOf('{'))).result || '';

@@ -12,7 +12,7 @@ class AcpConnection {
     this.buf = '';
     this.exited = false;
 
-    this.proc = guardStreams(spawnSafe(opts.command, opts.args, { cwd: opts.cwd, group: true }));
+    this.proc = guardStreams(spawnSafe(opts.command, opts.args, { cwd: opts.cwd, group: true, env: opts.env || undefined }));
     this.proc.stdout.setEncoding('utf8');
     this.proc.stdout.on('data', (d) => this._onData(d));
     this.proc.stderr.setEncoding('utf8');

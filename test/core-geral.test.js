@@ -87,6 +87,8 @@ function makeEngine(kind, behavior) {
 
 function makeProvider(engines) {
   const p = Object.create(ApotheosysProvider.prototype);
+  // contas numa pasta vazia: o teste nunca lê nem grava o ~/.apotheosys de quem roda
+  p.accountStoreOverride = new (require('../accounts').AccountStore)(fs.mkdtempSync(path.join(os.tmpdir(), 'apo-acct-mp-')));
   const dir = tmp('apo-core-sess-');
   Object.assign(p, {
     output: { appendLine() {} },
@@ -701,4 +703,82 @@ test('painel de agentes: invoke_subagent do Gemini não fica "rodando" para semp
   // ask_gpt: o esforço pedido aparece como modelo
   p.recordAgent({ toolCallId: 'tc2', kind: 'gpt', status: 'in_progress', rawInput: { prompt: 'x', effort: 'high' } });
   assert.equal(p.agentLog.get('tc2').model, 'esforço high');
+});
+test('agente em segundo plano do Claude Code: "Async agent launched" fica rodando até o task_notification', () => {
+  const { ClaudeEngine } = require('../engines/claude');
+  const eng = Object.create(ClaudeEngine.prototype);
+  const ups = [];
+  Object.assign(eng, { subModels: new Map(), hidden: new Set(), emit: (u) => ups.push(u) });
+  eng.onToolResults({ message: { content: [{ type: 'tool_result', tool_use_id: 'ag1', content: [{ type: 'text', text: 'Async agent launched successfully.\nagentId: abc\nThe agent is working in the background.' }] }] } });
+  assert.equal(ups[0].status, 'in_progress');
+  assert.equal(ups[0].background, true);
+  eng.onTask({ subtype: 'task_notification', tool_use_id: 'ag1', status: 'completed', usage: { tool_uses: 9 } });
+  assert.equal(ups[1].status, 'completed');
+
+  // no painel: rodando enquanto trabalha, concluído só no fim, com o modelo exato
+  const p = Object.create(ApotheosysProvider.prototype);
+  p.agentLog = new Map();
+  p.subMeta = new Map();
+  p.session = { title: 'Jogo' };
+  p.recordAgent({ toolCallId: 'ag1', kind: 'agent', status: 'in_progress', rawInput: { subagent_type: 'claude', description: 'Calibrar início', model: 'opus' } });
+  p.recordAgent({ toolCallId: 'ag1', ...ups[0] });
+  assert.equal(p.agentLog.get('ag1').status, 'running');
+  p.recordAgent({ toolCallId: 'ag1', sessionUpdate: 'tool_call_update', agentStats: { model: 'claude-opus-5-5', activity: 'lendo GAME_DESIGN.md' } });
+  assert.equal(p.agentLog.get('ag1').model, 'Claude Opus 5.5');
+  assert.equal(p.agentLog.get('ag1').status, 'running');
+  p.recordAgent({ toolCallId: 'ag1', ...ups[1] });
+  assert.equal(p.agentLog.get('ag1').status, 'done');
+  assert.equal(p.agentLog.get('ag1').steps, 9);
+});
+
+test('limite numa conta: passa para a próxima da fila desta janela, sem trocar de IA', async () => {
+  const { AccountStore, MACHINE } = require('../accounts');
+  const home = tmp('apo-acct-rot-');
+  try {
+    const store = new AccountStore(home);
+    const y = store.add('claude', 'Y');
+    const x = store.add('claude', 'X');
+    const ws = {};
+    const p = Object.create(ApotheosysProvider.prototype);
+    Object.assign(p, {
+      parent: null,
+      accountStoreOverride: store,
+      context: { workspaceState: { get: (k, d) => (k in ws ? ws[k] : d), update: async (k, v) => (ws[k] = v) } },
+      forcedLimits: {},
+      subUsage: {},
+      liveLimits: {},
+      output: { appendLine() {} },
+      notes: [],
+      post(m) {
+        this.notes.push(m);
+      },
+      scheduleSideViews() {},
+      postProviders() {},
+    });
+    await p.saveAccountQueue('claude', [y.id, x.id, MACHINE]);
+    assert.equal(p.activeAccountId('claude'), y.id);
+    assert.deepEqual(p.accountEnv('claude'), { CLAUDE_CONFIG_DIR: y.dir });
+    // Y bateu o limite: segue com X, sem trocar de IA
+    assert.equal(p.rotateAccount('claude', Date.now() / 1000 + 600), true);
+    assert.equal(p.activeAccountId('claude'), x.id);
+    assert.match(p.notes[0].text, /a conta "Y" ficou sem cota.*Segui com a conta "X"/);
+    // X também: vai para a da máquina, a última desta fila
+    assert.equal(p.rotateAccount('claude', Date.now() / 1000 + 600), true);
+    assert.equal(p.activeAccountId('claude'), MACHINE);
+    assert.deepEqual(p.accountEnv('claude'), {});
+    // nenhuma conta com cota: aí sim o Apotheosys troca de IA
+    assert.equal(p.rotateAccount('claude', Date.now() / 1000 + 600), false);
+    // outra janela tem a própria fila (outro workspaceState) e começa pela primeira com cota
+    const ws2 = {};
+    const p2 = Object.create(ApotheosysProvider.prototype);
+    Object.assign(p2, { parent: null, accountStoreOverride: store, context: { workspaceState: { get: (k, d) => (k in ws2 ? ws2[k] : d), update: async (k, v) => (ws2[k] = v) } } });
+    store.clearExhausted('claude', x.id);
+    await p2.saveAccountQueue('claude', [x.id, MACHINE, y.id]);
+    assert.equal(p2.activeAccountId('claude'), x.id);
+    // GPT tem fila própria; Gemini não entra nisso
+    assert.equal(p.activeAccountId('gpt'), MACHINE);
+    assert.equal(p.rotateAccount('gemini', null), false);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

@@ -127,6 +127,12 @@
       if (p.status === 'disconnected') h += `<button type="button" class="linkbtn" data-key="login-${pid}" data-a="login" data-id="${pid}">conectar</button>`;
       if (p.status === 'missing') h += `<button type="button" class="linkbtn" data-key="install-${pid}" data-a="install" data-id="${pid}">instalar</button>`;
       h += '</div>';
+      // conta em uso nesta janela (Claude e GPT podem ter várias, com uma fila por janela)
+      if (p.account && p.status === 'connected') {
+        const a = p.account;
+        const pos = a.total > 1 ? ` · ${a.pos} de ${a.total} na fila` : '';
+        h += `<div class="lim-row acct-line"><span title="Conta em uso nesta janela">Conta: ${esc(a.label || 'da máquina')}${esc(pos)}</span><button type="button" class="linkbtn" data-key="accts-${pid}" data-a="manageAccounts" data-id="${pid}">${a.total > 1 ? 'fila de contas' : '+ conta'}</button></div>`;
+      }
       (off ? [] : limits).forEach((l) => {
         if (!l) return;
         const util = l.exhausted ? 1 : Math.min(1, Math.max(0, Number(l.utilization) || 0));

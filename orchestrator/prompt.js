@@ -196,7 +196,7 @@ function selfImproveSection(access, ideControl, kb) {
   return lines.join('\n') + '\n';
 }
 
-const MEMBER_LEAD = { claude: 'claude', codex: 'gpt', gpt: 'gpt', agy: 'gemini', gemini: 'gemini' };
+const MEMBER_LEAD = { claude: 'claude', codex: 'gpt', gpt: 'gpt', agy: 'gemini', agyc: 'gemini', gemini: 'gemini' };
 const MEMBER_NAME = { claude: 'Claude', gpt: 'Codex', gemini: 'Antigravity' };
 
 function unifiedSection(self) {

@@ -237,7 +237,7 @@ class CodexEngine {
       };
       let child;
       try {
-        child = guardStreams(spawnSafe(this.exe, built.args, { cwd: this.opts.cwd, group: true, env: built.env }));
+        child = guardStreams(spawnSafe(this.exe, built.args, { cwd: this.opts.cwd, group: true, env: { ...(this.opts.env || {}), ...(built.env || {}) } }));
       } catch (e) {
         return finish(reject, e);
       }

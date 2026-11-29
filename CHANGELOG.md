@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.8.0
+
+**Claude via Antigravity no modo unificado**
+- O Antigravity tem uma cota própria para Claude (Opus 5.5 e Sonnet 5.5), separada da assinatura do Claude e da cota do Gemini. Agora o modo unificado usa essa cota como mais uma IA: entra logo depois do Claude da assinatura nas tarefas de construção e críticas, e assume a frente quando a assinatura acaba.
+- Dá para chamar direto com `@agyc` no pedido, desligar em `apotheosys.unified.claudeViaAntigravity` e ajustar o peso em `apotheosys.unified.weightClaudeViaAntigravity`.
+
+**Várias contas de Claude e GPT**
+- Cadastre quantas contas quiser de Claude e de GPT em **Contas de Claude e GPT** (na Central, em IAs, ou pelo comando). Cada conta tem o próprio login dentro do Apotheosys; a conta da máquina não é tocada.
+- Cada janela tem a própria fila de uso: Y primeiro, depois X, depois Z. Duas janelas podem usar contas diferentes ao mesmo tempo.
+- Quando a conta da vez bate o limite, o Apotheosys segue com a próxima da fila, com o resumo da conversa, e só troca de IA quando todas as contas daquela IA acabaram.
+- A Central mostra qual conta cada IA está usando nesta janela e a posição dela na fila.
+
+**Correções**
+- Agentes que o Claude lança em segundo plano apareciam como concluídos em segundos, enquanto ainda trabalhavam. Agora ficam como "rodando" no painel e no fluxo de agentes até terminarem de verdade, com o modelo exato (por exemplo "Claude Opus 5.5"), o que estão fazendo e quantos passos deram. Se o Claude fechar no meio, eles aparecem como encerrados, não como rodando para sempre.
+
 ## 2.7.1
 
 **Correção grave**

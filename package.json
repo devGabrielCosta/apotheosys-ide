@@ -3,7 +3,7 @@
   "displayName": "Apotheosys",
   "description": "Central de IAs no VS Code: Claude, Gemini e GPT orquestrando agentes juntos, com regras, memória, skills e limites de uso.",
   "publisher": "matheus-local",
-  "version": "2.7.1",
+  "version": "2.8.0",
   "icon": "media/logo.png",
   "license": "UNLICENSED",
   "private": true,
@@ -155,6 +155,11 @@
         "command": "apotheosys.accounts",
         "title": "Apotheosys: Suas IAs (conectar contas)",
         "icon": "$(account)"
+      },
+      {
+        "command": "apotheosys.accountQueue",
+        "title": "Apotheosys: Contas de Claude e GPT (fila de uso desta janela)",
+        "icon": "$(person-add)"
       },
       {
         "command": "apotheosys.settings",
@@ -489,6 +494,18 @@
           "type": "boolean",
           "default": true,
           "description": "No modo unificado, divide o trabalho rápido e de construção entre as IAs conforme o saldo de cota de cada uma."
+        },
+        "apotheosys.unified.claudeViaAntigravity": {
+          "type": "boolean",
+          "default": true,
+          "description": "No modo unificado, usa também o Claude pelo Antigravity (cota \"Claude e GPT\" do agy, separada da assinatura do Claude e da cota do Gemini). Entra logo depois do Claude da assinatura nas tarefas de construção e críticas."
+        },
+        "apotheosys.unified.weightClaudeViaAntigravity": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0.1,
+          "maximum": 5,
+          "description": "Peso do Claude via Antigravity no balanceamento do modo unificado. Acima de 1 gasta mais essa cota."
         },
         "apotheosys.unified.weightGemini": {
           "type": "number",

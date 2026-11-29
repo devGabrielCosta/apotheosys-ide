@@ -11,6 +11,10 @@ const { orchestratorPrompt } = require('./orchestrator/prompt');
 const { PROVIDERS, run, fetchClaudeUsage, fetchGeminiUsage, groupGptModels, unifiedChoice } = require('./providers');
 const { UnifiedEngine } = require('./engines/unified');
 const { modelLabel } = require('./engines/agy-subagents');
+const { AccountStore, PROVIDERS: ACCOUNT_PROVIDERS, MACHINE: MACHINE_ACCOUNT, orderQueue, activeAccount, moveInQueue } = require('./accounts');
+// contas extras de Claude e GPT (uma lista para todas as janelas; a ordem de uso é de cada janela)
+// sob node --test, nunca o ~/.apotheosys de quem roda os testes
+const accountStore = new AccountStore(process.env.NODE_TEST_CONTEXT ? path.join(os.tmpdir(), `apo-accounts-test-${process.pid}`) : undefined);
 const { QUOTA_OF, ENGINE_NAME } = require('./engines/index');
 const { QUOTA_NAME, quotaOf, quotaStatus, isLimitError, pickFallback, untilText, windowsFor } = require('./limits');
 const { SessionStore } = require('./sessions');
@@ -1133,7 +1137,20 @@ class ApotheosysProvider {
     entry.engine = entry.engine || (/^(gemini|claude|gpt)$/.test(u.kind || '') ? u.kind : '');
     // modelo pedido pelo orquestrador: model (Claude, Gemini), peso do ask_gemini ou esforço do GPT
     const asked = ri.model || (ri.peso ? `peso ${ri.peso}` : '') || (ri.effort ? `esforço ${ri.effort}` : '');
-    if (asked) entry.model = String(asked).slice(0, 40);
+    if (asked && !entry.modelSeen) entry.model = String(asked).slice(0, 40);
+    // andamento que o Claude Code manda dos subagentes (inclusive os em segundo plano)
+    const st = u.agentStats || {};
+    if (st.model) {
+      entry.model = modelLabel(st.model);
+      entry.modelSeen = true;
+    }
+    if (st.activity) entry.activity = String(st.activity).slice(0, 160);
+    if (st.toolUses != null) entry.steps = Number(st.toolUses) || entry.steps;
+    if (u.subActivity && u.subActivity.title) {
+      entry.activity = String(u.subActivity.title).slice(0, 160);
+      entry.steps = (entry.steps || 0) + 1;
+    }
+    if (u.background) entry.background = true;
     // invoke_subagent do Gemini termina na hora ("subagente criado") e o subagente segue sozinho,
     // acompanhado pelo leitor do agy (recordSubagents). Este registro some, senão ficava "rodando"
     // para sempre ao lado do de verdade; a tarefa e o modelo pedidos passam para o subagente.
@@ -1216,6 +1233,8 @@ class ApotheosysProvider {
         return this.connectOtherAi();
       case 'accounts':
         return this.openOverlay('accounts', m.tab);
+      case 'manageAccounts':
+        return this.manageAccounts(m.id);
       case 'usage':
         return this.openOverlay('usage', m.tab);
       case 'settings':
@@ -1556,6 +1575,14 @@ class ApotheosysProvider {
         status: (this.providers[pv.id] || {}).status || 'checking',
         enabled: !this.disabledProviders().has(pv.id),
         limits: (this.providers[pv.id] || {}).status === 'connected' ? providerLimits(pv.id) : [],
+        // conta em uso nesta janela e a posição dela na fila (só Claude e GPT têm várias contas)
+        account: ACCOUNT_PROVIDERS.includes(pv.id)
+          ? (() => {
+              const q = this.accountQueue(pv.id);
+              const id = this.activeAccountId(pv.id);
+              return { label: this.accountLabel(pv.id, id), pos: q.indexOf(id) + 1, total: q.length };
+            })()
+          : null,
       })),
       rulesActive: k.rulesOn ? this.rules.active(kbCwd).length : 0,
       memories: this.memory.all(kbCwd).length,
@@ -1633,6 +1660,15 @@ class ApotheosysProvider {
     if (!this.engine && on && !this.resolveOrchestrator()) return;
     if (!this.engine) return this.ensureStarted(true);
     await this.restartKeepingChat();
+  }
+
+  // Claude pelo Antigravity como mais uma IA do modo unificado: o agy conectado, oferecendo modelos
+  // Claude, e o usuário não desligou (cota própria, separada da do Gemini e da assinatura do Claude)
+  claudeViaAgyAvailable() {
+    if (config().get('unified.claudeViaAntigravity', true) === false) return false;
+    if (this.disabledProviders().has('gemini')) return false;
+    const g = this.providers.gemini;
+    return !!(g && g.status === 'connected' && (g.models || []).some((m) => /^gemini:claude/i.test(m.value)));
   }
 
   unifiedMembers() {
@@ -1724,7 +1760,12 @@ class ApotheosysProvider {
   }
 
   detectCtx(p) {
-    return { acpExe: p.acpExe ? p.acpExe(config()) : null, cachedModels: p.id === 'gpt' ? this.context.globalState.get('gptModels', []) : null };
+    return {
+      acpExe: p.acpExe ? p.acpExe(config()) : null,
+      cachedModels: p.id === 'gpt' ? this.context.globalState.get('gptModels', []) : null,
+      // a conta da vez nesta janela (conta extra de Claude ou GPT)
+      env: ACCOUNT_PROVIDERS.includes(p.id) ? this.accountEnv(p.id) : undefined,
+    };
   }
 
   onGptModels(list) {
@@ -1824,11 +1865,18 @@ class ApotheosysProvider {
     this.usageInitialized = true;
     Object.keys(USAGE_FETCHERS).forEach((id) => {
       if (!this.connected(id) || this.usageFetch[id]) return;
-      const last = this.subUsage[id];
+      // o uso guardado é de uma conta: se esta janela está em outra, lê de novo
+      const acct = ACCOUNT_PROVIDERS.includes(id) ? this.activeAccountId(id) : null;
+      let last = this.subUsage[id];
+      if (last && acct && (last.account || MACHINE_ACCOUNT) !== acct) {
+        this.subUsage = { ...this.subUsage, [id]: undefined };
+        last = null;
+      }
       if (last && Date.now() - last.at < (force ? 5 * 60000 : 60000)) return;
-      this.usageFetch[id] = USAGE_FETCHERS[id](PROVIDERS[id].exe(config()))
+      this.usageFetch[id] = USAGE_FETCHERS[id](PROVIDERS[id].exe(config()), acct ? this.acctStore().env(id, acct) : undefined)
         .then((u) => {
           if (u.ok) {
+            if (acct) u.account = acct;
             this.subUsage = { ...this.subUsage, [id]: u };
             this.context.globalState.update('subUsage', this.subUsage);
           } else this.output.appendLine(`[uso] não consegui ler o /usage do ${PROVIDERS[id].name}`);
@@ -3353,7 +3401,7 @@ class ApotheosysProvider {
     const bridges = {
       claude: {
         file: 'claude-bridge.mjs',
-        env: { CLAUDE_PATH: PROVIDERS.claude.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv, APO_CONTEXT_FILE: this.bridgeContextFile() },
+        env: { ...this.accountEnv('claude'), CLAUDE_PATH: PROVIDERS.claude.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv, APO_CONTEXT_FILE: this.bridgeContextFile() },
       },
       gemini: {
         file: 'gemini-agy.mjs',
@@ -3361,7 +3409,7 @@ class ApotheosysProvider {
       },
       gpt: {
         file: 'codex-bridge.mjs',
-        env: { CODEX_PATH: PROVIDERS.gpt.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv, APO_CONTEXT_FILE: this.bridgeContextFile() },
+        env: { ...this.accountEnv('gpt'), CODEX_PATH: PROVIDERS.gpt.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv, APO_CONTEXT_FILE: this.bridgeContextFile() },
       },
     };
     const bridgeIdsFor = (leadKind) => Object.keys(bridges).filter((id) => id !== leadKind && helpers[id] && !(leadKind === 'claude' && id === 'claude'));
@@ -3401,8 +3449,9 @@ class ApotheosysProvider {
       onExit: (info) => this.onEngineExit(engine, info),
     };
     if (kind === 'unified') {
-      const providerOf = { claude: 'claude', codex: 'gpt', agy: 'gemini' };
-      const leadOf = { claude: 'claude', codex: 'gpt', agy: 'gemini' };
+      // agyc (Claude via Antigravity) roda no agy: mesma configuração, MCP e permissões do Gemini
+      const providerOf = { claude: 'claude', codex: 'gpt', agy: 'gemini', agyc: 'gemini' };
+      const leadOf = { claude: 'claude', codex: 'gpt', agy: 'gemini', agyc: 'gemini' };
       // prompt de cada IA montado uma vez e reaproveitado: se mudasse no meio (lista de repos, por
       // exemplo), a IA reiniciaria com o cache de prompt frio e reprocessaria a conversa inteira
       const promptOf = {};
@@ -3430,19 +3479,28 @@ class ApotheosysProvider {
         history: this.transcript,
         mcpServers: (id) => toPlainList(leadOf[id] || id),
         allowedTools: (id) => (id === 'claude' ? [...bridgeIdsFor('claude').map((b) => `mcp__${b}__ask_${b}`), ...apoTools, ...ideTools, ...browserTools, ...customMcps.map((s) => `mcp__${s.name}`)] : undefined),
-        available: () => this.unifiedMembers(),
+        available: () => [...this.unifiedMembers(), ...(this.claudeViaAgyAvailable() ? ['agyc'] : [])],
         statusOf: (id) => this.quota(QUOTA_OF[id]),
         learnedFactor: (tier, id) => {
           const st = (this.parent || this).routerStats;
           return st ? st.factor(tier, id) : 1;
         },
-        weights: { claude: c.get('unified.weightClaude', 1), codex: c.get('unified.weightGpt', 1), agy: c.get('unified.weightGemini', 1) },
+        weights: { claude: c.get('unified.weightClaude', 1), codex: c.get('unified.weightGpt', 1), agy: c.get('unified.weightGemini', 1), agyc: c.get('unified.weightClaudeViaAntigravity', 1) },
         balance: c.get('unified.balance', true) !== false,
-        onLimit: (id, quotaKey) => this.forceExhausted(quotaKey, 'deu erro de limite', this.quota(quotaKey).until || null),
+        onLimit: (id, quotaKey) => {
+          // outra conta da mesma IA na fila desta janela: o membro recomeça nela no próximo uso
+          if (this.rotateAccount(quotaKey, this.quota(quotaKey).until || null)) {
+            if (engine && engine.resetMember) engine.resetMember(id);
+            return;
+          }
+          this.forceExhausted(quotaKey, 'deu erro de limite', this.quota(quotaKey).until || null);
+        },
         modeFor: (id) => this.permissionModeFor(providerOf[id]),
         choices: () => this.orchestratorChoices(),
         web: access.web,
-        exe: { claude: c.get('claudePath'), codex: PROVIDERS.gpt.exe(c), agy: c.get('path') },
+        exe: { claude: c.get('claudePath'), codex: PROVIDERS.gpt.exe(c), agy: c.get('path'), agyc: c.get('path') },
+        // conta da vez de cada IA nesta janela (lida de novo quando o membro reinicia)
+        env: { claude: () => this.accountEnv('claude'), codex: () => this.accountEnv('gpt') },
         onModels: (id, list) => (id === 'codex' ? this.onGptModels(list) : null),
       });
       return engine;
@@ -3460,6 +3518,7 @@ class ApotheosysProvider {
         ...common,
         kind: 'gpt',
         exe: PROVIDERS.gpt.acpExe(c),
+        env: this.accountEnv('gpt'),
         args: [],
         mcpServers: acpServers,
         mode: this.permissionModeFor('gpt'),
@@ -3492,6 +3551,7 @@ class ApotheosysProvider {
         resume: resumeFrom && resumeFrom.sessionId,
         baseTotals: resumeFrom && resumeFrom.totals,
         exe: c.get('claudePath'),
+        env: this.accountEnv('claude'),
         mcpConfig: { mcpServers },
         allowedTools: [...bridgeIds.map((id) => `mcp__${id}__ask_${id}`), ...apoTools, ...ideTools, ...browserTools],
         tools,
@@ -3639,6 +3699,15 @@ class ApotheosysProvider {
     this.output.appendLine(`[motor] encerrou: ${info}`);
     this.engine = null;
     this.failPermissions();
+    // agentes em segundo plano do Claude Code morrem junto com o processo dele: não podem ficar
+    // "rodando" para sempre no painel
+    for (const a of this.agentLog.values()) {
+      if (a.background && a.status === 'running') {
+        a.status = 'killed';
+        a.endedAt = Date.now();
+      }
+    }
+    this.scheduleSideViews();
     // com turno em andamento, o prompt pendente é rejeitado pela engine e o próprio turno
     // libera busy no finally (e pode retomar ou trocar de IA); soltar aqui abriria um prompt paralelo
     if (this.turnRunning || this.swapDepth) {
@@ -4242,6 +4311,234 @@ class ApotheosysProvider {
     return ['claude', 'gemini', 'gpt'].map((id) => `${id}:${this.helperAvailable(id)}`).join(',');
   }
 
+  // ---------- várias contas de Claude e GPT ----------
+  // A fila é desta janela (workspaceState): duas janelas podem usar contas diferentes ao mesmo tempo.
+  // as contas (testes trocam por uma pasta temporária)
+  acctStore() {
+    return (this.parent || this).accountStoreOverride || accountStore;
+  }
+
+  accountQueue(provider) {
+    const root = this.parent || this;
+    const ws = root.context && root.context.workspaceState;
+    const saved = ((ws && ws.get('apotheosys.accountQueue', {})) || {})[provider];
+    return orderQueue(this.acctStore().list(provider), saved);
+  }
+
+  async saveAccountQueue(provider, queue) {
+    const root = this.parent || this;
+    const ws = root.context && root.context.workspaceState;
+    if (!ws) return;
+    const all = { ...(ws.get('apotheosys.accountQueue', {}) || {}), [provider]: queue };
+    await ws.update('apotheosys.accountQueue', all);
+  }
+
+  // a conta em uso nesta janela: fica a mesma até bater o limite ou você trocar a fila
+  activeAccountId(provider) {
+    if (!ACCOUNT_PROVIDERS.includes(provider)) return null;
+    const root = this.parent || this;
+    root.activeAccounts = root.activeAccounts || {};
+    const q = this.accountQueue(provider);
+    let id = root.activeAccounts[provider];
+    if (!id || !q.includes(id)) id = activeAccount(q, (x) => this.acctStore().isExhausted(provider, x)) || q[0] || MACHINE_ACCOUNT;
+    root.activeAccounts[provider] = id;
+    return id;
+  }
+
+  accountEnv(provider) {
+    return this.acctStore().env(provider, this.activeAccountId(provider));
+  }
+
+  accountLabel(provider, id = this.activeAccountId(provider)) {
+    const a = this.acctStore().get(provider, id);
+    return a ? a.label + (a.email && a.email !== a.label ? ` (${a.email})` : '') : '';
+  }
+
+  // Bateu o limite: passa para a próxima conta da fila desta janela que tenha cota. Só quando todas
+  // as contas daquela IA acabaram é que o Apotheosys troca de IA. Quem chama reinicia o motor.
+  rotateAccount(provider, until) {
+    if (!ACCOUNT_PROVIDERS.includes(provider)) return false;
+    const root = this.parent || this;
+    const cur = this.activeAccountId(provider);
+    const q = this.accountQueue(provider);
+    if (q.length < 2) return false;
+    this.acctStore().markExhausted(provider, cur, until || Date.now() / 1000 + 3600);
+    const next = activeAccount(q, (x) => this.acctStore().isExhausted(provider, x));
+    if (!next || next === cur) return false;
+    root.activeAccounts[provider] = next;
+    // limites e uso lidos eram da conta anterior
+    delete this.forcedLimits[provider];
+    if (this.subUsage && this.subUsage[provider]) this.subUsage = { ...this.subUsage, [provider]: undefined };
+    if (provider === 'claude') this.liveLimits = {};
+    const msg = `${QUOTA_NAME[provider]}: a conta "${this.accountLabel(provider, cur)}" ficou sem cota${until ? `, volta ${untilText(until)}` : ''}. Segui com a conta "${this.accountLabel(provider, next)}".`;
+    this.output.appendLine(`[contas] ${msg}`);
+    this.post({ type: 'note', text: msg });
+    if (config().get('limits.notify', true) !== false) vscode.window.showInformationMessage(msg);
+    this.scheduleSideViews();
+    this.postProviders();
+    return true;
+  }
+
+  // Menu "Contas e fila de uso": a ordem é desta janela; setas sobem e descem na fila.
+  async manageAccounts(provider) {
+    if (!ACCOUNT_PROVIDERS.includes(provider)) {
+      const pick = await vscode.window.showQuickPick(
+        ACCOUNT_PROVIDERS.map((id) => ({ label: QUOTA_NAME[id], id, description: `${this.accountQueue(id).length} ${this.accountQueue(id).length === 1 ? 'conta' : 'contas'}` })),
+        { placeHolder: 'Contas de qual IA?' }
+      );
+      if (!pick) return;
+      provider = pick.id;
+    }
+    const name = QUOTA_NAME[provider];
+    const up = { iconPath: new vscode.ThemeIcon('arrow-up'), tooltip: 'Usar antes (subir na fila)' };
+    const down = { iconPath: new vscode.ThemeIcon('arrow-down'), tooltip: 'Usar depois (descer na fila)' };
+    const trash = { iconPath: new vscode.ThemeIcon('trash'), tooltip: 'Remover esta conta' };
+    const build = () => {
+      const q = this.accountQueue(provider);
+      const active = this.activeAccountId(provider);
+      const items = q.map((id, i) => {
+        const a = this.acctStore().get(provider, id) || { label: id };
+        const out = this.acctStore().isExhausted(provider, id);
+        const state = id === active ? 'em uso nesta janela' : out ? `sem cota, volta ${untilText(a.exhaustedUntil)}` : '';
+        return {
+          label: `${i + 1}. ${a.label}`,
+          description: [a.email && a.email !== a.label ? a.email : '', a.plan || '', state].filter(Boolean).join(' · '),
+          id,
+          buttons: [...(i > 0 ? [up] : []), ...(i < q.length - 1 ? [down] : []), ...(a.machine ? [] : [trash])],
+        };
+      });
+      return [
+        { label: `Fila de ${name} nesta janela (de cima para baixo)`, kind: vscode.QuickPickItemKind.Separator },
+        ...items,
+        { label: '', kind: vscode.QuickPickItemKind.Separator },
+        { label: `$(add) Adicionar conta de ${name}`, action: 'add' },
+      ];
+    };
+    const qp = vscode.window.createQuickPick();
+    qp.title = `Contas de ${name}`;
+    qp.placeholder = 'Escolha uma conta para usar agora, fazer login ou renomear. As setas mudam a ordem desta janela.';
+    qp.items = build();
+    qp.onDidTriggerItemButton(async (e) => {
+      const id = e.item.id;
+      if (e.button === trash) {
+        qp.hide();
+        const ok = await vscode.window.showWarningMessage(`Remover a conta "${this.accountLabel(provider, id)}"?`, { modal: true, detail: 'O login dela no Apotheosys é apagado. A conta em si (no site) não é afetada.' }, 'Remover');
+        if (ok === 'Remover') {
+          this.acctStore().remove(provider, id);
+          const root = this.parent || this;
+          if (root.activeAccounts && root.activeAccounts[provider] === id) await this.useAccountNow(provider, null);
+          this.postProviders();
+          this.scheduleSideViews();
+        }
+        return this.manageAccounts(provider);
+      }
+      await this.saveAccountQueue(provider, moveInQueue(this.accountQueue(provider), id, e.button === up ? -1 : 1));
+      qp.items = build();
+      this.postProviders();
+      this.scheduleSideViews();
+    });
+    qp.onDidAccept(async () => {
+      const item = qp.selectedItems[0];
+      qp.hide();
+      if (!item) return;
+      if (item.action === 'add') return this.addAccount(provider);
+      const a = this.acctStore().get(provider, item.id);
+      const acts = [
+        { label: '$(play) Usar agora nesta janela', act: 'use' },
+        ...(a.machine ? [] : [{ label: '$(sign-in) Fazer login nesta conta', description: 'abre o login no terminal', act: 'login' }]),
+        { label: '$(edit) Renomear', act: 'rename' },
+      ];
+      const pick = await vscode.window.showQuickPick(acts, { placeHolder: a.label });
+      if (!pick) return;
+      if (pick.act === 'use') await this.useAccountNow(provider, item.id);
+      else if (pick.act === 'login') this.loginAccount(provider, item.id);
+      else if (pick.act === 'rename') {
+        const label = await vscode.window.showInputBox({ prompt: 'Nome da conta', value: a.label });
+        if (label && label.trim()) this.acctStore().update(provider, item.id, { label: label.trim() });
+        this.postProviders();
+        this.scheduleSideViews();
+      }
+    });
+    qp.onDidHide(() => qp.dispose());
+    qp.show();
+  }
+
+  async addAccount(provider) {
+    const name = QUOTA_NAME[provider];
+    const label = await vscode.window.showInputBox({ prompt: `Nome para a nova conta de ${name}`, placeHolder: 'ex.: trabalho, pessoal 2, cliente X' });
+    if (label === undefined) return;
+    const a = this.acctStore().add(provider, label);
+    const q = this.accountQueue(provider);
+    await this.saveAccountQueue(provider, q);
+    this.loginAccount(provider, a.id);
+  }
+
+  // login de uma conta extra: o CLI roda com a pasta daquela conta, a da máquina não muda
+  loginAccount(provider, id) {
+    const p = PROVIDERS[provider];
+    const a = this.acctStore().get(provider, id);
+    if (!p || !a || a.machine) return;
+    const exe = p.exe(config());
+    const env = this.acctStore().env(provider, id);
+    const opts = { name: `Conectar ${p.name} · ${a.label}`, cwd: workspaceCwd(), env, location: { viewColumn: vscode.ViewColumn.Beside } };
+    if (path.isAbsolute(exe)) {
+      opts.shellPath = exe;
+      opts.shellArgs = p.loginArgs;
+    }
+    const term = vscode.window.createTerminal(opts);
+    if (!opts.shellPath) term.sendText([exe, ...p.loginArgs].join(' '));
+    term.show();
+    const started = Date.now();
+    const key = `acct:${provider}:${id}`;
+    clearInterval(this.loginPolls[key]);
+    let inFlight = false;
+    this.loginPolls[key] = setInterval(async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const r = await p.detect(exe, { ...this.detectCtx(p), env });
+        const done = r.status === 'connected';
+        if (done || Date.now() - started > 5 * 60 * 1000) {
+          clearInterval(this.loginPolls[key]);
+          delete this.loginPolls[key];
+          if (done) {
+            this.acctStore().update(provider, id, { email: r.email || '', plan: r.plan || '', checkedAt: Date.now() });
+            vscode.window.showInformationMessage(`Conta "${a.label}" de ${p.name} conectada${r.email ? ` (${r.email})` : ''}. Ela entra na fila de contas desta janela.`);
+            this.postProviders();
+            this.scheduleSideViews();
+          }
+        }
+      } catch {
+      } finally {
+        inFlight = false;
+      }
+    }, 3000);
+  }
+
+  // escolhe a conta da vez nesta janela (null = a primeira da fila com cota) e reinicia a IA nela
+  async useAccountNow(provider, id) {
+    const root = this.parent || this;
+    root.activeAccounts = root.activeAccounts || {};
+    const prev = this.activeAccountId(provider);
+    root.activeAccounts[provider] = id || null;
+    const now = this.activeAccountId(provider);
+    if (id) this.acctStore().clearExhausted(provider, id);
+    delete this.forcedLimits[provider];
+    if (this.subUsage && this.subUsage[provider]) this.subUsage = { ...this.subUsage, [provider]: undefined };
+    if (provider === 'claude') this.liveLimits = {};
+    this.postProviders();
+    this.scheduleSideViews();
+    if (now === prev) return;
+    // a sessão da IA é da conta anterior: a nova começa com o resumo da conversa
+    const uses = this.orchestrator.startsWith('unified') || quotaOf(this.orchestrator) === provider;
+    if (this.engine && uses && !this.busy) {
+      if (this.transcript.length) this.handoff = { intro: `você está continuando esta conversa em outra conta de ${QUOTA_NAME[provider]}` };
+      await this.swapEngine(() => this.start(null, true)).catch((e) => this.postError(e));
+    }
+    this.post({ type: 'note', text: `${QUOTA_NAME[provider]} agora usa a conta "${this.accountLabel(provider, now)}" nesta janela.` });
+    this.refreshUsage(true);
+  }
+
   forceExhausted(key, reason, until) {
     const prev = this.forcedLimits[key];
     this.forcedLimits[key] = { reason, until: until || Date.now() / 1000 + 3600 };
@@ -4636,7 +4933,14 @@ class ApotheosysProvider {
       const triedQuotas = new Set();
       if (auto) {
         const st = this.quota(quotaOf(this.orchestrator));
-        if (st.exhausted) {
+        if (st.exhausted && this.rotateAccount(quotaOf(this.orchestrator), st.until)) {
+          try {
+            if (this.transcript.length) this.handoff = { intro: `você está continuando esta conversa em outra conta de ${QUOTA_NAME[quotaOf(this.orchestrator)]}, porque a anterior atingiu o limite de uso` };
+            await this.swapEngine(() => this.start(null, true));
+          } catch (e) {
+            this.output.appendLine(`[contas] falha ao trocar de conta: ${e.message}`);
+          }
+        } else if (st.exhausted) {
           triedQuotas.add(quotaOf(this.orchestrator));
           try {
             await this.failover(st.reason, triedQuotas);
@@ -4678,6 +4982,7 @@ class ApotheosysProvider {
       let res;
       let resumedOnce = false;
       let failovers = 0;
+      let accountRotations = 0;
       this.turnFiles = new Set();
       const resumeGone = async () => {
         this.output.appendLine('[sessões] a IA não achou a sessão antiga; seguindo com o resumo');
@@ -4742,10 +5047,26 @@ class ApotheosysProvider {
           }
           if (!auto || failovers >= 2 || !isLimitError(e.message)) throw e;
           const key = quotaOf(this.orchestrator);
-          triedQuotas.add(key);
           const resets = windowsFor(key, this.subUsage, this.liveLimits)
             .map((w) => w.resetsAt)
             .filter((t) => t && t > Date.now() / 1000);
+          // outra conta da mesma IA na fila desta janela: segue com ela, sem trocar de IA
+          if (accountRotations < 4 && this.rotateAccount(key, this.quota(key).until || (resets.length ? Math.min(...resets) : null))) {
+            accountRotations++;
+            this.output.appendLine(`[limite] ${e.message}`);
+            const partial = this.turnText.trim();
+            const touchedNow = [...this.turnFiles];
+            // a sessão é da conta anterior: a nova começa do zero, com o resumo da conversa
+            if (this.transcript.length) this.handoff = { intro: `você está continuando esta conversa em outra conta de ${QUOTA_NAME[key]}, porque a anterior atingiu o limite de uso` };
+            if (partial || touchedNow.length)
+              this.steerNote =
+                `A conta anterior parou por limite no meio deste mesmo pedido. ` +
+                (touchedNow.length ? `Arquivos que já foram alterados: ${touchedNow.slice(0, 20).join(', ')}. Confira o estado atual antes de editar, sem refazer. ` : '') +
+                (partial ? `O que já tinha sido dito: ${partial.length > 1500 ? partial.slice(0, 1500) + '…' : partial}` : '');
+            await this.swapEngine(() => this.start(null, true));
+            continue;
+          }
+          triedQuotas.add(key);
           this.forceExhausted(key, 'deu erro de limite', this.quota(key).until || (resets.length ? Math.min(...resets) : null));
           this.output.appendLine(`[limite] ${e.message}`);
           failovers++;
@@ -5419,6 +5740,7 @@ function activate(context) {
     vscode.commands.registerCommand('apotheosys.rules', () => provider.openRules()),
     vscode.commands.registerCommand('apotheosys.export', onActive((p) => p.exportSession())),
     vscode.commands.registerCommand('apotheosys.accounts', onActive((p) => p.openOverlay('accounts'))),
+    vscode.commands.registerCommand('apotheosys.accountQueue', onActive((p) => p.manageAccounts())),
     vscode.commands.registerCommand('apotheosys.usage', onActive((p) => p.openOverlay('usage'))),
     provider
   );
