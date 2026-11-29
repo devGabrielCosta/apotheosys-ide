@@ -1036,6 +1036,8 @@ class ApotheosysProvider {
         if (m.action === 'history') return active.pickHistory();
         if (m.action === 'restart') return active.restart();
         if (m.action === 'export') return active.exportSession();
+        // o chat fica na barra lateral secundária: fechar o painel não para a conversa
+        if (m.action === 'closePanel') return vscode.commands.executeCommand('workbench.action.closeAuxiliaryBar');
         return;
       }
       case 'tabsReady':
@@ -1757,6 +1759,14 @@ class ApotheosysProvider {
         enabled: !this.disabledProviders().has(p.id),
         models: undefined,
         loggingIn: !!this.loginPolls[p.id],
+        // conta em uso nesta janela (Claude e GPT podem ter várias)
+        account: ACCOUNT_PROVIDERS.includes(p.id)
+          ? (() => {
+              const q = this.accountQueue(p.id);
+              const id = this.activeAccountId(p.id);
+              return { label: this.accountLabel(p.id, id), pos: q.indexOf(id) + 1, total: q.length };
+            })()
+          : null,
       })),
     });
   }
@@ -1800,19 +1810,135 @@ class ApotheosysProvider {
     this.postSession();
   }
 
+  // Conectar sem terminal: o login OAuth do próprio CLI abre no navegador e a IDE acompanha.
   login(id) {
     const p = PROVIDERS[id];
     if (!p) return;
+    this.uiLogin(id, ACCOUNT_PROVIDERS.includes(id) ? this.accountEnv(id) : undefined, null).then(
+      (r) => {
+        if (!r) return;
+        this.providers[id] = r;
+        this.postProviders();
+        this.onProvidersChanged();
+      },
+      (e) => this.output.appendLine(`[login] ${p.name}: ${e.message}`)
+    );
+  }
+
+  // Login pela interface, sem terminal:
+  // - Claude e GPT: roda o "auth login"/"login" do CLI escondido; ele abre o navegador (OAuth). Se a
+  //   página mostrar um código para colar, a IDE pergunta numa caixa e entrega ao CLI.
+  // - Gemini: pede o login "Log in with Google" pelo protocolo ACP do agy (método oauth-personal).
+  // Devolve o resultado do detect quando conectar, ou null se cancelar ou passar de 5 min.
+  async uiLogin(provider, env, label) {
+    const p = PROVIDERS[provider];
     const exe = p.exe(config());
-    const opts = { name: `Conectar ${p.name}`, cwd: workspaceCwd(), location: { viewColumn: vscode.ViewColumn.Beside } };
-    if (path.isAbsolute(exe)) {
-      opts.shellPath = exe;
-      opts.shellArgs = p.loginArgs;
+    const name = label ? `${p.name} (${label})` : p.name;
+    const key = `${provider}:${label || ''}`;
+    this.uiLogins = this.uiLogins || {};
+    if (this.uiLogins[key]) {
+      vscode.window.showInformationMessage(`O login de ${name} já está aberto no navegador.`);
+      return null;
     }
-    const term = vscode.window.createTerminal(opts);
-    if (!opts.shellPath) term.sendText([exe, ...p.loginArgs].join(' '));
-    term.show();
-    this.pollLogin(id);
+    this.uiLogins[key] = true;
+    this.loginPolls[provider] = this.loginPolls[provider] || true;
+    this.postProviders();
+    let child = null;
+    let conn = null;
+    let url = null;
+    let out = '';
+    let exited = false;
+    let done = false;
+    const stop = () => {
+      try {
+        if (child) proc.killTree(child);
+      } catch {}
+      try {
+        if (conn) conn.dispose();
+      } catch {}
+    };
+    if (provider === 'gemini') {
+      const { AcpConnection } = require('./engines/acp');
+      conn = new AcpConnection({
+        command: exe,
+        args: ['acp'],
+        cwd: workspaceCwd(),
+        env,
+        label: 'agy-login',
+        log: (s) => this.output.append(String(s)),
+        onNotification() {},
+        onRequest: async () => ({}),
+        onExit: () => (exited = true),
+      });
+      (async () => {
+        const init = await conn.request('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'apotheosys', version: '1' } }, 30000);
+        const methods = (init && init.authMethods) || [];
+        const m = methods.find((x) => x.id === 'oauth-personal') || methods.find((x) => /google|oauth/i.test(`${x.id} ${x.name}`)) || methods[0];
+        if (!m) throw new Error('o agy não ofereceu login pelo Google');
+        await conn.request('authenticate', { methodId: m.id }, 5 * 60 * 1000);
+      })().catch((e) => {
+        if (!done) this.output.appendLine(`[login] Gemini: ${e.message}`);
+      });
+    } else {
+      child = proc.guardStreams(proc.spawnSafe(exe, p.loginArgs, { cwd: workspaceCwd(), env, group: true }));
+      const onData = (d) => {
+        out += String(d);
+        if (!url) {
+          const m = out.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '').match(/https:\/\/[^\s"'<>]+/);
+          if (m) url = m[0];
+        }
+      };
+      child.stdout.on('data', onData);
+      child.stderr.on('data', onData);
+      child.on('exit', () => (exited = true));
+      child.on('error', () => (exited = true));
+    }
+    const offer = async () => {
+      if (done) return;
+      const acts = child ? ['Abrir a página de login', 'Colar código'] : [];
+      const msg = child
+        ? `Entre na sua conta de ${name} na página que abriu no navegador. Se ela mostrar um código, clique em "Colar código".`
+        : `Entre na sua conta Google na página que abriu no navegador.`;
+      const pick = await vscode.window.showInformationMessage(msg, ...acts);
+      if (done || !pick) return;
+      if (pick === 'Abrir a página de login' && url) vscode.env.openExternal(vscode.Uri.parse(url));
+      if (pick === 'Colar código') {
+        const code = await vscode.window.showInputBox({ prompt: `Cole o código que a página de login do ${p.name} mostrou`, ignoreFocusOut: true });
+        if (code && code.trim() && child && child.stdin && child.stdin.writable) child.stdin.write(code.trim() + '\n');
+      }
+      offer();
+    };
+    try {
+      return await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: `Conectando ${name}`, cancellable: true },
+        async (progress, token) => {
+          progress.report({ message: 'termine o login no navegador…' });
+          setTimeout(offer, 1200);
+          const started = Date.now();
+          let afterExit = 0;
+          while (!token.isCancellationRequested && Date.now() - started < 5 * 60 * 1000) {
+            await new Promise((ok) => setTimeout(ok, 3000));
+            const r = await p.detect(exe, { ...this.detectCtx(p), env }).catch(() => null);
+            if (r && r.status === 'connected') {
+              vscode.window.showInformationMessage(`${name} conectado${r.email ? ` (${r.email})` : ''}.`);
+              return r;
+            }
+            // o CLI saiu sem conectar: confere mais duas vezes e desiste
+            if (exited && ++afterExit > 2) {
+              vscode.window.showWarningMessage(`O login de ${name} não terminou. Tente de novo.`);
+              return null;
+            }
+          }
+          return null;
+        }
+      );
+    } finally {
+      done = true;
+      stop();
+      delete this.uiLogins[key];
+      if (this.loginPolls[provider] === true) delete this.loginPolls[provider];
+      this.postProviders();
+    }
   }
 
   pollLogin(id) {
@@ -1846,19 +1972,43 @@ class ApotheosysProvider {
     if (!p || !p.logoutArgs) return;
     const ok = await vscode.window.showWarningMessage(`Desconectar ${p.name} do Apotheosys? Isso faz logout da CLI (${p.via}) neste computador.`, { modal: true }, 'Desconectar');
     if (ok !== 'Desconectar') return;
-    await run(p.exe(config()), p.logoutArgs, 20000);
+    // sai da conta em uso nesta janela (uma conta extra sai só dela; a da máquina, só se for a da vez)
+    await run(p.exe(config()), p.logoutArgs, 20000, undefined, ACCOUNT_PROVIDERS.includes(id) ? this.accountEnv(id) : undefined);
     await this.refreshProviders();
     this.onProvidersChanged();
   }
 
-  install(id) {
+  // instala em segundo plano, com progresso na interface (sem terminal); depois oferece conectar
+  async install(id) {
     const p = PROVIDERS[id];
     if (!p) return;
     if (!p.installCommand) return vscode.env.openExternal(vscode.Uri.parse(p.installUrl));
-    const term = vscode.window.createTerminal({ name: `Instalar ${p.name}`, cwd: workspaceCwd(), location: { viewColumn: vscode.ViewColumn.Beside } });
-    term.sendText(p.installCommand);
-    term.show();
-    this.pollLogin(id);
+    const [cmd, ...args] = p.installCommand.split(/\s+/);
+    const r = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: `Instalando ${p.name}`, cancellable: false },
+      async (progress) => {
+        progress.report({ message: 'pode levar alguns minutos…' });
+        return run(cmd, args, 10 * 60 * 1000);
+      }
+    );
+    this.output.appendLine(`[instalar] ${p.installCommand}\n${(r.out || '').slice(-2000)}\n${(r.err || '').slice(-2000)}`);
+    if (r.code !== 0 || r.missing) {
+      const pick = await vscode.window.showErrorMessage(
+        `Não consegui instalar ${p.name}${r.missing ? ` (não achei "${cmd}": instale o Node.js primeiro)` : ''}.`,
+        'Ver o log',
+        'Abrir a página de instalação'
+      );
+      if (pick === 'Ver o log') this.output.show(true);
+      if (pick === 'Abrir a página de instalação') vscode.env.openExternal(vscode.Uri.parse(p.installUrl));
+      return;
+    }
+    await this.refreshProviders();
+    this.onProvidersChanged();
+    const st = (this.providers[id] || {}).status;
+    if (st === 'disconnected') {
+      const pick = await vscode.window.showInformationMessage(`${p.name} instalado. Conectar agora?`, 'Conectar');
+      if (pick === 'Conectar') this.login(id);
+    } else vscode.window.showInformationMessage(`${p.name} instalado.`);
   }
 
   postSubUsage() {
@@ -2955,6 +3105,9 @@ class ApotheosysProvider {
       case 'restart':
         await this.restart();
         break;
+      case 'manageAccounts':
+        if (m.provider) this.manageAccounts(m.provider);
+        break;
       case 'login':
         if (m.provider) this.login(m.provider);
         else this.login(this.orchestrator.split(':')[0]);
@@ -3428,7 +3581,7 @@ class ApotheosysProvider {
       },
       gemini: {
         file: 'gemini-agy.mjs',
-        env: { AGY_PATH: PROVIDERS.gemini.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv, APO_CONTEXT_FILE: this.bridgeContextFile() },
+        env: { ...this.accountEnv('gemini'), AGY_PATH: PROVIDERS.gemini.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv, APO_CONTEXT_FILE: this.bridgeContextFile() },
       },
       gpt: {
         file: 'codex-bridge.mjs',
@@ -3523,7 +3676,7 @@ class ApotheosysProvider {
         web: access.web,
         exe: { claude: c.get('claudePath'), codex: PROVIDERS.gpt.exe(c), agy: c.get('path'), agyc: c.get('path') },
         // conta da vez de cada IA nesta janela (lida de novo quando o membro reinicia)
-        env: { claude: () => this.accountEnv('claude'), codex: () => this.accountEnv('gpt') },
+        env: { claude: () => this.accountEnv('claude'), codex: () => this.accountEnv('gpt'), agy: () => this.accountEnv('gemini'), agyc: () => this.accountEnv('gemini') },
         onModels: (id, list) => (id === 'codex' ? this.onGptModels(list) : null),
       });
       return engine;
@@ -3533,6 +3686,7 @@ class ApotheosysProvider {
         ...common,
         exe: c.get('path'),
         mcpServers: acpServers,
+        env: this.accountEnv('gemini'),
         mode: this.permissionModeFor('gemini'),
         resume: resumeFrom && resumeFrom.sessionId,
       });
@@ -4488,54 +4642,69 @@ class ApotheosysProvider {
 
   async addAccount(provider) {
     const name = QUOTA_NAME[provider];
+    if (provider === 'gemini') {
+      const ok = await vscode.window.showWarningMessage(
+        'Várias contas Google no Gemini é experimental.',
+        {
+          modal: true,
+          detail:
+            'O Antigravity guarda o login num lugar só da máquina. O Apotheosys confere antes se esta versão do agy separa a conta nova; se não separar, ele cancela sem fazer login e nada muda. ' +
+            'Mesmo assim, se depois do login a sua conta Google de sempre trocar, é só entrar nela de novo em Conectar.',
+        },
+        'Continuar'
+      );
+      if (ok !== 'Continuar') return;
+    }
     const label = await vscode.window.showInputBox({ prompt: `Nome para a nova conta de ${name}`, placeHolder: 'ex.: trabalho, pessoal 2, cliente X' });
     if (label === undefined) return;
     const a = this.acctStore().add(provider, label);
+    if (provider === 'gemini' && !(await this.geminiScopeIsolated(a.id))) {
+      this.acctStore().remove(provider, a.id);
+      vscode.window.showWarningMessage(
+        'O Antigravity desta máquina ainda não separa contas: com a conta nova ele continuou na sua conta Google de sempre. Cancelei sem fazer login, nada foi alterado. Quando o agy ganhar esse suporte, isto passa a funcionar sozinho.'
+      );
+      return;
+    }
     const q = this.accountQueue(provider);
     await this.saveAccountQueue(provider, q);
     this.loginAccount(provider, a.id);
   }
 
+  // Conta Google extra (experimental): antes de logar, a conta nova tem que aparecer DESLOGADA.
+  // Se aparecer logada, o agy ignorou o escopo e está lendo a conta da máquina; logar ali poderia
+  // trocar a conta da máquina, então não seguimos.
+  async geminiScopeIsolated(id) {
+    const p = PROVIDERS.gemini;
+    const env = this.acctStore().env('gemini', id);
+    const r = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Conferindo se o Antigravity separa contas…' }, () =>
+      p.detect(p.exe(config()), { ...this.detectCtx(p), env }).catch(() => null)
+    );
+    const isolated = !!r && r.status !== 'connected' && r.status !== 'missing';
+    this.output.appendLine(`[contas] Gemini: escopo ${isolated ? 'separado' : 'não separado'} (${r ? r.status : 'sem resposta'})`);
+    return isolated;
+  }
+
   // login de uma conta extra: o CLI roda com a pasta daquela conta, a da máquina não muda
   loginAccount(provider, id) {
-    const p = PROVIDERS[provider];
     const a = this.acctStore().get(provider, id);
-    if (!p || !a || a.machine) return;
-    const exe = p.exe(config());
-    const env = this.acctStore().env(provider, id);
-    const opts = { name: `Conectar ${p.name} · ${a.label}`, cwd: workspaceCwd(), env, location: { viewColumn: vscode.ViewColumn.Beside } };
-    if (path.isAbsolute(exe)) {
-      opts.shellPath = exe;
-      opts.shellArgs = p.loginArgs;
-    }
-    const term = vscode.window.createTerminal(opts);
-    if (!opts.shellPath) term.sendText([exe, ...p.loginArgs].join(' '));
-    term.show();
-    const started = Date.now();
-    const key = `acct:${provider}:${id}`;
-    clearInterval(this.loginPolls[key]);
-    let inFlight = false;
-    this.loginPolls[key] = setInterval(async () => {
-      if (inFlight) return;
-      inFlight = true;
-      try {
-        const r = await p.detect(exe, { ...this.detectCtx(p), env });
-        const done = r.status === 'connected';
-        if (done || Date.now() - started > 5 * 60 * 1000) {
-          clearInterval(this.loginPolls[key]);
-          delete this.loginPolls[key];
-          if (done) {
-            this.acctStore().update(provider, id, { email: r.email || '', plan: r.plan || '', checkedAt: Date.now() });
-            vscode.window.showInformationMessage(`Conta "${a.label}" de ${p.name} conectada${r.email ? ` (${r.email})` : ''}. Ela entra na fila de contas desta janela.`);
-            this.postProviders();
-            this.scheduleSideViews();
-          }
+    if (!PROVIDERS[provider] || !a || a.machine) return;
+    this.uiLogin(provider, this.acctStore().env(provider, id), a.label).then(
+      async (r) => {
+        if (!r) return;
+        this.acctStore().update(provider, id, { email: r.email || '', plan: r.plan || '', checkedAt: Date.now() });
+        // Gemini (experimental): a conta da máquina tem que continuar logada depois do login da extra
+        if (provider === 'gemini') {
+          const p = PROVIDERS.gemini;
+          const machine = await p.detect(p.exe(config()), { ...this.detectCtx(p), env: {} }).catch(() => null);
+          if (!machine || machine.status !== 'connected')
+            vscode.window.showWarningMessage('Depois do login da conta nova, o Antigravity da máquina ficou sem login. Entre de novo na sua conta Google de sempre em Conectar.');
         }
-      } catch {
-      } finally {
-        inFlight = false;
-      }
-    }, 3000);
+        vscode.window.showInformationMessage(`A conta "${a.label}" entrou na fila de contas de ${PROVIDERS[provider].name} desta janela.`);
+        this.postProviders();
+        this.scheduleSideViews();
+      },
+      (e) => this.output.appendLine(`[contas] login de ${a.label}: ${e.message}`)
+    );
   }
 
   // escolhe a conta da vez nesta janela (null = a primeira da fila com cota) e reinicia a IA nela

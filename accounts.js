@@ -13,10 +13,12 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
-const PROVIDERS = ['claude', 'gpt'];
+// gemini: experimental. O agy guarda o login num lugar só da máquina; ANTIGRAVITY_CREDENTIAL_SCOPE
+// separa por "escopo" (se a versão do agy respeitar). A IDE confere antes de logar.
+const PROVIDERS = ['claude', 'gpt', 'gemini'];
 const MACHINE = 'machine';
-const ENV_VAR = { claude: 'CLAUDE_CONFIG_DIR', gpt: 'CODEX_HOME' };
-const NAME = { claude: 'Claude', gpt: 'GPT' };
+const ENV_VAR = { claude: 'CLAUDE_CONFIG_DIR', gpt: 'CODEX_HOME', gemini: 'ANTIGRAVITY_CREDENTIAL_SCOPE' };
+const NAME = { claude: 'Claude', gpt: 'GPT', gemini: 'Gemini' };
 
 function defaultHome() {
   return path.join(os.homedir(), '.apotheosys');
@@ -121,6 +123,8 @@ class AccountStore {
   // variáveis que fazem o CLI usar esta conta (vazio para a da máquina)
   env(provider, id) {
     if (!id || id === MACHINE || !ENV_VAR[provider]) return {};
+    // o agy recebe um nome de escopo, não uma pasta
+    if (provider === 'gemini') return { [ENV_VAR.gemini]: `apotheosys-${id}` };
     return { [ENV_VAR[provider]]: this.dirOf(provider, id) };
   }
 }

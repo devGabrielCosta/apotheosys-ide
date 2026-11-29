@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.8.2
+
+**Tudo pela interface, sem terminal**
+- Conectar uma IA ou uma conta extra não abre mais terminal: o login oficial (OAuth) abre no navegador e a IDE acompanha com uma barra de progresso. Se a página mostrar um código, a IDE pede numa caixa e entrega para a IA. O Gemini usa o "Log in with Google" do próprio Antigravity.
+- Instalar uma IA roda em segundo plano, com progresso, e oferece conectar no fim.
+- A Central principal e o menu IAs do chat mostram a conta em uso de Claude e GPT, com o botão para adicionar outra conta ou mudar a fila.
+- Desconectar sai da conta em uso naquela janela, e não sempre da conta da máquina.
+- **Várias contas Google no Gemini (experimental):** dá para adicionar contas Google extras pelo mesmo menu de contas, com fila por janela. Antes de qualquer login, o Apotheosys confere se o Antigravity da máquina separa a conta nova; se não separar (o caso da versão atual do agy), ele cancela sem fazer login e nada muda na sua conta. Quando o agy ganhar esse suporte, passa a funcionar sozinho.
+- Botão de fechar (×) no canto direito do chat lateral, ao lado do histórico e do menu.
+
 ## 2.8.1
 
 **Conectar pela interface**

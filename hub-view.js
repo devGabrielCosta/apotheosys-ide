@@ -132,6 +132,8 @@ class HubView {
         return p.refreshProviders();
       case 'connectOther':
         return p.connectOtherAi();
+      case 'manageAccounts':
+        return p.manageAccounts(m.id);
       case 'login':
         return p.login(m.id);
       case 'toggleProvider':

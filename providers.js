@@ -90,9 +90,10 @@ const PROVIDERS = {
     exe: (cfg) => findAgy(cfg.get('path')),
     loginArgs: [],
     logoutArgs: null,
-    async detect(exe) {
-      let r = await run(exe, ['models'], 45000);
-      if (!r.missing && !/\t/.test(r.out)) r = await run(exe, ['models'], 45000);
+    async detect(exe, ctx) {
+      const env = ctx && ctx.env;
+      let r = await run(exe, ['models'], 45000, undefined, env);
+      if (!r.missing && !/\t/.test(r.out)) r = await run(exe, ['models'], 45000, undefined, env);
       if (r.missing) return { status: 'missing', detail: 'Antigravity CLI (agy) não encontrado' };
       const rows = [];
       r.out.split(/\r?\n/).forEach((line) => {
@@ -212,9 +213,9 @@ async function fetchClaudeUsage(exe, env) {
   return { windows, insights, at: Date.now(), ok: windows.length > 0 };
 }
 
-async function fetchGeminiUsage(exe) {
+async function fetchGeminiUsage(exe, env) {
   const timeoutSec = 60;
-  const r = await run(exe, ['-p', '/usage', '--output-format', 'json', '--print-timeout', `${timeoutSec}s`], (timeoutSec + 15) * 1000);
+  const r = await run(exe, ['-p', '/usage', '--output-format', 'json', '--print-timeout', `${timeoutSec}s`], (timeoutSec + 15) * 1000, undefined, env);
   let data = null;
   try {
     data = JSON.parse(r.out.slice(r.out.indexOf('{')));

@@ -67,6 +67,12 @@
         h += `<button type="button" class="linkbtn" data-key="install-${pid}" data-a="install" data-id="${pid}">instalar</button>`;
       }
       h += '</div>';
+      // conta em uso nesta janela + acesso às outras contas (Claude e GPT)
+      if (p.account && p.status === 'connected') {
+        const a = p.account;
+        const pos = a.total > 1 ? ` · ${a.pos} de ${a.total} na fila` : '';
+        h += `<div class="lim-row acct-line"><span title="Conta em uso nesta janela">Conta: ${esc(a.label || 'da máquina')}${esc(pos)}</span><button type="button" class="linkbtn" data-key="accts-${pid}" data-a="manageAccounts" data-id="${pid}">${a.total > 1 ? 'contas e fila' : '+ outra conta'}</button></div>`;
+      }
       (off ? [] : limits).forEach((l) => {
         if (!l) return;
         const util = l.exhausted ? 1 : clampRatio(l.utilization);

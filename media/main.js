@@ -2307,10 +2307,22 @@
         btn.addEventListener('click', () => post({ type: 'install', provider: p.id }));
       }
       if (btn) row.appendChild(btn);
+      // várias contas (Claude e GPT): conta em uso nesta janela e o menu de contas
+      if (p.account && p.status === 'connected' && p.enabled !== false) {
+        const a = p.account;
+        const info = row.querySelector('.acct-detail');
+        if (info) info.textContent = `Conta: ${a.label || 'da máquina'}${a.total > 1 ? ` · ${a.pos} de ${a.total} na fila` : ''}`;
+        const more = el('button', 'btn small');
+        more.type = 'button';
+        more.textContent = a.total > 1 ? 'Contas' : '+ Conta';
+        more.title = 'Adicionar outra conta ou mudar a fila de uso desta janela';
+        more.addEventListener('click', () => post({ type: 'manageAccounts', provider: p.id }));
+        row.appendChild(more);
+      }
       container.appendChild(row);
     });
     container.appendChild(
-      el('div', 'acct-hint', 'Conectar abre o login da própria CLI (terminal + navegador). Assim que você entrar, a IA aparece aqui sozinha e os modelos dela entram na lista de orquestradores.')
+      el('div', 'acct-hint', 'Conectar abre o login oficial da IA no navegador (sem terminal). Assim que você entrar, a IA aparece aqui sozinha e os modelos dela entram na lista de orquestradores.')
     );
   }
 
@@ -3375,7 +3387,17 @@
       if (tabMenu) closeTabMenu();
       else openChromeMoreMenu(moreBtn);
     });
-    actions.append(histBtn, moreBtn);
+    // fecha o painel do chat (a conversa continua; reabre pelo ícone do Apotheosys)
+    const closeBtn = el(
+      'button',
+      'tab-act',
+      '<svg viewBox="0 0 16 16" class="ic"><path fill="currentColor" d="M8 7.3l3.6-3.6.7.7L8.7 8l3.6 3.6-.7.7L8 8.7l-3.6 3.6-.7-.7L7.3 8 3.7 4.4l.7-.7L8 7.3z"/></svg>'
+    );
+    closeBtn.type = 'button';
+    closeBtn.title = 'Fechar o painel do chat';
+    closeBtn.setAttribute('aria-label', 'Fechar o painel do chat');
+    closeBtn.addEventListener('click', () => post({ type: 'tabAction', action: 'closePanel' }));
+    actions.append(histBtn, moreBtn, closeBtn);
     tabstrip.appendChild(actions);
     list.scrollLeft = prevScroll;
     if (focusedId) {
