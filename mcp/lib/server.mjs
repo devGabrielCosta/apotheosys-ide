@@ -183,6 +183,23 @@ function isPidAlive(pid) {
   }
 }
 
+// A ponte nativa é uma só para todas as janelas da IDE: sem o id da janela dona destes agentes ela
+// agia na janela em foco, que pode ser a de outro projeto. Só ide_window escolhe outra de propósito.
+export function withOwnWindow(bridge, action, params, ownId = process.env.APO_IDE_WINDOW_ID) {
+  const p = params && typeof params === "object" ? params : {};
+  if (!bridge || bridge.kind !== "native" || !/^\d+$/.test(String(ownId || ""))) return p;
+  if (action === "ide_window" && p.windowId !== undefined) return p;
+  return { ...p, windowId: Number(ownId) };
+}
+
+// URL do WebSocket CDP do navegador integrado presa à janela dona destes agentes
+export function windowScopedWs(url, ownId = process.env.APO_IDE_WINDOW_ID) {
+  if (!url || !/^\d+$/.test(String(ownId || ""))) return url;
+  const u = new URL(url);
+  u.searchParams.set("window", String(ownId));
+  return u.toString();
+}
+
 export function readNativeBridgeFile() {
   const bridgeFile = process.env.APOTHEOSYS_BRIDGE_FILE || join(homedir(), ".apotheosys-ide", "bridge.json");
   if (!existsSync(bridgeFile)) return null;

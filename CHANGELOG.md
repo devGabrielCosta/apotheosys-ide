@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.7.1
+
+**Correção grave**
+- Com duas janelas da IDE abertas (um projeto em cada), os agentes de um projeto abriam abas do navegador integrado e mexiam na IDE (arquivos, terminal, comandos) da janela do outro projeto: a ponte da IDE agia na janela em foco. Agora cada janela manda o próprio id em todo pedido, e a ponte só age nela; se a janela não existir, recusa em vez de cair em outra.
+
 ## 2.7.0
 
 **O orquestrador orquestra de verdade**

@@ -3232,6 +3232,9 @@ class ApotheosysProvider {
     } catch (e) {
       this.output.appendLine(`[ide] falha ao iniciar ponte da IDE: ${e.message}`);
     }
+    // id desta janela da IDE: as pontes mandam em todo pedido à ponte nativa (navegador integrado,
+    // controle da IDE), para os agentes desta janela nunca agirem na janela de outro projeto
+    const ideWindowId = await ownIdeWindowId();
     const cwd = workspaceCwd();
     const hasProj = hasProjectWorkspace();
     const kbCwd = hasProj ? cwd : null;
@@ -3304,6 +3307,7 @@ class ApotheosysProvider {
       APO_CWD: cwd,
       APO_IDE_NATIVE: isApotheosysIde() ? '1' : '0',
     };
+    if (ideWindowId) ideEnv.APO_IDE_WINDOW_ID = ideWindowId;
     if (bridgeInfo && bridgeInfo.url && bridgeInfo.token) {
       ideEnv.APO_IDE_URL = bridgeInfo.url;
       ideEnv.APO_IDE_TOKEN = bridgeInfo.token;
@@ -3321,6 +3325,7 @@ class ApotheosysProvider {
     if (c.get('browser.connectUrl')) browserEnv.APO_BROWSER_URL = String(c.get('browser.connectUrl'));
     else if (browserTarget === 'ide' && process.env.APO_IDE_BROWSER_URL) browserEnv.APO_BROWSER_URL = process.env.APO_IDE_BROWSER_URL;
     browserEnv.APO_BROWSER_MODE = browserTarget === 'chrome-isolado' ? 'own' : browserTarget === 'ide' && isApotheosysIde() ? 'ide' : 'user';
+    if (ideWindowId) browserEnv.APO_IDE_WINDOW_ID = ideWindowId;
     const browserServer = { file: 'browser-server.mjs', env: browserEnv };
     const browserTools = browserOn ? ['mcp__apotheosys-browser'] : [];
     const ownServers = () => [['apotheosys', apoServer], ['apotheosys-ide', ideServer], ...(browserOn ? [['apotheosys-browser', browserServer]] : [])];
@@ -5291,6 +5296,21 @@ ${isEditor ? '' : '<div id="tabstrip" class="tabstrip" role="tablist" aria-label
 }
 
 let activeProvider = null;
+
+let ideWindowIdPromise = null;
+function ownIdeWindowId() {
+  if (!isApotheosysIde()) return Promise.resolve(null);
+  if (!ideWindowIdPromise)
+    ideWindowIdPromise = Promise.resolve(vscode.commands.executeCommand('apotheosys.ide.windowId'))
+      .then((id) => (Number.isInteger(id) && id > 0 ? String(id) : null))
+      .catch(() => null)
+      .then((id) => {
+        // IDE antiga, sem o comando: tenta de novo na próxima vez
+        if (!id) ideWindowIdPromise = null;
+        return id;
+      });
+  return ideWindowIdPromise;
+}
 
 function isApotheosysIde() {
   return /apotheosys/i.test(String(vscode.env.appName || ''));

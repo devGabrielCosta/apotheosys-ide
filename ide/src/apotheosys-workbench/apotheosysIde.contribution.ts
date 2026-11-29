@@ -7,7 +7,8 @@ import { Range } from '../../../../editor/common/core/range.js';
 import { IBulkEditService, ResourceTextEdit } from '../../../../editor/browser/services/bulkEditService.js';
 import { ICodeEditorService } from '../../../../editor/browser/services/codeEditorService.js';
 import { ITextModelService } from '../../../../editor/common/services/resolverService.js';
-import { ICommandService } from '../../../../platform/commands/common/commands.js';
+import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
+import { INativeHostService } from '../../../../platform/native/common/native.js';
 import { ConfigurationTarget, IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { Extensions as ConfigurationExtensions, IConfigurationRegistry } from '../../../../platform/configuration/common/configurationRegistry.js';
 import { IMarkerService, MarkerSeverity } from '../../../../platform/markers/common/markers.js';
@@ -1053,3 +1054,8 @@ registerWorkbenchContribution2(
 	ApotheosysShutdownGuard,
 	WorkbenchPhase.AfterRestored
 );
+
+// Cada janela da IDE tem a própria extensão e os próprios agentes, mas a ponte nativa (navegador
+// integrado, controle da IDE) é uma só no processo principal. A extensão pergunta o id da janela
+// dela e manda em todo pedido, para a ponte nunca agir em outra janela (outro projeto).
+CommandsRegistry.registerCommand('apotheosys.ide.windowId', accessor => accessor.get(INativeHostService).windowId);

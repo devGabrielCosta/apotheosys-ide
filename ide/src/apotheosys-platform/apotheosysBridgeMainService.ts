@@ -401,20 +401,24 @@ export class ApotheosysBridgeMainService extends Disposable {
 			socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n');
 			return;
 		}
-		const win = this.resolveTargetWindow({});
+		// ?window=<id>: a janela da IDE dona dos agentes que pediram. As abas que eles abrem e as que
+		// eles enxergam ficam só nela, nunca na janela de outro projeto.
+		const windowParam = new URL(req.url || '/', 'http://127.0.0.1').searchParams.get('window');
+		const win = this.resolveTargetWindow(windowParam ? { windowId: windowParam } : {});
 		if (!win) {
 			socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n');
 			return;
 		}
+		const sessionId = `${CDP_SESSION_ID}-w${win.id}`;
 		let groupId: string;
 		try {
 			// A sessão de agente padrão fica só na memória: logins (Google, AWS, Play Console) somem ao
 			// fechar a IDE. Sem o filtro de rede de agentes, as abas dos agentes usam a sessão global,
 			// persistente e a mesma das abas do usuário: logou uma vez, vale para todas as sessões.
-			const defaults = getAgentBrowserViewCreationDefaults(CDP_SESSION_ID, CDP_SESSION_ID);
+			const defaults = getAgentBrowserViewCreationDefaults(sessionId, sessionId);
 			const session = this.agentNetworkFilterService.isEnabled() ? defaults.session : { scope: BrowserViewStorageScope.Global } as const;
 			groupId = await this.browserViewGroupMainService.createGroup(
-				{ audience: { type: 'agent', sessionId: CDP_SESSION_ID } },
+				{ audience: { type: 'agent', sessionId } },
 				{
 					host: { windowId: win.id },
 					...defaults,
@@ -506,11 +510,13 @@ export class ApotheosysBridgeMainService extends Disposable {
 	}
 
 	private resolveTargetWindow(params: Record<string, unknown>): BrowserWindow | undefined {
-		if (typeof params['windowId'] === 'number') {
-			const exact = BrowserWindow.fromId(params['windowId']);
-			if (exact && !exact.isDestroyed()) {
-				return exact;
-			}
+		// Com id, é aquela janela ou nenhuma: cair na janela em foco fazia os agentes de um projeto
+		// abrirem abas e mexerem na IDE da janela de outro projeto.
+		const raw = params['windowId'];
+		const wanted = typeof raw === 'number' ? raw : typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : undefined;
+		if (wanted !== undefined) {
+			const exact = BrowserWindow.fromId(wanted);
+			return exact && !exact.isDestroyed() ? exact : undefined;
 		}
 		const focused = BrowserWindow.getFocusedWindow();
 		if (focused && !focused.isDestroyed()) {

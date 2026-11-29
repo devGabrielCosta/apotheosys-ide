@@ -1,4 +1,4 @@
-import { serve, text, accessLevel, readNativeBridgeFile } from "./lib/server.mjs";
+import { serve, text, accessLevel, readNativeBridgeFile, withOwnWindow } from "./lib/server.mjs";
 
 const RPC_TIMEOUT_MS = 30000;
 
@@ -489,6 +489,7 @@ function toolList() {
 }
 
 async function rpcCall(bridge, action, params, timeoutMs) {
+  params = withOwnWindow(bridge, action, params);
   const endpoint = `${bridge.url.replace(/\/+$/, "")}/rpc`;
   const res = await fetch(endpoint, {
     method: "POST",

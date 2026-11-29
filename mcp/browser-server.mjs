@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
-import { serve, text, accessLevel, readNativeBridgeFile } from "./lib/server.mjs";
+import { serve, text, accessLevel, readNativeBridgeFile, windowScopedWs } from "./lib/server.mjs";
 import { Cdp, wsConnect, findChrome, userDataDir, readActivePort, KEYS, snapshotScript, locateScript } from "./lib/cdp.mjs";
 
 const READ_ONLY = new Set(["browser_status", "browser_tabs", "browser_snapshot", "browser_screenshot"]);
@@ -229,7 +229,8 @@ async function connect() {
         }
         if (!info) throw new Error("Abri o navegador, mas a porta de depuração não respondeu. Se ele já estava aberto com o mesmo perfil, feche e tente de novo.");
       }
-      ws = await wsConnect(info.webSocketDebuggerUrl);
+      // no navegador integrado, as abas ficam presas à janela da IDE dona destes agentes
+      ws = await wsConnect(process.env.APO_BROWSER_MODE === "ide" && !process.env.APO_BROWSER_URL ? windowScopedWs(info.webSocketDebuggerUrl) : info.webSocketDebuggerUrl);
     }
     const cdp = new Cdp(ws);
     cdp.on("event", (msg) => {

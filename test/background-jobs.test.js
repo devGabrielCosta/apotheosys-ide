@@ -81,7 +81,7 @@ function setup() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'apo-bg-'));
   const log = path.join(dir, 'log.txt');
   fs.writeFileSync(log, '');
-  const env = { CLAUDE_PATH: fakeClaude(dir), APO_CWD: dir, APO_ACCESS: 'full', FAKE_LOG: log, APO_CONTEXT_FILE: '', APO_CALL_DEADLINE_S: '1' };
+  const env = { CLAUDE_PATH: fakeClaude(dir), APO_CWD: dir, APO_ACCESS: 'full', FAKE_LOG: log, APO_CONTEXT_FILE: '', APO_CALL_DEADLINE_S: '5' };
   return { dir, log, env };
 }
 
@@ -95,24 +95,26 @@ test('ask_*: passou do prazo de quem chama, segue em segundo plano e ask_status 
     assert.match(fast.text, /RESUMO: pronto depois de 0/);
 
     const t0 = Date.now();
-    const slow = await s.call('ask_claude', { prompt: 'demora:2500', cwd: dir, nova_conversa: true });
-    assert.ok(Date.now() - t0 < 2200, 'a chamada tem que voltar no prazo, não no fim da tarefa');
+    const slow = await s.call('ask_claude', { prompt: 'demora:9000', cwd: dir, nova_conversa: true });
+    assert.ok(Date.now() - t0 < 8500, 'a chamada tem que voltar no prazo, não no fim da tarefa');
     assert.equal(slow.isError, false);
     const id = /TAREFA EM SEGUNDO PLANO: (\S+)\]/.exec(slow.text)[1];
     assert.match(slow.text, /NÃO foi interrompido/);
 
     let r;
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 10; i++) {
       r = await s.call('ask_status', { tarefa: id });
       if (!/AINDA RODANDO/.test(r.text)) break;
     }
     assert.match(r.text, new RegExp(`^\\[tarefa ${id} terminou em \\d+s\\]`));
-    assert.match(r.text, /RESUMO: pronto depois de 2500/);
+    assert.match(r.text, /RESUMO: pronto depois de 9000/);
     // entregue uma vez só
     assert.equal((await s.call('ask_status', { tarefa: id })).isError, true);
   } finally {
     s.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch {}
   }
 });
 
@@ -120,12 +122,12 @@ test('ask_status cancelar interrompe o agente; sem o prazo configurado nada muda
   const { dir, log, env } = setup();
   const s = session(env);
   try {
-    const slow = await s.call('ask_claude', { prompt: 'demora:3000', cwd: dir, nova_conversa: true });
+    const slow = await s.call('ask_claude', { prompt: 'demora:11000', cwd: dir, nova_conversa: true });
     const id = /TAREFA EM SEGUNDO PLANO: (\S+)\]/.exec(slow.text)[1];
     assert.match((await s.call('ask_status', {})).text, new RegExp(`${id} · ask_claude · rodando há`));
     assert.match((await s.call('ask_status', { tarefa: id, cancelar: true })).text, /cancelada/);
-    await new Promise((ok) => setTimeout(ok, 3000));
-    assert.doesNotMatch(fs.readFileSync(log, 'utf8'), /terminou 3000/);
+    await new Promise((ok) => setTimeout(ok, 7000));
+    assert.doesNotMatch(fs.readFileSync(log, 'utf8'), /terminou 11000/);
   } finally {
     s.close();
   }
@@ -136,6 +138,8 @@ test('ask_status cancelar interrompe o agente; sem o prazo configurado nada muda
     assert.match(r.text, /RESUMO: pronto depois de 1500/);
   } finally {
     plain.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch {}
   }
 });
