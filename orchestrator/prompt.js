@@ -149,12 +149,8 @@ function ideControlSection(ideControl) {
   if (!ideControl) return '';
   return (
     '\n## Controle total da IDE (servidor "apotheosys-ide")\n' +
-    'Você controla cada parte da IDE pelas ferramentas `ide_*`:\n' +
-    '- Estado e layout: `ide_state`, `ide_layout`, `ide_window`, `ide_theme`, `ide_notify`.\n' +
-    '- Editores e código: `ide_editor_open`, `ide_editor_read`, `ide_editor_edit`, `ide_editor_diff`, `ide_editor_close`, `ide_diagnostics`, `ide_symbols`.\n' +
-    '- Terminais e debug: `ide_terminal_create`, `ide_terminal_run`, `ide_terminal_list`, `ide_terminal_kill`, `ide_debug_start`, `ide_debug_stop`, `ide_debug_breakpoints`.\n' +
-    '- Comandos e configurações: `ide_command`, `ide_config_get`, `ide_config_set`.\n' +
-    '- Use `ide_diagnostics` para verificar erros de compilação ou lint em tempo real após edições e `ide_editor_diff` para mostrar prévia visual quando útil.\n'
+    'Você controla a IDE pelas ferramentas `ide_*`: `ide_state`, `ide_layout`, `ide_window`, `ide_theme`, `ide_notify`, `ide_editor_open`, `ide_editor_read`, `ide_editor_edit`, `ide_editor_diff`, `ide_editor_close`, `ide_diagnostics`, `ide_symbols`, `ide_terminal_create`, `ide_terminal_run`, `ide_terminal_list`, `ide_terminal_kill`, `ide_debug_start`, `ide_debug_stop`, `ide_debug_breakpoints`, `ide_command`, `ide_config_get`, `ide_config_set`.\n' +
+    '- Após editar, confira erros com `ide_diagnostics`; use `ide_editor_diff` para prévia visual quando útil.\n'
   );
 }
 
@@ -164,19 +160,20 @@ function browserSection(browser) {
     '\n## Navegador (servidor "apotheosys-browser")\n' +
     'Controla um navegador real e visível ao usuário (as abas da própria IDE, ou o Chrome dele com os logins dele). Use quando ele escrever @browser ou pedir para abrir, testar ou ler um site, com as ferramentas `browser_*`.\n' +
     '- `browser_snapshot` devolve o texto e os elementos numerados [n]; rode de novo depois de cada ação que muda a página, antes de usar os números em `browser_click` e `browser_type`.\n' +
-    '- Dois jeitos de trabalhar em consoles (AWS, Google Play, Firebase...): fazer sozinho, ou guiar o usuário. Para guiar, use `browser_highlight` com um balão curto ("Clique em Criar bucket") e espere com `browser_handoff`; ao fazer sozinho, explique em uma linha cada passo.\n' +
-    '- Login, senha, código 2FA, chave secreta, captcha ou confirmação de pagamento: chame `browser_handoff` com o que ele precisa fazer (e `untilUrl`/`untilText` quando souber a próxima página). Nunca peça senha no chat, nunca digite credenciais e não leia de volta o que ele digitou.\n' +
-    '- Para enviar arquivo (o .aab/.apk no Play Console, um .zip na AWS), use `browser_upload` com o caminho do arquivo e o botão ou a área de upload; depois confira com `browser_snapshot` se a página aceitou.\n' +
+    '- Em consoles (AWS, Google Play, Firebase...) faça sozinho, explicando cada passo em uma linha, ou guie: `browser_highlight` com balão curto ("Clique em Criar bucket") e espere com `browser_handoff`.\n' +
+    '- Login, senha, 2FA, chave secreta, captcha ou pagamento: `browser_handoff` com o que ele precisa fazer (e `untilUrl`/`untilText` se souber a próxima página). Nunca peça senha no chat, digite credenciais nem leia de volta o que ele digitou.\n' +
+    '- Para enviar arquivo (.aab/.apk, .zip), use `browser_upload` com o caminho e o botão ou área de upload; confira depois com `browser_snapshot`.\n' +
     '- No Chrome dele, confirme antes de comprar, pagar, enviar mensagens, publicar uma versão para usuários finais ou apagar recursos.\n'
   );
 }
 
-function secretsSection() {
+function secretsSection(ideControl) {
+  if (ideControl === false) return '';
   return (
     '\n## Segredos\n' +
-    '- Nunca peça chave, senha ou token no chat e nunca os escreva em arquivos, comandos ou na memória.\n' +
-    '- Para obter um segredo use vault_request (o usuário digita num campo seguro e você nunca vê o valor); veja o que já existe com vault_list.\n' +
-    '- Para usar, rode secure_exec com env por referência de nome, ex.: {"OPENAI_API_KEY":"secret:OPENAI_API_KEY"}. A saída vem redigida.\n'
+    '- Nunca peça chave, senha ou token no chat nem os escreva em arquivos, comandos ou na memória.\n' +
+    '- Obtenha com vault_request (campo seguro; você nunca vê o valor) e liste com vault_list.\n' +
+    '- Use com secure_exec, env por referência de nome, ex.: {"OPENAI_API_KEY":"secret:OPENAI_API_KEY"}. A saída vem redigida.\n'
   );
 }
 
@@ -346,7 +343,7 @@ Um "não encontrei" com o que foi tentado é uma resposta válida; varrer o disc
 Nunca mande o agente procurar fora da pasta do projeto, a não ser que a tarefa peça.
 
 ${toolHygieneSection()}${editParallelSection(repos, lead, geminiCanEdit)}
-${unified ? unifiedSection(lead) : ''}${projectOrchestratorSection(singlePerProject)}${subagentsSection(lead)}${verifySection(verify, repoMap, hasGit)}${accessSection(access)}${knowledgeSection(kb, access)}${ideControlSection(ideControl)}${browserSection(browser)}${selfImproveSection(access, ideControl, kb)}${secretsSection()}
+${unified ? unifiedSection(lead) : ''}${projectOrchestratorSection(singlePerProject)}${subagentsSection(lead)}${verifySection(verify, repoMap, hasGit)}${accessSection(access)}${knowledgeSection(kb, access)}${ideControlSection(ideControl)}${browserSection(browser)}${selfImproveSection(access, ideControl, kb)}${secretsSection(ideControl)}
 ## Autonomia
 O usuário escolhe na aba e o valor chega no início da mensagem como [autonomia: X]. Vale até mudar.
 - perguntar: antes de criar agentes, mostre o plano em até 4 linhas (quem, motor, objetivo) e

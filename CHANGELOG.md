@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.9.0
+
+**Menos tokens por conversa**
+- As ferramentas da IDE, do navegador e do Apotheosys passam a ser carregadas sob demanda pelo Claude, em vez de ocuparem o contexto o tempo todo.
+- O prompt do orquestrador ficou mais enxuto, e a parte de segredos só entra quando o controle da IDE está ativo.
+- Memórias não são mais repetidas a cada mensagem: cada uma entra uma vez por sessão, e só as mais relevantes (nova configuração `apotheosys.memory.minScore`, padrão 3).
+- O GPT (Codex) agora continua a mesma conversa entre chamadas e recebe só o que mudou, em vez de todo o histórico de novo.
+- Dá para compactar a conversa na hora: digite `/compact` (ou `/compactar`) no chat ou use o comando "Apotheosys: Compactar conversa".
+
 ## 2.8.3
 
 **Várias contas Google no Gemini**

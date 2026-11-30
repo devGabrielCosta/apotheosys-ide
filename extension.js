@@ -443,6 +443,7 @@ class ApotheosysProvider {
     this.verifyAbort = null;
     this.disposePromise = null;
     this.rulesKey = '';
+    this.sentMemoryIds = new Set();
     this.saveTimer = null;
     this.session = null;
     this.pendingResume = null;
@@ -3887,6 +3888,7 @@ class ApotheosysProvider {
     this.clearSaveTimer();
     if (!resumeFrom && !keepUi && this.session) this.saveSession();
     this.stop();
+    this.sentMemoryIds.clear();
     const gen = ++this.startSeq;
     if (this.detecting) await this.detecting;
     if (gen !== this.startSeq) return;
@@ -4139,6 +4141,7 @@ class ApotheosysProvider {
       memoryOn: c.get('memory.enabled', true) !== false,
       autoSave: c.get('memory.autoSave', true) !== false,
       perMessage: Math.max(0, Number(c.get('memory.perMessage', 3)) || 0),
+      minScore: Math.max(0.5, Math.min(10, Number(c.get('memory.minScore', 3)) || 3)),
       skillsOn: c.get('skills.enabled', true) !== false,
       disabledSkills: c.get('skills.disabled', []) || [],
     };
@@ -4170,12 +4173,17 @@ class ApotheosysProvider {
     const k = this.kbConfig();
     if (!k.memoryOn || !k.perMessage) return [];
     const kbCwd = hasProjectWorkspace() ? workspaceCwd() : null;
-    return this.memory.search(kbCwd, { query: text, limit: k.perMessage, minScore: 2, touch: true });
+    const sent = this.sentMemoryIds;
+    const wide = this.memory.search(kbCwd, { query: text, limit: k.perMessage + sent.size, minScore: k.minScore });
+    const fresh = wide.filter((m) => !sent.has(m.id)).slice(0, k.perMessage);
+    if (fresh.length) this.memory.touch(fresh.map((m) => m.id));
+    return fresh;
   }
 
   memoryNote(text, prefetched) {
     const found = prefetched || this.memoryMatches(text);
     if (!found.length) return null;
+    found.forEach((m) => this.sentMemoryIds.add(m.id));
     return `[Apotheosys, memórias que podem ajudar nesta mensagem:\n${found.map((m) => `- ${m.text}${m.context ? ` (útil quando: ${m.context})` : ''}`).join('\n')}]`;
   }
 
@@ -4267,6 +4275,9 @@ class ApotheosysProvider {
         return this.pickHistory();
       case 'exportar':
         return this.exportSession();
+      case 'compact':
+      case 'compactar':
+        return this.compactConversation();
       case 'regra':
       case 'regra-global':
       case 'lembrar':
@@ -6174,6 +6185,7 @@ function activate(context) {
     vscode.commands.registerCommand('apotheosys.settings', onActive((p) => p.openOverlay('settings'))),
     vscode.commands.registerCommand('apotheosys.rules', () => provider.openRules()),
     vscode.commands.registerCommand('apotheosys.export', onActive((p) => p.exportSession())),
+    vscode.commands.registerCommand('apotheosys.compact', onActive((p) => p.compactConversation())),
     vscode.commands.registerCommand('apotheosys.accounts', onActive((p) => p.openOverlay('accounts'))),
     vscode.commands.registerCommand('apotheosys.accountQueue', onActive((p) => p.manageAccounts())),
     vscode.commands.registerCommand('apotheosys.usage', onActive((p) => p.openOverlay('usage'))),

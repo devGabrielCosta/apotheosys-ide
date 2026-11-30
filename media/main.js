@@ -1844,6 +1844,8 @@
     { name: 'skill', description: 'Criar uma skill descrevendo em texto livre' },
     { name: 'skills', description: 'Abrir a aba de skills nas configurações', local: true },
     { name: 'exportar', description: 'Exportar esta conversa em Markdown' },
+    { name: 'compact', description: 'Compactar a conversa e renovar o contexto' },
+    { name: 'compactar', description: 'Compactar a conversa e renovar o contexto' },
     { name: 'editor', description: 'Abrir o chat em uma aba de editor no meio do VS Code' },
     { name: 'config', description: 'Abrir as configurações', local: true },
     { name: 'uso', description: 'Ver o uso e os limites', local: true },
@@ -2128,7 +2130,7 @@
       input.setSelectionRange(pos, pos);
     } else {
       const b = BUILTIN.find((x) => x.name === item.name);
-      if (b && (b.local || ['nova', 'conversas', 'regras', 'exportar', 'editor'].includes(b.name))) {
+      if (b && (b.local || ['nova', 'conversas', 'regras', 'exportar', 'compact', 'compactar', 'editor'].includes(b.name))) {
         input.value = '';
         hidePopup();
         autosize();

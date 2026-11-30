@@ -117,7 +117,13 @@ function validDir(dir) {
   }
 }
 
-const PERMISSION_MODE = { perguntar: 'manual', auto: 'auto', planejar: 'plan' };
+function childEnv(extra) {
+  const env = { ...(extra || {}) };
+  if (!process.env.ENABLE_TOOL_SEARCH && !env.ENABLE_TOOL_SEARCH) env.ENABLE_TOOL_SEARCH = 'auto';
+  return env;
+}
+
+const PERMISSION_MODE ={ perguntar: 'manual', auto: 'auto', planejar: 'plan' };
 
 function buildClaudeArgs(o, mcpConfigFile) {
   const model = safeArg(o.model, 'model');
@@ -178,6 +184,7 @@ class ClaudeEngine {
   async start() {
     cleanStaleMcpConfigs();
     const o = this.opts;
+    o.env = childEnv(o.env);
     buildClaudeArgs(o, null);
     if (o.mcpConfig) this.mcpConfigFile = writeSecretFile(os.tmpdir(), 'apo-mcp', JSON.stringify(o.mcpConfig));
     const args = buildClaudeArgs(o, this.mcpConfigFile);

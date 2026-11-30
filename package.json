@@ -3,7 +3,7 @@
   "displayName": "Apotheosys",
   "description": "Central de IAs no VS Code: Claude, Gemini e GPT orquestrando agentes juntos, com regras, memória, skills e limites de uso.",
   "publisher": "matheus-local",
-  "version": "2.8.3",
+  "version": "2.9.0",
   "icon": "media/logo.png",
   "license": "MIT",
   "private": true,
@@ -172,6 +172,10 @@
         "icon": "$(export)"
       },
       {
+        "command": "apotheosys.compact",
+        "title": "Apotheosys: Compactar conversa"
+      },
+      {
         "command": "apotheosys.rules",
         "title": "Apotheosys: Gerenciar regras",
         "icon": "$(law)"
@@ -283,6 +287,11 @@
           "command": "apotheosys.export",
           "when": "view == apotheosys.chat",
           "group": "more@9"
+        },
+        {
+          "command": "apotheosys.compact",
+          "when": "view == apotheosys.chat",
+          "group": "more@10"
         }
       ],
       "editor/title": [
@@ -335,6 +344,11 @@
           "command": "apotheosys.export",
           "when": "activeWebviewPanelId == apotheosys.chatEditor",
           "group": "more@7"
+        },
+        {
+          "command": "apotheosys.compact",
+          "when": "activeWebviewPanelId == apotheosys.chatEditor",
+          "group": "more@8"
         }
       ],
       "editor/context": [
@@ -475,7 +489,14 @@
           "default": 3,
           "minimum": 0,
           "maximum": 10,
-          "description": "Quantas memórias relevantes entram automaticamente em cada mensagem."
+          "description": "Quantas memórias relevantes entram automaticamente em cada mensagem. Uma memória já enviada nesta sessão não entra de novo."
+        },
+        "apotheosys.memory.minScore": {
+          "type": "number",
+          "default": 3,
+          "minimum": 0.5,
+          "maximum": 10,
+          "description": "Relevância mínima para uma memória entrar sozinha na mensagem. Quanto maior, menos memórias entram."
         },
         "apotheosys.skills.enabled": {
           "type": "boolean",
