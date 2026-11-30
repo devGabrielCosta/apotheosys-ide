@@ -16,7 +16,7 @@ const { AccountStore, PROVIDERS: ACCOUNT_PROVIDERS, MACHINE: MACHINE_ACCOUNT, or
 // sob node --test, nunca o ~/.apotheosys de quem roda os testes
 const accountStore = new AccountStore(process.env.NODE_TEST_CONTEXT ? path.join(os.tmpdir(), `apo-accounts-test-${process.pid}`) : undefined);
 const { QUOTA_OF, ENGINE_NAME } = require('./engines/index');
-const { QUOTA_NAME, quotaOf, quotaStatus, isLimitError, pickFallback, untilText, windowsFor } = require('./limits');
+const { QUOTA_NAME, quotaOf, quotaStatus, isLimitError, pickFallback, untilText, windowsFor, MODEL_WINDOW } = require('./limits');
 const { SessionStore } = require('./sessions');
 const { RulesPanel } = require('./rules-panel');
 const { GitGraphPanel, GitContentProvider, GIT_CONTENT_SCHEME } = require('./git-graph-panel');
@@ -1305,6 +1305,8 @@ class ApotheosysProvider {
         return this.connectOtherAi();
       case 'accounts':
         return this.openOverlay('accounts', m.tab);
+      case 'refreshUsageNow':
+        return this.refreshUsageNow();
       case 'manageAccounts':
         return this.manageAccounts(m.id);
       case 'reorderAccounts':
@@ -2089,7 +2091,8 @@ class ApotheosysProvider {
 
   // force (pós-turno): lê o /usage no máximo a cada 5 min por provedor; sem force (abrir a aba), a cada 60s.
   // (cada leitura é um spawn frio do CLI; o roteador e o failover só precisam de um saldo recente).
-  refreshUsage(force) {
+  // maxAgeMs: idade máxima da leitura guardada (o ritmo da leitura decide; 0 = ler agora)
+  refreshUsage(force, maxAgeMs) {
     this.usageInitialized = true;
     this.refreshOtherAccountsUsage(force).catch((e) => this.output.appendLine(`[uso] contas: ${e.message}`));
     Object.keys(USAGE_FETCHERS).forEach((id) => {
@@ -2102,7 +2105,8 @@ class ApotheosysProvider {
         this.subUsage = { ...this.subUsage, [id]: undefined };
         last = null;
       }
-      if (last && Date.now() - last.at < (force ? 5 * 60000 : 60000)) return;
+      const maxAge = Number.isFinite(maxAgeMs) ? maxAgeMs : force ? 5 * 60000 : 60000;
+      if (last && Date.now() - last.at < maxAge) return;
       this.usageFetch[id] = USAGE_FETCHERS[id](PROVIDERS[id].exe(config()), acct ? this.acctStore().env(id, acct) : undefined)
         .then((u) => {
           if (u.ok) {
@@ -2127,6 +2131,64 @@ class ApotheosysProvider {
     this.postSubUsage();
   }
 
+  // ---------- ritmo da leitura de uso: acelera com o uso, desacelera até parar ----------
+  // IA trabalhando sem parar: no ritmo mais rápido (apotheosys.usage.fastestSeconds, padrão 10 s).
+  // Trabalhando: o dobro disso. Parado há pouco: 1 min, depois 5, depois 15. Parado há mais de
+  // 30 min: não lê. Qualquer atividade acelera de novo na hora.
+  // botão "atualizar uso": lê agora todas as contas (útil depois de renovar a cota na mão); se a
+  // leitura mostrar cota sobrando, travas e contas "sem cota" caem sozinhas (quota/rememberAccountUsage)
+  refreshUsageNow() {
+    const root = this.parent || this;
+    root.refreshUsage(true, 0);
+    root.post({ type: 'note', text: 'Lendo o uso de todas as contas agora. Se a cota foi renovada, o "sem cota" some assim que a leitura chegar.' });
+  }
+
+  usagePace() {
+    const root = this.parent || this;
+    const now = Date.now();
+    const recent = (root._usageActs || []).filter((t) => now - t < 10 * 60000);
+    const busy = [root, ...(root.tabs || [])].some((p) => p && p.engineBusy && p.engineBusy());
+    const busySince = root._usageBusySince || now;
+    const fastest = Math.max(5, Math.min(120, Number(config().get('usage.fastestSeconds', 10)) || 10)) * 1000;
+    if (busy && (now - busySince > 2 * 60000 || recent.length >= 4)) return fastest;
+    if (busy) return fastest * 2;
+    const idle = now - (root._usageLastAct || 0);
+    if (idle < 5 * 60000) return 60000;
+    if (idle < 15 * 60000) return 5 * 60000;
+    if (idle < 30 * 60000) return 15 * 60000;
+    return null;
+  }
+
+  noteUsageActivity() {
+    const root = this.parent || this;
+    const now = Date.now();
+    // no máximo um registro a cada 5 s (o onUpdate dispara muito durante a resposta)
+    if (root._usageLastAct && now - root._usageLastAct < 5000) return;
+    root._usageLastAct = now;
+    root._usageActs = [...(root._usageActs || []).filter((t) => now - t < 10 * 60000), now];
+    const busy = [root, ...(root.tabs || [])].some((p) => p && p.engineBusy && p.engineBusy());
+    if (busy && !root._usageBusySince) root._usageBusySince = now;
+    if (!busy) root._usageBusySince = 0;
+    const pace = root.usagePace();
+    // acelera na hora se o ritmo novo é mais rápido que o agendado
+    if (pace && (!root._usageTimer || root._usageDue - now > pace)) root.scheduleUsagePoll();
+  }
+
+  scheduleUsagePoll() {
+    const root = this.parent || this;
+    clearTimeout(root._usageTimer);
+    root._usageTimer = null;
+    const pace = root.usagePace();
+    if (!pace) return;
+    root._usageDue = Date.now() + pace;
+    root._usageTimer = setTimeout(() => {
+      root._usageTimer = null;
+      root.refreshUsage(true, Math.max(4000, pace - 2000));
+      root.scheduleUsagePoll();
+    }, pace);
+    if (root._usageTimer.unref) root._usageTimer.unref();
+  }
+
   // ---------- uso de todas as contas (Central mostra a % de cada uma) ----------
   // a conta cujo uso a leitura normal enxerga: no Gemini, a que tem o login no agy agora
   usageAccountId(provider) {
@@ -2139,8 +2201,16 @@ class ApotheosysProvider {
   // resumo guardado por conta: { five, week, extra (Claude/GPT via agy), at }
   rememberAccountUsage(provider, id, u) {
     const root = this.parent || this;
-    const all = { ...(root.context.globalState.get('apotheosys.accountUsage', {}) || {}), [`${provider}:${id}`]: { ...this.usageSummary(provider, u), at: u.at || Date.now() } };
+    const sum = this.usageSummary(provider, u);
+    const all = { ...(root.context.globalState.get('apotheosys.accountUsage', {}) || {}), [`${provider}:${id}`]: { ...sum, at: u.at || Date.now() } };
     root.context.globalState.update('apotheosys.accountUsage', all);
+    // conta marcada "sem cota" que a leitura real mostra com cota sobrando volta para a fila
+    const threshold = this.limitsConfig().threshold;
+    const full = (v) => v != null && v >= threshold;
+    if (this.acctStore().isExhausted(provider, id) && (sum.five != null || sum.week != null) && !full(sum.five) && !full(sum.week)) {
+      this.acctStore().clearExhausted(provider, id);
+      this.output.appendLine(`[contas] ${QUOTA_NAME[provider]}: a conta "${this.accountLabel(provider, id)}" tem cota sobrando de novo`);
+    }
   }
 
   usageSummary(provider, u) {
@@ -2170,52 +2240,31 @@ class ApotheosysProvider {
     return ((root.context && root.context.globalState.get('apotheosys.accountUsage', {})) || {})[`${provider}:${id}`] || null;
   }
 
-  // Lê o uso das contas que não estão em uso. Claude: pela pasta de cada conta (não afeta nada).
-  // Gemini: troca o login por alguns segundos, lê e devolve; só com a janela parada e a cada 10 min.
+  // Lê o uso das contas que não estão em uso. Claude: pela pasta de cada conta (isolada, não afeta
+  // nada). Gemini: NÃO lê fora de uso. Trocar o login do agy só para ler misturava contas (um agy
+  // aberto em outra janela regravava o login dele no meio da leitura). Cada conta Google mostra o
+  // último uso lido enquanto ela mesma estava em uso, com o horário da leitura.
   async refreshOtherAccountsUsage(force) {
     if (this._otherUsageBusy) return;
     this._otherUsageBusy = true;
     let changed = false;
     try {
-      for (const provider of ['claude', 'gemini']) {
-        if (!this.connected(provider) || !USAGE_FETCHERS[provider]) continue;
+      const provider = 'claude';
+      if (this.connected(provider) && USAGE_FETCHERS[provider]) {
         const inUse = this.usageAccountId(provider);
-        const ids = this.accountQueue(provider).filter((id) => id !== inUse);
-        if (!ids.length) continue;
-        const maxAge = provider === 'gemini' ? 10 * 60000 : force ? 5 * 60000 : 60000;
-        const stale = ids.filter((id) => {
+        const maxAge = force ? 5 * 60000 : 60000;
+        const stale = this.accountQueue(provider).filter((id) => {
+          if (id === inUse) return false;
           const u = this.accountUsageOf(provider, id);
           return !u || Date.now() - u.at > maxAge;
         });
-        if (!stale.length) continue;
         const exe = PROVIDERS[provider].exe(config());
-        if (provider === 'claude') {
-          for (const id of stale) {
-            const u = await USAGE_FETCHERS.claude(exe, this.acctStore().env('claude', id)).catch(() => null);
-            if (u && u.ok) {
-              this.rememberAccountUsage('claude', id, u);
-              changed = true;
-            }
+        for (const id of stale) {
+          const u = await USAGE_FETCHERS.claude(exe, this.acctStore().env('claude', id)).catch(() => null);
+          if (u && u.ok) {
+            this.rememberAccountUsage('claude', id, u);
+            changed = true;
           }
-          continue;
-        }
-        if (!this.geminiAccountsSupported() || this.engineBusy() || this.compacting) continue;
-        const st = this.accountState('gemini');
-        const applied = this.usageAccountId('gemini');
-        // guarda o login em uso (o agy pode ter renovado) antes de emprestar o lugar
-        if (!(await this.saveGeminiLogin(applied).catch(() => false))) continue;
-        try {
-          for (const id of stale) {
-            if (!(await this.loadGeminiLogin(id).catch(() => false))) continue;
-            const u = await USAGE_FETCHERS.gemini(exe).catch(() => null);
-            if (u && u.ok) {
-              this.rememberAccountUsage('gemini', id, u);
-              changed = true;
-            }
-          }
-        } finally {
-          await this.loadGeminiLogin(applied).catch((e) => this.output.appendLine(`[uso] Gemini: não devolvi o login em uso: ${e.message}`));
-          if (st) await st.update('apotheosys.geminiApplied', applied);
         }
       }
     } finally {
@@ -2276,6 +2325,8 @@ class ApotheosysProvider {
 
   async onProvidersChanged() {
     this.maybeUpdateAgy();
+    // abre o ritmo da leitura de uso (lê já e vai desacelerando se nada acontecer)
+    this.noteUsageActivity();
     if (this.chatWebviews().length || (this.hub && this.hub.view)) this.refreshUsage();
     this.postMentions();
     const kind = this.orchestrator.split(':')[0];
@@ -2607,15 +2658,86 @@ class ApotheosysProvider {
     }
     if (!manual && st.dismissed === latest.version) return;
     const dl = latest.download;
-    const buttons = [...(dl ? ['Baixar'] : []), 'Ver a versão', 'Ignorar esta versão'];
+    // atualizar direto da IDE: instalador no Windows, .vsix na extensão do VS Code
+    const canInstall = !!dl && (/\.vsix$/i.test(dl.name) || (process.platform === 'win32' && /\.exe$/i.test(dl.name)));
+    const buttons = [...(canInstall ? ['Atualizar agora'] : []), ...(dl ? ['Baixar'] : []), 'Ver a versão', 'Ignorar esta versão'];
     const sizeMb = dl && dl.size ? ` (${Math.round(dl.size / 1048576)} MB)` : '';
     const pick = await vscode.window.showInformationMessage(`Saiu o Apotheosys ${latest.version} (você está na ${current}).${dl ? ` Arquivo: ${dl.name}${sizeMb}.` : ''}`, ...buttons);
-    if (pick === 'Baixar') {
+    if (pick === 'Atualizar agora') {
+      await this.installUpdate(latest).catch((e) => {
+        vscode.window.showErrorMessage(`Não consegui atualizar: ${e.message}`, 'Baixar pelo navegador').then((p) => p && vscode.env.openExternal(vscode.Uri.parse(dl.url)));
+      });
+    } else if (pick === 'Baixar') {
       vscode.env.openExternal(vscode.Uri.parse(dl.url));
       if (/\.vsix$/i.test(dl.name))
         vscode.window.showInformationMessage('Depois de baixar, instale pelo comando "Extensions: Install from VSIX..." e recarregue a janela.');
     } else if (pick === 'Ver a versão') vscode.env.openExternal(vscode.Uri.parse(latest.url));
     else if (pick === 'Ignorar esta versão') await this.context.globalState.update('apotheosys.updateCheck', { ...st, lastCheck: Date.now(), latest: latest.version, dismissed: latest.version });
+  }
+
+  // Baixa o arquivo da versão nova com progresso e instala:
+  // - .vsix (extensão no VS Code): instala pela própria API do editor e oferece recarregar;
+  // - instalador do Windows (IDE): roda o instalador e fecha a IDE para ele trocar os arquivos; ele
+  //   abre a IDE de novo no fim.
+  async installUpdate(latest) {
+    const dl = latest && latest.download;
+    if (!dl) throw new Error('esta versão não tem arquivo para este sistema');
+    if (this._updating) return;
+    this._updating = true;
+    try {
+      const dir = path.join(os.tmpdir(), 'apotheosys-update');
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, dl.name.replace(/[^\w.-]/g, '_'));
+      await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: `Baixando o Apotheosys ${latest.version}`, cancellable: true },
+        async (progress, token) => {
+          const ctrl = new AbortController();
+          token.onCancellationRequested(() => ctrl.abort());
+          const res = await fetch(dl.url, { headers: { 'User-Agent': 'apotheosys' }, redirect: 'follow', signal: ctrl.signal });
+          if (!res.ok || !res.body) throw new Error(`download falhou (HTTP ${res.status})`);
+          const total = Number(res.headers.get('content-length')) || dl.size || 0;
+          const out = fs.createWriteStream(file);
+          let got = 0;
+          let lastPct = 0;
+          try {
+            for await (const chunk of res.body) {
+              out.write(chunk);
+              got += chunk.length;
+              const pct = total ? Math.floor((got / total) * 100) : 0;
+              if (pct > lastPct) {
+                progress.report({ increment: pct - lastPct, message: `${pct}% de ${Math.round(total / 1048576)} MB` });
+                lastPct = pct;
+              }
+            }
+          } finally {
+            await new Promise((ok) => out.end(ok));
+          }
+          if (total && fs.statSync(file).size !== total) throw new Error('o arquivo chegou incompleto; tente de novo');
+        }
+      );
+      if (/\.vsix$/i.test(dl.name)) {
+        await vscode.commands.executeCommand('workbench.extensions.installExtension', vscode.Uri.file(file));
+        const pick = await vscode.window.showInformationMessage(`Apotheosys ${latest.version} instalado. Recarregue a janela para usar.`, 'Recarregar agora');
+        if (pick === 'Recarregar agora') vscode.commands.executeCommand('workbench.action.reloadWindow');
+        return;
+      }
+      if (process.platform === 'win32' && /\.exe$/i.test(dl.name)) {
+        const ok = await vscode.window.showWarningMessage(
+          `O Apotheosys ${latest.version} foi baixado. Para instalar, a IDE fecha agora e abre de novo sozinha quando o instalador terminar.`,
+          { modal: true, detail: 'Salve o que estiver aberto. As conversas ficam salvas e voltam como estavam.' },
+          'Instalar e reabrir'
+        );
+        if (ok !== 'Instalar e reabrir') return;
+        // instalador do Inno Setup: /SILENT mostra só o progresso; runcode reabre a IDE no fim
+        const child = cp.spawn(file, ['/SILENT', '/SP-', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS', '/MERGETASKS=runcode,!desktopicon'], { detached: true, stdio: 'ignore' });
+        child.unref();
+        setTimeout(() => vscode.commands.executeCommand('workbench.action.quit'), 1500);
+        return;
+      }
+      throw new Error('a atualização automática ainda não existe para este sistema');
+    } finally {
+      this._updating = false;
+    }
   }
 
   // Avisa uma vez a cada apotheosys.spend.alertTokens processados na conversa: conversa longa
@@ -3357,6 +3479,8 @@ class ApotheosysProvider {
       case 'restart':
         await this.restart();
         break;
+      case 'refreshUsageNow':
+        return this.refreshUsageNow();
       case 'manageAccounts':
         if (m.provider) this.manageAccounts(m.provider);
         break;
@@ -4082,6 +4206,7 @@ class ApotheosysProvider {
 
   onUpdate(engine, u) {
     if (engine !== this.engine || this.silentDepth > 0) return;
+    this.noteUsageActivity();
     const owner = this._activeRequester || this;
     if (u.sessionUpdate === 'session_info_update' && u.title) {
       owner.setTitle(u.title);
@@ -4122,8 +4247,19 @@ class ApotheosysProvider {
     if (u.sessionUpdate === 'rate_limits') {
       this.liveLimits = { ...this.liveLimits, ...(u.windows || {}) };
       if (u.status === 'rejected') {
-        const until = Math.max(0, ...Object.values(u.windows || {}).map((w) => (w && w.resetsAt) || 0)) || Date.now() / 1000 + 3600;
-        this.forceExhausted('claude', 'o Claude recusou por limite', until);
+        // trava só até a volta da janela que de fato estourou (antes pegava o reset mais distante de
+        // todas, e uma janela de 5h estourada travava o Claude até o reset da semana). Sublimite de
+        // um modelo (semana do Opus) não trava o Claude inteiro: os outros modelos seguem.
+        const wins = Object.entries(u.windows || {}).filter(([, w]) => w && w.resetsAt);
+        const hit = wins.filter(([, w]) => w.status === 'rejected' || (w.utilization != null && Number(w.utilization) >= 0.99));
+        const pool = hit.length ? hit : wins;
+        const general = pool.filter(([k]) => !MODEL_WINDOW.test(k));
+        if (pool.length && !general.length) {
+          this.output.appendLine(`[limite] Claude: limite só de um modelo (${pool.map(([k]) => k).join(', ')}); os outros modelos seguem`);
+        } else {
+          const until = general.length ? Math.max(...general.map(([, w]) => Number(w.resetsAt) || 0)) : Date.now() / 1000 + 3600;
+          this.forceExhausted('claude', 'o Claude recusou por limite', until || Date.now() / 1000 + 3600);
+        }
       }
     }
     if (u.sessionUpdate === 'engine_selected') {
@@ -4761,7 +4897,26 @@ class ApotheosysProvider {
   }
 
   quota(key) {
-    return quotaStatus(key, { subUsage: this.subUsage, live: this.liveLimits, forced: this.forcedLimits, threshold: this.limitsConfig().threshold });
+    const threshold = this.limitsConfig().threshold;
+    const st = quotaStatus(key, { subUsage: this.subUsage, live: this.liveLimits, forced: this.forcedLimits, threshold });
+    // A trava (erro de limite ou aviso do CLI) não vence uma leitura de uso mais nova que ela: se a
+    // leitura real mostra cota sobrando, a trava cai. Antes a IDE dizia "sem cota" por horas ou dias
+    // com a conta cheia de uso.
+    const f = this.forcedLimits && this.forcedLimits[key];
+    if (f && st.exhausted && f.until === st.until) {
+      const reading = this.subUsage && this.subUsage[key === 'agy3p' ? 'gemini' : key];
+      if (reading && reading.ok !== false && reading.at && f.at && reading.at > f.at + 30000) {
+        const real = quotaStatus(key, { subUsage: this.subUsage, live: this.liveLimits, forced: {}, threshold });
+        if (!real.exhausted) {
+          delete this.forcedLimits[key];
+          const member = { claude: 'claude', gpt: 'codex', gemini: 'agy', agy3p: 'agyc' }[key];
+          if (this.engine && this.engine.clearCooldown && member) this.engine.clearCooldown(member);
+          this.output.appendLine(`[limite] ${QUOTA_NAME[key]} liberado: a leitura de uso mostra cota sobrando (${Math.round((real.worst || 0) * 100)}% na janela mais cheia)`);
+          return real;
+        }
+      }
+    }
+    return st;
   }
 
   helperAvailable(id) {
@@ -5116,8 +5271,11 @@ class ApotheosysProvider {
 
   forceExhausted(key, reason, until) {
     const prev = this.forcedLimits[key];
-    this.forcedLimits[key] = { reason, until: until || Date.now() / 1000 + 3600 };
+    this.forcedLimits[key] = { reason, until: until || Date.now() / 1000 + 3600, at: Date.now() };
     this.output.appendLine(`[limite] ${QUOTA_NAME[key]} travado até ${new Date(this.forcedLimits[key].until * 1000).toLocaleString('pt-BR')}: ${reason}`);
+    // confere com a leitura real de uso daqui a pouco: se ainda houver cota, a trava cai (quota())
+    const recheck = setTimeout(() => this.refreshUsage(true), 3 * 60 * 1000);
+    if (recheck.unref) recheck.unref();
     // uma notificação por bloqueio (não a cada turno que esbarra no mesmo limite)
     if (!prev || prev.until * 1000 < Date.now()) this.notifyLimit(key, this.forcedLimits[key].until);
   }
@@ -5458,6 +5616,7 @@ class ApotheosysProvider {
   }
 
   async prompt(text, attach, label, images, opts) {
+    this.noteUsageActivity();
     text = String(text || '').trim();
     if (!text) return;
     this.writeBridgeContext(text);

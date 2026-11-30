@@ -223,6 +223,11 @@ class UnifiedEngine {
     return out;
   }
 
+  // a leitura real de uso mostrou cota sobrando (ou o usuário renovou a cota): a pausa de limite cai
+  clearCooldown(id) {
+    delete this.cooldown[id];
+  }
+
   exhausted(id, now) {
     const t = now || Date.now();
     if (this.cooldown[id] && this.cooldown[id] > t) return true;

@@ -82,6 +82,9 @@ function windowsFor(key, subUsage, live, nowMs) {
   return g ? g.windows.filter((w) => w.resetsAt || fresh(reading, now)) : [];
 }
 
+// janela de um modelo só (semana do Opus, do Sonnet...): não conta como a IA inteira sem cota
+const MODEL_WINDOW = /opus|sonnet|haiku|fable/i;
+
 function quotaStatus(key, { subUsage, live, forced, threshold }) {
   const now = Date.now() / 1000;
   const f = forced && forced[key];
@@ -91,6 +94,8 @@ function quotaStatus(key, { subUsage, live, forced, threshold }) {
   let reason = '';
   windowsFor(key, subUsage || {}, live).forEach((w) => {
     if (w.resetsAt && w.resetsAt <= now) return;
+    // sublimite de um modelo (ex.: semana do Opus) não trava a IA inteira: os outros modelos seguem
+    if (MODEL_WINDOW.test(`${w.key || ''} ${w.label || ''}`)) return;
     if (w.utilization > worst) worst = w.utilization;
     if (w.utilization >= threshold) {
       if (!until || (w.resetsAt && w.resetsAt > until)) until = w.resetsAt || null;
@@ -131,4 +136,5 @@ function untilText(until) {
   return d.toDateString() === new Date().toDateString() ? `às ${hm}` : `${d.toLocaleDateString('pt-BR', { weekday: 'short', day: '2-digit', month: '2-digit' })} ${hm}`;
 }
 
-module.exports = { QUOTA_NAME, quotaOf, quotaStatus, isLimitError, pickFallback, parseResetText, untilText, windowsFor };
+module.exports = {
+  MODEL_WINDOW, QUOTA_NAME, quotaOf, quotaStatus, isLimitError, pickFallback, parseResetText, untilText, windowsFor };

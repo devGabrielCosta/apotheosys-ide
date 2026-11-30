@@ -141,7 +141,7 @@
       h += '</div>';
     });
     h += '</div>';
-    h += `<div class="side-actions">${btn('Conectar outra IA', 'connectOther', {}, 'primary big')}${btn('Gerenciar contas', 'accounts', {}, 'big')}${btn('Uso detalhado', 'usage', {}, 'big')}</div>`;
+    h += `<div class="side-actions">${btn('Conectar outra IA', 'connectOther', {}, 'primary big')}${btn('Gerenciar contas', 'accounts', {}, 'big')}${btn('Atualizar uso', 'refreshUsageNow', {}, 'big')}${btn('Uso detalhado', 'usage', {}, 'big')}</div>`;
     return h;
   }
 

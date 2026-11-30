@@ -132,6 +132,8 @@ class HubView {
         return p.refreshProviders();
       case 'connectOther':
         return p.connectOtherAi();
+      case 'refreshUsageNow':
+        return p.refreshUsageNow();
       case 'manageAccounts':
         return p.manageAccounts(m.id);
       case 'reorderAccounts':

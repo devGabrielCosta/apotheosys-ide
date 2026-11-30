@@ -819,3 +819,75 @@ test('/context mostra o que ocupa o contexto: janela, prompt, histórico, regras
   assert.match(r, /modo enxuto/);
   assert.match(r, /Guarda de leitura do Claude: ligado/);
 });
+
+test('cota: trava só até a janela que estourou; sublimite de modelo não trava; leitura nova com cota derruba a trava', () => {
+  const { quotaStatus } = require('../limits');
+  const now = Date.now() / 1000;
+  // semana do Opus cheia, o resto livre: o Claude segue com os outros modelos
+  const live = { five_hour: { utilization: 0.3, resetsAt: now + 3600 }, seven_day_opus: { utilization: 1, resetsAt: now + 3 * 86400 } };
+  assert.equal(quotaStatus('claude', { subUsage: {}, live, forced: {}, threshold: 0.95 }).exhausted, false);
+
+  const p = Object.create(ApotheosysProvider.prototype);
+  const logs = [];
+  Object.assign(p, {
+    parent: null,
+    forcedLimits: {},
+    liveLimits: {},
+    subUsage: {},
+    output: { appendLine: (s) => logs.push(s) },
+    limitsConfig: () => ({ threshold: 0.95, autoSwitch: true }),
+    notifyLimit() {},
+    refreshUsage() {},
+    post() {},
+    turnModel: '',
+    scheduleSideViews() {},
+    engine: null,
+    silentDepth: 0,
+    agentLog: new Map(),
+    runningAgents: new Map(),
+  });
+  // aviso do Claude Code: só a janela de 5h estourou; a trava vai até ela, não até a semana
+  p.onUpdate(null, {
+    sessionUpdate: 'rate_limits',
+    status: 'rejected',
+    windows: { five_hour: { status: 'rejected', utilization: 1, resetsAt: now + 1800 }, seven_day: { status: 'allowed', utilization: 0.4, resetsAt: now + 3 * 86400 } },
+  });
+  assert.ok(p.forcedLimits.claude, logs.join('\n'));
+  assert.ok(Math.abs(p.forcedLimits.claude.until - (now + 1800)) < 5, 'trava pela janela de 5h, não pela semana');
+  // só um modelo estourou: não trava o Claude
+  p.forcedLimits = {};
+  p.onUpdate(null, { sessionUpdate: 'rate_limits', status: 'rejected', windows: { seven_day_opus: { status: 'rejected', utilization: 1, resetsAt: now + 86400 } } });
+  assert.equal(p.forcedLimits.claude, undefined);
+  // trava antiga + leitura de uso mais nova mostrando cota sobrando: a trava cai
+  p.liveLimits = {};
+  p.forcedLimits = { claude: { reason: 'deu erro de limite', until: now + 3 * 86400, at: Date.now() - 600000 } };
+  p.subUsage = { claude: { ok: true, at: Date.now(), windows: [{ key: 'five_hour', label: 'Sessão', utilization: 0.2, resets: '' }] } };
+  assert.equal(p.quota('claude').exhausted, false);
+  assert.equal(p.forcedLimits.claude, undefined);
+  assert.match(logs.join('\n'), /liberado: a leitura de uso mostra cota sobrando/);
+});
+
+test('leitura de uso acelera com o uso e desacelera até parar', () => {
+  const p = Object.create(ApotheosysProvider.prototype);
+  let busy = false;
+  Object.assign(p, { parent: null, tabs: [], engineBusy: () => busy });
+  const now = Date.now();
+  p._usageLastAct = now;
+  p._usageActs = [now];
+  busy = true;
+  p._usageBusySince = now;
+  assert.equal(p.usagePace(), 20000);
+  // trabalhando há mais de 2 min (ou muitos pedidos seguidos): a cada 10 s
+  p._usageBusySince = now - 3 * 60000;
+  assert.equal(p.usagePace(), 10000);
+  busy = false;
+  p._usageLastAct = now - 60000;
+  assert.equal(p.usagePace(), 60000);
+  p._usageLastAct = now - 10 * 60000;
+  assert.equal(p.usagePace(), 5 * 60000);
+  p._usageLastAct = now - 20 * 60000;
+  assert.equal(p.usagePace(), 15 * 60000);
+  // parado há mais de 30 min: não lê mais
+  p._usageLastAct = now - 40 * 60000;
+  assert.equal(p.usagePace(), null);
+});

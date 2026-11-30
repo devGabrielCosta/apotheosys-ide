@@ -3,7 +3,7 @@
   "displayName": "Apotheosys",
   "description": "Central de IAs no VS Code: Claude, Gemini e GPT orquestrando agentes juntos, com regras, memória, skills e limites de uso.",
   "publisher": "matheus-local",
-  "version": "2.10.0",
+  "version": "2.11.0",
   "icon": "media/logo.png",
   "license": "MIT",
   "private": true,
@@ -515,6 +515,13 @@
           "type": "boolean",
           "default": true,
           "description": "No modo unificado, divide o trabalho rápido e de construção entre as IAs conforme o saldo de cota de cada uma."
+        },
+        "apotheosys.usage.fastestSeconds": {
+          "type": "number",
+          "default": 10,
+          "minimum": 5,
+          "maximum": 120,
+          "description": "Ritmo mais rápido da leitura de uso, em segundos, com a IA trabalhando sem parar. Trabalhando: o dobro. Parado, a leitura vai desacelerando (1, 5, 15 min) até parar depois de 30 min."
         },
         "apotheosys.tools.lean": {
           "type": "boolean",

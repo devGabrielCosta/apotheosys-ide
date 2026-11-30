@@ -47,7 +47,7 @@
     }
     h += now;
 
-    h += '<div class="sec"><div class="sec-h">IAs<span class="grow"></span><button type="button" class="linkbtn" data-key="connectOther" data-a="connectOther">conectar outra</button><button type="button" class="linkbtn" data-key="accounts" data-a="accounts">gerenciar</button></div>';
+    h += '<div class="sec"><div class="sec-h">IAs<span class="grow"></span><button type="button" class="linkbtn" data-key="connectOther" data-a="connectOther">conectar outra</button><button type="button" class="linkbtn" data-key="refreshUsageNow" data-a="refreshUsageNow" title="Lê o uso de todas as contas agora (por exemplo, depois de renovar a cota)">atualizar uso</button><button type="button" class="linkbtn" data-key="accounts" data-a="accounts">gerenciar</button></div>';
     providers.forEach((p) => {
       const off = p.status === 'connected' && p.enabled === false;
       const stCls = off ? 'off' : esc(String(p.status || 'unknown').replace(/[^\w-]/g, ''));
