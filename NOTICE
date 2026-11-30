@@ -1,0 +1,7 @@
+Apotheosys IDE
+Copyright (c) 2026 Matheus Pereira Lopes de Morais
+Licenciado sob a licença MIT (veja LICENSE).
+
+A Apotheosys IDE é construída sobre o Code-OSS (https://github.com/microsoft/vscode),
+Copyright (c) Microsoft Corporation, distribuído sob a licença MIT.
+O código do Code-OSS continua sob a licença e os avisos de copyright da Microsoft.
