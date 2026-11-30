@@ -19,9 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-A Apotheosys IDE é construída sobre o Code-OSS (https://github.com/microsoft/vscode),
-Copyright (c) Microsoft Corporation, também distribuído sob a licença MIT.
-O código do Code-OSS continua sob a licença e os avisos de copyright da Microsoft.
