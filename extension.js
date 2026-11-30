@@ -191,6 +191,34 @@ function nodeRuntime() {
   return { command: process.execPath, env: { ELECTRON_RUN_AS_NODE: '1' } };
 }
 
+// Arquivo de settings com o guarda de economia (hook PreToolUse do Claude Code). O hook roda sem
+// shell (command + args), então funciona no Windows mesmo sem Git Bash. Sem "onFailure": esta versão
+// do Claude Code ignora o hook inteiro se o valor não for aceito. Erro no guarda libera a ferramenta
+// (ele mesmo trata as exceções). Desligável em apotheosys.guard.enabled.
+function guardSettingsFile(storageDir) {
+  if (vscode.workspace.getConfiguration('apotheosys').get('guard.enabled', true) === false) return null;
+  try {
+    const rt = nodeRuntime();
+    const script = path.join(__dirname, 'mcp', 'hooks', 'guard.js');
+    const settings = {
+      hooks: {
+        PreToolUse: [{ matcher: 'Read|Grep|Glob|Bash|PowerShell', hooks: [{ type: 'command', command: rt.command, args: [script], timeout: 10 }] }],
+      },
+    };
+    fs.mkdirSync(storageDir, { recursive: true });
+    const file = path.join(storageDir, 'guard-settings.json');
+    const text = JSON.stringify(settings, null, 2);
+    let cur = '';
+    try {
+      cur = fs.readFileSync(file, 'utf8');
+    } catch {}
+    if (cur !== text) fs.writeFileSync(file, text);
+    return file;
+  } catch {
+    return null;
+  }
+}
+
 function workspaceCwd() {
   const folders = vscode.workspace.workspaceFolders;
   return folders && folders.length ? folders[0].uri.fsPath : os.homedir();
@@ -232,22 +260,40 @@ function extractLearnTags(text, kind) {
   return tags.slice(0, 4);
 }
 
-function compactPrompt(transcript) {
-  const MAX = 14000;
-  const lines = [];
-  let size = 0;
-  for (let i = transcript.length - 1; i >= 0 && size < MAX; i--) {
-    const t = transcript[i];
-    const body = String(t.text || '');
-    const s = `${t.role === 'user' ? 'Usuário' : 'Orquestrador'}: ${body.length > 2500 ? body.slice(0, 2500) + '…' : body}`;
-    lines.unshift(s);
+// O que vai para o resumo. Antes era só o fim da conversa (~14 mil caracteres): numa conversa longa
+// o pedido original e o resumo da compactação anterior eram os primeiros a cair. Agora entram
+// sempre: o começo (pedido original ou resumo anterior), todos os pedidos do usuário (curtos) e o
+// trecho final que couber. focus: o que o usuário pediu para preservar (/compact <foco>).
+function compactPrompt(transcript, focus) {
+  const MAX = 16000;
+  const clip = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s);
+  const fmt = (t, n) => `${t.role === 'user' ? 'Usuário' : 'Orquestrador'}: ${clip(String(t.text || ''), n)}`;
+  const head = transcript.length ? fmt(transcript[0], 4000) : '';
+  const asks = transcript
+    .slice(1)
+    .filter((t) => t.role === 'user')
+    .map((t) => `- ${clip(String(t.text || '').replace(/\s+/g, ' ').trim(), 300)}`);
+  let asksText = asks.join('\n');
+  if (asksText.length > 3000) asksText = '…\n' + asksText.slice(-3000);
+  const tail = [];
+  let size = head.length + asksText.length;
+  for (let i = transcript.length - 1; i >= 1 && size < MAX; i--) {
+    const s = fmt(transcript[i], 2500);
+    tail.unshift(s);
     size += s.length;
   }
+  const focusLine = focus ? `\nO usuário pediu para preservar com prioridade: ${clip(String(focus), 500)}\n` : '';
   return `Resuma a conversa abaixo para continuar o trabalho sem perder contexto.
-Português do Brasil, direto, sem travessão.
+Português do Brasil, direto, sem travessão. Preserve as decisões antigas (estão no começo) e não só as recentes.${focusLine}
 
-Conversa:
-${lines.join('\n\n')}
+Começo da conversa (pedido original ou resumo anterior):
+${head}
+
+Todos os pedidos do usuário, em ordem:
+${asksText || '(nenhum além do primeiro)'}
+
+Trecho final da conversa:
+${tail.join('\n\n')}
 
 Responda SOMENTE com JSON:
 {"resumo": "objetivo e estado atual em 2 a 4 frases", "decisoes": ["decisões tomadas"], "arquivos": ["caminhos de arquivos relevantes"], "pendencias": ["o que ainda falta fazer"]}`;
@@ -2728,6 +2774,45 @@ class ApotheosysProvider {
     return { type: 'update', update: { sessionUpdate: 'subagents_status', list: this.agySubs } };
   }
 
+  // /context: o que está ocupando o contexto agora (estimativa de ~4 caracteres por token)
+  contextReport() {
+    const c = config();
+    const tk = (chars) => Math.round((chars || 0) / 4);
+    const fmtK = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1).replace('.', ',')} mil` : String(n));
+    const used = this.lastUsageCtx && this.lastUsageCtx.used;
+    const size = this.lastUsageCtx && this.lastUsageCtx.size;
+    const trChars = this.transcript.reduce((sum, t) => sum + String(t.text || '').length, 0);
+    const handoff = this.handoff && this.handoff.summary ? this.handoff.summary.length : 0;
+    let rules = 0;
+    try {
+      rules = String(this.rulesNote() || '').length;
+    } catch {}
+    const kind = this.orchestrator.split(':')[0];
+    const lean = c.get('tools.lean', true) !== false;
+    const tools =
+      kind === 'claude'
+        ? 'carregadas sob demanda (o Claude busca a ferramenta quando precisa)'
+        : kind === 'unified'
+          ? `Claude sob demanda; Gemini e GPT ${lean ? 'no modo enxuto (as mais usadas + *_outras)' : 'com todas'}`
+          : lean
+            ? 'modo enxuto: as mais usadas + ide_outras, browser_outras e apotheosys_outras'
+            : 'todas as ferramentas em toda sessão';
+    const lines = [
+      `Contexto agora: ${this.contextPercent()}%${used ? ` (${fmtK(used)} de ${fmtK(size)} tokens no último pedido)` : ''} · ${this.orchestratorName()}`,
+      '',
+      'O que vai em todo pedido (estimativa):',
+      `- Prompt do orquestrador: ~${fmtK(tk(this.lastSystemPromptLen))} tokens`,
+      `- Histórico: ${this.transcript.length} mensagens, ~${fmtK(tk(trChars))} tokens${handoff ? `, mais o resumo da última compactação (~${fmtK(tk(handoff))})` : ''}`,
+      `- Regras ativas: ~${fmtK(tk(rules))} tokens`,
+      `- Memórias já enviadas nesta conversa: ${this.sentMemoryIds ? this.sentMemoryIds.size : 0} (cada uma entra uma vez, curta)`,
+      `- Ferramentas: ${tools}`,
+      `- Guarda de leitura do Claude: ${c.get('guard.enabled', true) !== false ? 'ligado' : 'desligado'}`,
+      '',
+      'Para liberar espaço: /compact <o que preservar>. A auditoria detalhada do último pedido fica no medidor de contexto, ao lado do campo de mensagem.',
+    ];
+    return lines.join('\n');
+  }
+
   contextPercent() {
     const chars = this.estimateContextChars();
     const maxChars = this.maxContextChars();
@@ -2792,6 +2877,8 @@ class ApotheosysProvider {
     // teto absoluto: em janelas enormes (Gemini, 1M) o percentual demora a subir, mas cada pedido
     // já reprocessa centenas de milhares de tokens
     if (percent >= Math.max(cfg.hardPercent, cfg.threshold) || chars >= cfg.maxChars) return { reason: 'limit', percent };
+    // o histórico guarda 60 mensagens e cortaria o começo sem resumo: compacta antes de chegar lá
+    if (this.transcript.length >= 56) return { reason: 'limit', percent };
     return null;
   }
 
@@ -2898,7 +2985,7 @@ class ApotheosysProvider {
     let summary = '';
     try {
       const exes = await this.quickAiExes();
-      const j = await quickAI(compactPrompt(source), exes);
+      const j = await quickAI(compactPrompt(source, o.focus), exes);
       if (j && typeof j === 'object') {
         const lines = [];
         if (j.resumo) lines.push(`Resumo: ${String(j.resumo).trim()}`);
@@ -3649,6 +3736,7 @@ class ApotheosysProvider {
       ideControl: true,
       browser: config().get('browser.enabled', true) !== false,
       singlePerProject: this.singlePerProjectEnabled(),
+      leanTools: c.get('tools.lean', true) !== false,
     });
     this.lastSystemPromptLen = systemPrompt.length;
     const addDirsEnv = bridgeAccess.dirs.join('|');
@@ -3722,15 +3810,15 @@ class ApotheosysProvider {
     const bridges = {
       claude: {
         file: 'claude-bridge.mjs',
-        env: { ...this.accountEnv('claude'), CLAUDE_PATH: PROVIDERS.claude.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv, APO_CONTEXT_FILE: this.bridgeContextFile() },
+        env: { ...this.accountEnv('claude'), ...(guardSettingsFile(this.storageDir) ? { APO_GUARD_SETTINGS: guardSettingsFile(this.storageDir) } : {}), CLAUDE_PATH: PROVIDERS.claude.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv, APO_CONTEXT_FILE: this.bridgeContextFile(), APO_USAGE_FILE: this.bridgeUsageFile() },
       },
       gemini: {
         file: 'gemini-agy.mjs',
-        env: { ...this.accountEnv('gemini'), AGY_PATH: PROVIDERS.gemini.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv, APO_CONTEXT_FILE: this.bridgeContextFile() },
+        env: { ...this.accountEnv('gemini'), AGY_PATH: PROVIDERS.gemini.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv, APO_CONTEXT_FILE: this.bridgeContextFile(), APO_USAGE_FILE: this.bridgeUsageFile() },
       },
       gpt: {
         file: 'codex-bridge.mjs',
-        env: { ...this.accountEnv('gpt'), CODEX_PATH: PROVIDERS.gpt.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv, APO_CONTEXT_FILE: this.bridgeContextFile() },
+        env: { ...this.accountEnv('gpt'), CODEX_PATH: PROVIDERS.gpt.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv, APO_CONTEXT_FILE: this.bridgeContextFile(), APO_USAGE_FILE: this.bridgeUsageFile() },
       },
     };
     const bridgeIdsFor = (leadKind) => Object.keys(bridges).filter((id) => id !== leadKind && helpers[id] && !(leadKind === 'claude' && id === 'claude'));
@@ -3738,7 +3826,13 @@ class ApotheosysProvider {
     const mcpPath = (f) => path.join(this.context.extensionPath, 'mcp', f);
     const rt = nodeRuntime();
     // o agy derruba chamadas MCP em 3 min: as pontes respondem antes disso e seguem em segundo plano
-    const leadEnv = (leadKind) => (leadKind === 'gemini' ? { APO_CALL_DEADLINE_S: String(AGY_CALL_DEADLINE_S) } : {});
+    // Gemini e GPT carregam a definição de todas as ferramentas em toda sessão (o Claude busca sob
+    // demanda): neles os servidores do Apotheosys mostram só as mais usadas + uma "outras" (APO_TOOLSET)
+    const leanTools = c.get('tools.lean', true) !== false;
+    const leadEnv = (leadKind) => ({
+      ...(leadKind === 'gemini' ? { APO_CALL_DEADLINE_S: String(AGY_CALL_DEADLINE_S) } : {}),
+      ...(leanTools && (leadKind === 'gemini' || leadKind === 'gpt') ? { APO_TOOLSET: 'core' } : {}),
+    });
     const toAcpList = (leadKind) => [
       ...[...bridgeIdsFor(leadKind).map((id) => [id, bridges[id]]), ...ownServers()].map(([name, b]) => ({
         name,
@@ -3795,6 +3889,7 @@ class ApotheosysProvider {
             ideControl: true,
             browser: config().get('browser.enabled', true) !== false,
             singlePerProject: this.singlePerProjectEnabled(),
+            leanTools: c.get('tools.lean', true) !== false,
           })),
         resume: resumeFrom && resumeFrom.sessionId,
         history: this.transcript,
@@ -3823,7 +3918,8 @@ class ApotheosysProvider {
         web: access.web,
         exe: { claude: c.get('claudePath'), codex: PROVIDERS.gpt.exe(c), agy: c.get('path'), agyc: c.get('path') },
         // conta da vez de cada IA nesta janela (lida de novo quando o membro reinicia)
-        env: { claude: () => this.accountEnv('claude'), codex: () => this.accountEnv('gpt'), agy: () => this.accountEnv('gemini'), agyc: () => this.accountEnv('gemini') },
+        env: { claude: () => ({ ...nodeRuntime().env, ...this.accountEnv('claude') }), codex: () => this.accountEnv('gpt'), agy: () => this.accountEnv('gemini'), agyc: () => this.accountEnv('gemini') },
+        guardSettings: guardSettingsFile(this.storageDir),
         onModels: (id, list) => (id === 'codex' ? this.onGptModels(list) : null),
       });
       return engine;
@@ -3875,7 +3971,9 @@ class ApotheosysProvider {
         resume: resumeFrom && resumeFrom.sessionId,
         baseTotals: resumeFrom && resumeFrom.totals,
         exe: c.get('claudePath'),
-        env: this.accountEnv('claude'),
+        // ELECTRON_RUN_AS_NODE: o hook do guarda roda com o Node da própria IDE
+        env: { ...nodeRuntime().env, ...this.accountEnv('claude') },
+        guardSettings: guardSettingsFile(this.storageDir),
         mcpConfig: { mcpServers },
         allowedTools: [...bridgeIds.map((id) => `mcp__${id}__ask_${id}`), ...apoTools, ...ideTools, ...browserTools],
         tools,
@@ -4184,7 +4282,12 @@ class ApotheosysProvider {
     const found = prefetched || this.memoryMatches(text);
     if (!found.length) return null;
     found.forEach((m) => this.sentMemoryIds.add(m.id));
-    return `[Apotheosys, memórias que podem ajudar nesta mensagem:\n${found.map((m) => `- ${m.text}${m.context ? ` (útil quando: ${m.context})` : ''}`).join('\n')}]`;
+    // cada memória entra curta (fica na conversa e é relida em todo turno): 300 + 150 caracteres
+    const cut = (s, n) => {
+      const t = String(s || '').replace(/\s+/g, ' ').trim();
+      return t.length > n ? t.slice(0, n - 1) + '…' : t;
+    };
+    return `[Apotheosys, memórias que podem ajudar nesta mensagem:\n${found.map((m) => `- ${cut(m.text, 300)}${m.context ? ` (útil quando: ${cut(m.context, 150)})` : ''}`).join('\n')}]`;
   }
 
   async ensureProviders() {
@@ -4275,9 +4378,13 @@ class ApotheosysProvider {
         return this.pickHistory();
       case 'exportar':
         return this.exportSession();
+      case 'context':
+      case 'contexto':
+        return note(this.contextReport());
       case 'compact':
       case 'compactar':
-        return this.compactConversation();
+        // /compact <foco>: o resumo preserva isso com prioridade
+        return this.compactConversation(arg ? { focus: arg } : undefined);
       case 'regra':
       case 'regra-global':
       case 'lembrar':
@@ -5226,6 +5333,65 @@ class ApotheosysProvider {
   }
 
   // arquivo que os bridges ask_* leem para dar à IA consultada a conversa do usuário (só deste chat)
+  // Gasto das pontes (ask_claude, ask_gpt, ask_gemini): cada chamada grava uma linha aqui e o turno
+  // soma o que entrou desde o último. Sem isso o que os agentes gastam ficava fora dos números.
+  bridgeUsageFile() {
+    if (this._bridgeUsageFile) return this._bridgeUsageFile;
+    const dir = path.join(this.storageDir, 'bridge-usage');
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+    } catch {}
+    this._bridgeUsageFile = path.join(dir, `${crypto.randomUUID()}.jsonl`);
+    this._bridgeUsageOffset = 0;
+    return this._bridgeUsageFile;
+  }
+
+  // { claude: { tokens, input, output, cacheRead, cacheWrite, costUsd, calls }, ... } desde a última leitura
+  takeBridgeUsage() {
+    const file = this._bridgeUsageFile;
+    if (!file) return null;
+    let raw = '';
+    try {
+      const st = fs.statSync(file);
+      if (st.size <= (this._bridgeUsageOffset || 0)) return null;
+      const fd = fs.openSync(file, 'r');
+      try {
+        const len = st.size - (this._bridgeUsageOffset || 0);
+        const buf = Buffer.alloc(len);
+        fs.readSync(fd, buf, 0, len, this._bridgeUsageOffset || 0);
+        raw = buf.toString('utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      // só linhas completas; o resto fica para a próxima
+      const cut = raw.lastIndexOf('\n') + 1;
+      this._bridgeUsageOffset = (this._bridgeUsageOffset || 0) + Buffer.byteLength(raw.slice(0, cut));
+      raw = raw.slice(0, cut);
+    } catch {
+      return null;
+    }
+    const out = {};
+    raw.split('\n').forEach((line) => {
+      if (!line.trim()) return;
+      let r;
+      try {
+        r = JSON.parse(line);
+      } catch {
+        return;
+      }
+      const k = String(r.engine || 'agente');
+      const a = out[k] || (out[k] = { tokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0, calls: 0 });
+      a.input += r.input || 0;
+      a.output += r.output || 0;
+      a.cacheRead += r.cacheRead || 0;
+      a.cacheWrite += r.cacheWrite || 0;
+      a.costUsd += r.costUsd || 0;
+      a.tokens += (r.input || 0) + (r.output || 0) + (r.cacheRead || 0) + (r.cacheWrite || 0);
+      a.calls += 1;
+    });
+    return Object.keys(out).length ? out : null;
+  }
+
   bridgeContextFile() {
     if (this._bridgeCtxFile) return this._bridgeCtxFile;
     const dir = path.join(this.storageDir, 'bridge-ctx');
@@ -5560,12 +5726,15 @@ class ApotheosysProvider {
           this.output.appendLine(`[checkpoint] falha ao finalizar: ${e.message}`);
         }
       }
+      // o que os agentes das pontes (ask_*) gastaram neste turno entra junto no turno e na conversa
+      const agents = this.takeBridgeUsage();
       this.post({
         type: 'turnEnd',
         stopReason: res && res.stopReason,
         usage: res && res.usage,
         model: this.orchestratorName(),
         engine: (res && res.engine) || (this.engine && this.engine.kind),
+        ...(agents ? { agents } : {}),
         ...(checkpoint ? { checkpoint } : {}),
       });
       if (this.cancelPending) wasCancelled = true;
@@ -5627,9 +5796,11 @@ class ApotheosysProvider {
           this.output.appendLine(`[checkpoint] falha ao finalizar após erro: ${ce.message}`);
         }
       }
+      const errAgents = this.takeBridgeUsage();
       this.post({
         type: 'turnEnd',
         stopReason: 'error',
+        ...(errAgents ? { agents: errAgents } : {}),
         ...(errCheckpoint ? { checkpoint: errCheckpoint } : {}),
       });
       this.postToolsmith();
@@ -6206,4 +6377,4 @@ function deactivate() {
 }
 
 // _test: só para os testes de fluxo (test/core-geral.test.js); o VS Code usa activate/deactivate
-module.exports = { activate, deactivate, _test: { ApotheosysProvider, detectReposCached, compactLimits, clampSetting, NUM_SETTINGS, BOOL_SETTINGS } };
+module.exports = { activate, deactivate, _test: { ApotheosysProvider, detectReposCached, compactLimits, clampSetting, NUM_SETTINGS, BOOL_SETTINGS, compactPrompt } };

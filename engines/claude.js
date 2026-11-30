@@ -150,6 +150,8 @@ function buildClaudeArgs(o, mcpConfigFile) {
   if (o.tools && o.tools.length) args.push('--tools', o.tools.join(','));
   if (mcpConfigFile) args.push('--mcp-config', mcpConfigFile);
   if (o.allowedTools && o.allowedTools.length) args.push('--allowedTools', o.allowedTools.join(','));
+  // guarda de economia (hook PreToolUse): faz cumprir no código as regras de leitura do prompt
+  if (o.guardSettings) args.push('--settings', o.guardSettings);
   return args;
 }
 

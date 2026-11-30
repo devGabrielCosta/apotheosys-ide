@@ -3,7 +3,7 @@ const http = require('http');
 const path = require('path');
 const crypto = require('crypto');
 const vscode = require('vscode');
-const { runSecure } = require('./lib/secure-exec');
+const { runSecure, truncateMiddle } = require('./lib/secure-exec');
 const { buildRules, redactWithRules } = require('./lib/redact');
 const { validateName } = require('./vault');
 
@@ -12,6 +12,10 @@ const HIGHLIGHT_MS = 4000;
 const DIFF_SCHEME = 'apotheosys-diff';
 const DEFAULT_RUN_TIMEOUT_MS = 30000;
 const MAX_OUTPUT_CHARS = 200000;
+// o que volta para a IA: começo e fim, 30 mil no máximo (a captura guarda até 200 mil)
+const OUTPUT_TO_AI_CHARS = 30000;
+// ide_editor_read sem intervalo: só as primeiras linhas (arquivo grande inteiro custava ~60 mil tokens)
+const EDITOR_READ_DEFAULT_LINES = 200;
 
 const READ_ONLY_ACTIONS = new Set([
   'ide_state',
@@ -505,7 +509,7 @@ class IdeBridge {
         env: params.env,
         timeoutMs: params.timeoutMs,
         input: params.input,
-        maxChars: MAX_OUTPUT_CHARS,
+        maxChars: OUTPUT_TO_AI_CHARS,
       },
       vault
     );
@@ -739,7 +743,11 @@ class IdeBridge {
     }
     const totalLines = doc.lineCount;
     const startLine = params.startLine != null ? clamp(Math.floor(Number(params.startLine)), 1, Math.max(1, totalLines)) : 1;
-    const endLine = params.endLine != null ? clamp(Math.floor(Number(params.endLine)), startLine, Math.max(1, totalLines)) : totalLines;
+    const ranged = params.startLine != null || params.endLine != null;
+    const endLine =
+      params.endLine != null
+        ? clamp(Math.floor(Number(params.endLine)), startLine, Math.max(1, totalLines))
+        : Math.min(totalLines, startLine + (ranged ? totalLines : EDITOR_READ_DEFAULT_LINES) - 1);
     let text = '';
     if (totalLines > 0) {
       const startPos = new vscode.Position(startLine - 1, 0);
@@ -765,6 +773,10 @@ class IdeBridge {
     return {
       path: doc.uri.fsPath,
       text,
+      // leitura parcial: diz o que ficou de fora e como pedir o resto
+      ...(endLine < totalLines
+        ? { range: `${startLine}-${endLine}`, hint: `Mostrando as linhas ${startLine} a ${endLine} de ${totalLines}. Para outro trecho, passe startLine e endLine.` }
+        : {}),
       isDirty: doc.isDirty,
       languageId: doc.languageId,
       lineCount: totalLines,
@@ -1051,7 +1063,9 @@ class IdeBridge {
         }
       }
 
-      output = await this.redactSecrets(output);
+      const capped = truncateMiddle(output, OUTPUT_TO_AI_CHARS);
+      output = await this.redactSecrets(capped.text);
+      if (capped.truncated) truncated = true;
       return {
         terminal: term.name,
         command,

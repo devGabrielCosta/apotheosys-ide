@@ -1059,6 +1059,11 @@
         const parts = [m.model || orchLabel, fmtDur(u.durationMs), `${fmt(inTotal)} entrada`, `${fmt(u.output)} saída`];
         if (inTotal && u.cacheRead) parts.push(`${Math.round((u.cacheRead / inTotal) * 100)}% do cache`);
         if (u.costUsd) parts.push('US$ ' + u.costUsd.toFixed(4).replace('.', ','));
+        // o que os agentes das pontes (ask_*) gastaram neste turno
+        if (m.agents && typeof m.agents === 'object') {
+          const ag = Object.values(m.agents).reduce((t, a) => t + (Number(a && a.tokens) || 0), 0);
+          if (ag) parts.push(`agentes: ${fmt(ag)}`);
+        }
         const footer = ensureTurnFooter(turn);
         const meta = el('div', 'turn-meta', esc(parts.filter(Boolean).join(' · ')));
         meta.setAttribute('tabindex', '0');
@@ -1844,7 +1849,9 @@
     { name: 'skill', description: 'Criar uma skill descrevendo em texto livre' },
     { name: 'skills', description: 'Abrir a aba de skills nas configurações', local: true },
     { name: 'exportar', description: 'Exportar esta conversa em Markdown' },
-    { name: 'compact', description: 'Compactar a conversa e renovar o contexto' },
+    { name: 'context', description: 'Ver o que está ocupando o contexto agora' },
+    { name: 'contexto', description: 'Ver o que está ocupando o contexto agora' },
+    { name: 'compact', description: 'Compactar a conversa (ex.: /compact foco na migração)' },
     { name: 'compactar', description: 'Compactar a conversa e renovar o contexto' },
     { name: 'editor', description: 'Abrir o chat em uma aba de editor no meio do VS Code' },
     { name: 'config', description: 'Abrir as configurações', local: true },
@@ -2130,7 +2137,7 @@
       input.setSelectionRange(pos, pos);
     } else {
       const b = BUILTIN.find((x) => x.name === item.name);
-      if (b && (b.local || ['nova', 'conversas', 'regras', 'exportar', 'compact', 'compactar', 'editor'].includes(b.name))) {
+      if (b && (b.local || ['nova', 'conversas', 'regras', 'exportar', 'compact', 'compactar', 'context', 'contexto', 'editor'].includes(b.name))) {
         input.value = '';
         hidePopup();
         autosize();

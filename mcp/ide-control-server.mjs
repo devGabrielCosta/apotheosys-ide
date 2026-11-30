@@ -628,4 +628,7 @@ async function call(name, args) {
   return text((lastError && lastError.message) || "Erro ao comunicar com a ponte da IDE.", true);
 }
 
-serve({ name: "apotheosys-ide", tools: toolList, maxConcurrent: 4, call });
+// conjunto enxuto (APO_TOOLSET=core, no Gemini e no GPT): as mais usadas + "ide_outras" para o resto
+const CORE = ["ide_state", "ide_editor_open", "ide_editor_read", "ide_diagnostics", "ide_terminal_run", "ide_command", "secure_exec", "vault_list", "ide_notify"];
+
+serve({ name: "apotheosys-ide", tools: toolList, maxConcurrent: 4, call, core: { names: CORE, dispatcher: "ide_outras" } });

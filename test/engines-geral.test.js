@@ -482,12 +482,12 @@ test('ask_gemini: saída vazia com código 0 é falha', async () => {
 
 test('ask_gemini: cota esgotada responde LIMITE e as chamadas seguintes nem sobem o agy', async () => {
   await withAgy((dir) => ({ APO_ACCESS: 'plan', FAKE_AGY: 'quota', FAKE_COUNT: path.join(dir, 'count') }), async (s, dir) => {
-    const r1 = await s.ask({ prompt: 'leia' });
+    const r1 = await s.ask({ prompt: 'leia', peso: 'normal' });
     assert.equal(r1.isError, true);
     assert.match(r1.content[0].text, /LIMITE/);
     assert.match(r1.content[0].text, /NAO chame ask_gemini/);
     assert.match(r1.content[0].text, /Individual quota reached/);
-    const r2 = await s.ask({ prompt: 'leia de novo' });
+    const r2 = await s.ask({ prompt: 'leia de novo', peso: 'normal' });
     assert.equal(r2.isError, true);
     assert.match(r2.content[0].text, /LIMITE/);
     assert.equal(fs.readFileSync(path.join(dir, 'count'), 'utf8'), 'x', 'o agy não deveria rodar de novo');
@@ -527,8 +527,11 @@ test('ask_gemini: peso leve escolhe o flash mais barato da lista do agy', async 
     assert.ok(!r.isError, out);
     assert.match(out, /"--model","gemini-3.8-flash-low"/);
     assert.doesNotMatch(out, /"--effort"/);
-    const normal = await s.ask({ prompt: 'desenhe a tela', nova_conversa: true });
+    const normal = await s.ask({ prompt: 'desenhe a tela', nova_conversa: true, peso: 'normal' });
     assert.doesNotMatch(normal.content[0].text, /"--model"/);
+    // sem peso, leitura (mode plan, o padrão) também vai no leve
+    const leitura = await s.ask({ prompt: 'resuma o CHANGELOG', nova_conversa: true });
+    assert.match(leitura.content[0].text, /"--model","gemini-3.8-flash-low"/);
   });
 });
 

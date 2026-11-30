@@ -235,7 +235,16 @@ function projectOrchestratorSection(singlePerProject) {
   );
 }
 
-function orchestratorPrompt({ cwd, lead: rawLead, member, helpers: rawHelpers = {}, access, kb, repos, repoMap, routing, verify, ideControl, browser, singlePerProject }) {
+// Gemini e GPT com o conjunto enxuto de ferramentas: as menos usadas ficam dentro de *_outras
+function leanToolsSection(lean, lead) {
+  if (!lean || lead === 'claude') return '';
+  return (
+    '\n## Ferramentas menos usadas\n' +
+    'Para economizar contexto, cada servidor do Apotheosys mostra só as ferramentas mais usadas. As outras (ex.: ide_window, ide_layout, ide_debug_start, browser_highlight, browser_upload, browser_eval, worktree_list, mcp_add) rodam por ide_outras, browser_outras e apotheosys_outras: passe "ferramenta" com o nome e "argumentos" com o que ela pede. A descrição de cada *_outras lista o que tem dentro.\n'
+  );
+}
+
+function orchestratorPrompt({ cwd, lead: rawLead, member, helpers: rawHelpers = {}, access, kb, repos, repoMap, routing, verify, ideControl, browser, singlePerProject, leanTools }) {
   const unified = rawLead === 'unified';
   const lead = unified ? MEMBER_LEAD[member] || 'claude' : rawLead;
   const helpers = rawHelpers || {};
@@ -263,7 +272,9 @@ function orchestratorPrompt({ cwd, lead: rawLead, member, helpers: rawHelpers = 
       );
   }
   if (lead === 'gemini')
-    routes.push('- Subagentes do próprio Antigravity (invoke_subagent), para pesquisa, leitura, análise e implementação ou edição isolada de tarefas multiarquivo.');
+    routes.push(
+      '- Subagentes do próprio Antigravity (invoke_subagent), para pesquisa, leitura, análise e implementação ou edição isolada de tarefas multiarquivo. Leitura pesada (log grande, arquivo enorme, varrer o projeto, resumir documentação) vai num subagente com Model "flash", que custa uma fração; peça a resposta já resumida, com caminhos e linhas.'
+    );
   if (lead !== 'gpt' && helpers.gpt)
     routes.push(`- GPT: ferramenta ask_gpt (servidor "gpt"), com cwd = ${cwdJson}. Forte em código, depuração e segunda opinião técnica. mode "plan" só lê; "edit" altera arquivos.`);
   if (routes.some((r) => /ask_(claude|gemini|gpt)/.test(r)))
@@ -343,7 +354,7 @@ Um "não encontrei" com o que foi tentado é uma resposta válida; varrer o disc
 Nunca mande o agente procurar fora da pasta do projeto, a não ser que a tarefa peça.
 
 ${toolHygieneSection()}${editParallelSection(repos, lead, geminiCanEdit)}
-${unified ? unifiedSection(lead) : ''}${projectOrchestratorSection(singlePerProject)}${subagentsSection(lead)}${verifySection(verify, repoMap, hasGit)}${accessSection(access)}${knowledgeSection(kb, access)}${ideControlSection(ideControl)}${browserSection(browser)}${selfImproveSection(access, ideControl, kb)}${secretsSection(ideControl)}
+${unified ? unifiedSection(lead) : ''}${projectOrchestratorSection(singlePerProject)}${subagentsSection(lead)}${verifySection(verify, repoMap, hasGit)}${accessSection(access)}${knowledgeSection(kb, access)}${ideControlSection(ideControl)}${browserSection(browser)}${selfImproveSection(access, ideControl, kb)}${secretsSection(ideControl)}${leanToolsSection(leanTools, lead)}
 ## Autonomia
 O usuário escolhe na aba e o valor chega no início da mensagem como [autonomia: X]. Vale até mudar.
 - perguntar: antes de criar agentes, mostre o plano em até 4 linhas (quem, motor, objetivo) e

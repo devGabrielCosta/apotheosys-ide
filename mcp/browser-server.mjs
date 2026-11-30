@@ -6,7 +6,8 @@ import { serve, text, accessLevel, readNativeBridgeFile, windowScopedWs } from "
 import { Cdp, wsConnect, findChrome, userDataDir, readActivePort, KEYS, snapshotScript, locateScript } from "./lib/cdp.mjs";
 
 const READ_ONLY = new Set(["browser_status", "browser_tabs", "browser_snapshot", "browser_screenshot"]);
-const MAX_TEXT = 60000;
+// teto do texto devolvido à IA (eval, textos de página); relido em todo turno seguinte
+const MAX_TEXT = 20000;
 
 const target = {
   type: "object",
@@ -52,7 +53,7 @@ const TOOLS = [
   {
     name: "browser_snapshot",
     description: "Lê a página: título, URL, texto visível e a lista numerada de elementos clicáveis e campos ([n]). Use os números em browser_click e browser_type.",
-    inputSchema: { type: "object", properties: { tabId: { type: "string" }, maxChars: { type: "number", description: "Limite do texto da página (padrão 12000)." } } },
+    inputSchema: { type: "object", properties: { tabId: { type: "string" }, maxChars: { type: "number", description: "Limite do texto da página (padrão 8000; peça mais só se precisar)." } } },
   },
   {
     name: "browser_screenshot",
@@ -688,7 +689,9 @@ async function run(name, a, ctx) {
     case "browser_eval": {
       const s = await session(a.tabId);
       const v = await evaluate(s, String(a.expression || ""), 60000);
-      return v === undefined ? "undefined" : v;
+      // o resultado de um script de página pode ser enorme: passa pelo mesmo teto das outras saídas
+      if (v === undefined) return "undefined";
+      return clip(typeof v === "string" ? v : JSON.stringify(v, null, 2));
     }
     default:
       throw new Error(`Ferramenta desconhecida: ${name}`);
@@ -706,4 +709,7 @@ async function call(name, args, ctx) {
   }
 }
 
-serve({ name: "apotheosys-browser", tools: TOOLS, maxConcurrent: 1, call });
+// conjunto enxuto (APO_TOOLSET=core, no Gemini e no GPT): as mais usadas + "browser_outras" para o resto
+const CORE = ["browser_status", "browser_new_tab", "browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_handoff"];
+
+serve({ name: "apotheosys-browser", tools: TOOLS, maxConcurrent: 1, call, core: { names: CORE, dispatcher: "browser_outras" } });

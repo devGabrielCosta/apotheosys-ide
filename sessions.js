@@ -22,20 +22,37 @@ function metaOf(s) {
 // Soma o gasto de um turno (usage do turnEnd) no total da conversa, por IA. "tokens" é tudo que
 // os modelos processaram (entrada, cache e saída): é o que pesa na cota.
 function addSpend(s, ev) {
-  const u = ev && ev.usage;
-  if (!u || typeof u !== 'object') return;
+  if (!ev) return;
   const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
-  const tokens = n(u.input) + n(u.cacheRead) + n(u.cacheWrite) + n(u.output);
-  if (!tokens) return;
   const sp = s.spend && typeof s.spend === 'object' ? s.spend : { tokens: 0, cacheRead: 0, turns: 0, byEngine: {} };
-  sp.tokens += tokens;
-  sp.cacheRead += n(u.cacheRead);
-  sp.turns += 1;
-  const eng = String(ev.engine || 'desconhecida');
-  const be = sp.byEngine[eng] || (sp.byEngine[eng] = { tokens: 0, turns: 0 });
-  be.tokens += tokens;
-  be.turns += 1;
-  s.spend = sp;
+  const u = ev.usage;
+  const tokens = u && typeof u === 'object' ? n(u.input) + n(u.cacheRead) + n(u.cacheWrite) + n(u.output) : 0;
+  if (tokens) {
+    sp.tokens += tokens;
+    sp.cacheRead += n(u.cacheRead);
+    sp.turns += 1;
+    const eng = String(ev.engine || 'desconhecida');
+    const be = sp.byEngine[eng] || (sp.byEngine[eng] = { tokens: 0, turns: 0 });
+    be.tokens += tokens;
+    be.turns += 1;
+  }
+  // agentes das pontes (ask_claude, ask_gpt, ask_gemini): entram no total, separados por IA
+  const agents = ev.agents && typeof ev.agents === 'object' ? ev.agents : null;
+  let agentTokens = 0;
+  if (agents) {
+    Object.entries(agents).forEach(([eng, a]) => {
+      const t = n(a && a.tokens);
+      if (!t) return;
+      agentTokens += t;
+      sp.tokens += t;
+      sp.cacheRead += n(a.cacheRead);
+      const key = `${eng} (agentes)`;
+      const be = sp.byEngine[key] || (sp.byEngine[key] = { tokens: 0, turns: 0 });
+      be.tokens += t;
+      be.turns += 1;
+    });
+  }
+  if (tokens || agentTokens) s.spend = sp;
 }
 
 function atomicWrite(file, data) {

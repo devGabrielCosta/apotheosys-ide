@@ -33,10 +33,10 @@ const IGNORED_DIRS = new Set([
 ]);
 
 const DEFAULT_TTL_MS = 5000;
-// arquivo de código acima disso (~1500 linhas) entra na lista "Arquivos grandes" do mapa, para a IA
-// buscar o trecho em vez de ler o arquivo inteiro em pedaços (e reler) a cada pedido
-const BIG_FILE_BYTES = 60 * 1024;
-const BIG_FILES_SHOWN = 6;
+// arquivo de código acima disso (~800 linhas, o mesmo limite do prompt e do guarda de leitura) entra
+// na lista "Arquivos grandes" do mapa, para a IA buscar o trecho em vez de ler o arquivo inteiro
+const BIG_FILE_BYTES = 32 * 1024;
+const BIG_FILES_SHOWN = 10;
 const CODE_EXT = /\.(m?[jt]sx?|cjs|py|go|rs|java|kt|cs|cpp|cc|c|h|hpp|rb|php|swift|css|scss|vue|svelte)$/i;
 const FILE_CAP = 500;
 const MAX_DEPTH = 3;

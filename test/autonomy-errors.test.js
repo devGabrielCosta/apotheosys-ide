@@ -111,7 +111,7 @@ test('ask_*: a IA consultada recebe a conversa, depois só o que ainda não viu;
   const old = process.env.APO_CONTEXT_FILE;
   process.env.APO_CONTEXT_FILE = file;
   try {
-    const { conversationContext } = await import('../mcp/lib/server.mjs');
+    const { conversationContext, commitContext } = await import('../mcp/lib/server.mjs');
     const write = (id, entries) => fs.writeFileSync(file, JSON.stringify({ id, entries }));
     write('s1', [
       { role: 'user', text: 'o bucket se chama fotos-prod' },
@@ -121,6 +121,9 @@ test('ask_*: a IA consultada recebe a conversa, depois só o que ainda não viu;
     const first = conversationContext('k', {});
     assert.match(first, /fotos-prod/);
     assert.match(first, /Usuário \(pedido atual\): agora crie a policy/);
+    // a chamada falhou (sem commit): a próxima reenvia o mesmo contexto, nada se perde
+    assert.match(conversationContext('k', {}), /fotos-prod/);
+    commitContext('k');
     // mesma conversa reaproveitada, nada novo: não repete
     assert.equal(conversationContext('k', {}), '');
     // turno seguinte: o pedido atual virou histórico e chegou uma resposta nova

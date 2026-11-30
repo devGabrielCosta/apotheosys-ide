@@ -280,7 +280,7 @@ export const KEYS = {
 
 export function snapshotScript(maxChars) {
   return `(() => {
-  const max = ${Math.max(500, Math.min(60000, Number(maxChars) || 12000))};
+  const max = ${Math.max(500, Math.min(60000, Number(maxChars) || 8000))};
   const vis = (el) => { const r = el.getBoundingClientRect(); if (r.width < 1 || r.height < 1) return false; const s = getComputedStyle(el); return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; };
   document.querySelectorAll('[data-apo-ref]').forEach((e) => e.removeAttribute('data-apo-ref'));
   const sel = 'a[href],button,input:not([type=hidden]),select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=switch],[role=textbox],[role=combobox],[role=searchbox],[contenteditable=""],[contenteditable=true],[onclick]';

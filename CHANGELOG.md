@@ -1,5 +1,29 @@
 # Changelog
 
+## Próxima versão
+
+**As regras de economia agora valem no código, não só no prompt**
+- **Guarda de leitura do Claude** (orquestrador e agentes): nega ler ou buscar arquivos pelo terminal (cat, Get-Content, grep, rg…), ler arquivo de mais de 800 linhas inteiro, reler o mesmo trecho sem mudança, abrir as pastas internas das IAs (brain, transcripts) e git diff sem --stat. A IA recebe o motivo e o caminho mais barato e segue por ele. Quando um pedido passa de 12 leituras no orquestrador, ela é lembrada de delegar. Desliga em `apotheosys.guard.enabled`.
+- **Resposta dos agentes com teto:** o que o Claude, o GPT e o Gemini devolvem por `ask_*` volta com no máximo 8 mil caracteres (começo e fim), e o Gemini também passou a receber o formato curto de resposta.
+- **Saídas de ferramenta com teto:** terminal e execução segura devolvem até 30 mil caracteres (começo e fim), a leitura do editor sem intervalo mostra 200 linhas, o eval do navegador e as ferramentas criadas pela IA até 20 mil, e o snapshot de página caiu de 12 para 8 mil.
+- **Leitura no modelo leve:** pedidos de leitura e análise aos agentes sem modelo definido vão no Haiku, no flash do Gemini ou no esforço baixo do GPT; o escalonamento sobe se precisar. Com o Gemini orquestrando, a leitura pesada vai em subagentes flash.
+- **Escalonamento mais barato:** no Claude, o modelo maior continua a mesma sessão do anterior e recebe só os achados, em vez de reler tudo do zero.
+- **Memórias curtas:** cada memória entra com no máximo 300 caracteres (mais 150 de contexto).
+- **Menos peso fixo no Gemini e no GPT:** os servidores do Apotheosys mostram só as ferramentas mais usadas, e as outras rodam por `ide_outras`, `browser_outras` e `apotheosys_outras`. As definições que vão em toda sessão caíram de 71 para 26 ferramentas (de ~8,9 mil para ~4,6 mil tokens). Desliga em `apotheosys.tools.lean`. O Claude já carregava as ferramentas sob demanda.
+- **`/context`:** mostra o que está ocupando o contexto agora: uso da janela, prompt do orquestrador, histórico, regras, memórias enviadas, ferramentas e se o guarda está ligado.
+- Memória salva pela IA tem que ser curta (até 300 caracteres e 150 de contexto); se vier longa, ela reescreve.
+
+**Números confiáveis**
+- O gasto dos agentes chamados por `ask_*` agora entra no rodapé do turno ("agentes: …") e no total da conversa, separado por IA.
+- O contexto que vai para um agente só é marcado como enviado quando a chamada dá certo; antes, uma chamada que falhava fazia a próxima perder esse trecho. Mensagens repetidas ("ok", "sim") não somem mais.
+- Pedido grande para um agente não leva a conversa junto de novo (ia em dobro).
+- Depois de bater o limite, as pontes do Claude e do GPT esperam 30 minutos antes de tentar de novo, como o Gemini já fazia.
+
+**Compactação**
+- O resumo passa a incluir sempre o começo da conversa (o pedido original ou o resumo anterior) e todos os seus pedidos, e não só o trecho final. Antes, numa segunda compactação, as decisões antigas eram as primeiras a cair.
+- `/compact <foco>` diz o que o resumo deve preservar com prioridade.
+- A conversa é compactada antes de chegar ao limite de 60 mensagens, em vez de perder o começo sem resumo.
+
 ## 2.9.0
 
 **Menos tokens por conversa**

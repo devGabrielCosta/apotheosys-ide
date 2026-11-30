@@ -121,6 +121,7 @@ function instanceOptions(id, req, deps, handlers) {
       tools,
       allowedTools: req.allowedTools || mcp.map((s) => `mcp__${s.name}`),
       baseTotals: req.baseTotals || null,
+      guardSettings: deps.guardSettings || null,
     };
   }
   if (id === 'codex') {

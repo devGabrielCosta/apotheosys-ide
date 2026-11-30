@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, writeFileSync, unlinkSync, readFileSync } from "
 import { join } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { randomUUID } from "node:crypto";
-import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, proc, text, conversationContext, CONTEXT_PARAM, ESCALATE_TAIL, ESCALATE_PARAM, escalationRequest, escalatedPrompt, prefixed } from "./lib/server.mjs";
+import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, proc, text, conversationContext, CONTEXT_PARAM, ESCALATE_TAIL, ESCALATE_PARAM, escalationRequest, escalatedPrompt, prefixed, commitContext, capReply, recordUsage, contextWanted } from "./lib/server.mjs";
 
 const AGY =
   process.env.AGY_PATH ||
@@ -111,7 +111,7 @@ const TOOLS = [
         peso: {
           type: "string",
           enum: ["leve", "normal"],
-          description: "leve: pergunta curta, leitura, busca ou resumo (usa o modelo flash, bem mais barato). normal (padrao): design, codigo, analise.",
+          description: "leve: pergunta curta, leitura, busca ou resumo (usa o modelo flash, bem mais barato). normal: design, codigo, analise. Sem peso: leitura (mode plan) vai no leve e edicao no normal.",
         },
         nova_conversa: {
           type: "boolean",
@@ -194,7 +194,8 @@ async function askGemini(a, ctx) {
   let model = safeOption(a.model, "model");
   let effort = safeOption(a.effort, "effort");
   let lightNote = "";
-  if (!model && a.peso === "leve") {
+  // leitura e análise (mode plan) sem modelo nem peso pedidos vão no degrau leve; o ESCALAR sobe se não der
+  if (!model && (a.peso === "leve" || (!a.peso && (!a.mode || a.mode === "plan")))) {
     model = await fastModel();
     // o esforço já vem no id do modelo flash (ex.: -low)
     if (model) {
@@ -231,8 +232,15 @@ async function askGemini(a, ctx) {
     const prev = reusable(convKey, a.nova_conversa === true);
     // montado a cada tentativa: numa conversa nova (ou que não reabriu) o contexto vai inteiro
     const bodyFor = (conversation) => {
-      const context = conversationContext(convKey, { fresh: !conversation, enabled: a.com_contexto !== false });
-      let body = guard + context + a.prompt + (downgraded ? "\n\n[O usuario nao liberou edicao agora: so leia e proponha.]" : "") + (nextUp ? ESCALATE_TAIL : "");
+      const context = conversationContext(convKey, { fresh: !conversation, enabled: contextWanted(a) });
+      // o mesmo formato curto das outras pontes: a resposta volta para o orquestrador e é relida
+      let body =
+        guard +
+        context +
+        a.prompt +
+        (downgraded ? "\n\n[O usuario nao liberou edicao agora: so leia e proponha.]" : "") +
+        (nextUp ? ESCALATE_TAIL : "") +
+        "\n\nNo final, responda de forma enxuta: RESUMO (ate 8 linhas, com caminhos e linhas quando citar codigo) · ARQUIVOS alterados · PENDENCIAS.";
       if (body.length > MAX_ARG || (viaCmd && /[\r\n]/.test(body))) {
         const dir = join(tmpdir(), "apotheosys");
         mkdirSync(dir, { recursive: true });
@@ -262,6 +270,10 @@ async function askGemini(a, ctx) {
     if (r.timedOut) return text(`Tempo esgotado (${timeout + 30}s).\n${r.out}\n${r.err}`.trim(), true);
     if (r.spawnError) return text(`Falha ao iniciar o agy (${AGY}): ${r.err}`, true);
     const json = parseJsonResult(r.out);
+    if (json && json.usage) {
+      const u = json.usage;
+      recordUsage({ engine: "gemini", model: model || "", input: u.input_tokens, output: (u.output_tokens || 0) + (u.thinking_tokens || 0), cacheRead: u.cache_read_tokens });
+    }
     if (json && json.conversation_id && /^[\w-]{8,80}$/.test(String(json.conversation_id))) {
       const turns = resumed && prev ? prev.turns + 1 : 1;
       conversations.set(convKey, { id: String(json.conversation_id), at: Date.now(), turns });
@@ -294,6 +306,7 @@ async function askGemini(a, ctx) {
       return text(`${modeNote}O Gemini NAO alterou arquivos: ${why}.${fix}${out ? `\n\nResposta dele:\n${out}` : ""}\n${errTail}`.trim(), true);
     }
     if (r.code === 0 && out && (!json || !json.status || json.status === "SUCCESS")) {
+      commitContext(convKey);
       const esc = a.escalar !== false ? escalationRequest(out) : null;
       if (esc !== null) {
         if (!nextUp) return text(`[O Gemini (${model || "padrão"}, esforço ${effort || "padrão"}) pediu um modelo maior, mas este já é o degrau mais alto. O que ele disse:]\n\n${esc}`);
@@ -306,7 +319,7 @@ async function askGemini(a, ctx) {
       }
       const prefix = downgraded ? `[Rodei em modo plan: o usuário não liberou "${rawMode}".]\n\n` : "";
       const cont = resumed ? "[continuei a conversa anterior com o Gemini; use nova_conversa: true para um assunto novo]\n\n" : "";
-      return text(prefix + lightNote + cont + modeNote + out);
+      return text(prefix + lightNote + cont + modeNote + capReply(out));
     }
     if (json && json.status && json.status !== "SUCCESS") {
       return text(`${modeNote}O agy terminou com status ${json.status}.${out ? `\n\n${out}` : ""}\n${errTail}`.trim(), true);

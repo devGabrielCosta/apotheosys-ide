@@ -2,12 +2,15 @@ import { readFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, text, conversationContext, CONTEXT_PARAM, ESCALATE_TAIL, ESCALATE_PARAM, escalationRequest, escalatedPrompt, prefixed } from "./lib/server.mjs";
+import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, text, conversationContext, CONTEXT_PARAM, ESCALATE_TAIL, ESCALATE_PARAM, escalationRequest, escalatedPrompt, prefixed, commitContext, capReply, recordUsage, contextWanted } from "./lib/server.mjs";
 
 const CODEX = process.env.CODEX_PATH || "codex";
 const DEFAULT_TIMEOUT_S = clampTimeout(process.env.CODEX_TIMEOUT_S, 900);
 const LIMIT = /usage limit|rate.?limit|limit (reached|exceeded)|reached your|hit your (usage |rate )?limit|quota (exceeded|exhausted|reached)|exceeded (your |the )?(current )?quota|(usage|credits?) exhausted|resource_exhausted|(status|http|error|code)\W{0,3}429|429 too many|too many requests|out of (credits|usage)/i;
 const EFFORTS = ["minimal", "low", "medium", "high", "xhigh"];
+// depois de bater o limite, não tenta de novo até a hora de voltar (evita turnos perdidos)
+const LIMIT_LOCK_MS = 30 * 60 * 1000;
+let limitUntil = 0;
 
 const REUSE_IDLE_MS = Math.max(0, Number(process.env.CODEX_REUSE_IDLE_S ?? 1800)) * 1000;
 const REUSE_MAX_TURNS = Math.max(1, Number(process.env.CODEX_REUSE_MAX_TURNS ?? 8));
@@ -24,7 +27,7 @@ function reusable(key, wantNew) {
 }
 
 function parseEvents(raw) {
-  const res = { threadId: "", message: "", error: "" };
+  const res = { threadId: "", message: "", error: "", usage: null };
   for (const line of String(raw || "").split(/\r?\n/)) {
     const s = line.trim();
     if (!s.startsWith("{")) continue;
@@ -36,6 +39,7 @@ function parseEvents(raw) {
     }
     if (ev.type === "thread.started" && /^[\w-]{8,80}$/.test(String(ev.thread_id || ""))) res.threadId = String(ev.thread_id);
     else if (ev.type === "item.completed" && ev.item && ev.item.type === "agent_message" && typeof ev.item.text === "string") res.message = ev.item.text.trim();
+    else if (ev.type === "turn.completed" && ev.usage) res.usage = ev.usage;
     else if ((ev.type === "error" || ev.type === "turn.failed") && (ev.message || (ev.error && ev.error.message))) res.error = String(ev.message || ev.error.message);
   }
   return res;
@@ -79,7 +83,12 @@ async function askGpt(a, ctx) {
   const editing = a.mode === "edit" && access !== "plan" && access !== "ask";
   const outFile = join(tmpdir(), `apotheosys-gpt-${randomUUID()}.txt`);
   const sandbox = editing ? (access === "full" ? "full" : "workspace-write") : "read-only";
-  const effort = safeOption(a.effort, "effort");
+  if (Date.now() < limitUntil) {
+    const mins = Math.ceil((limitUntil - Date.now()) / 60000);
+    return text(`LIMITE: o GPT atingiu o limite de uso da conta há pouco (tento de novo em ~${mins} min). Delegue esta parte para outra IA conectada.`, true);
+  }
+  // sem esforço pedido: leitura e análise (mode plan) vão no esforço baixo; o ESCALAR sobe se não der
+  const effort = safeOption(a.effort, "effort") || (a.mode === "edit" ? null : "low");
   if (effort && !EFFORTS.includes(effort)) return text(`Esforço inválido: ${effort}.`, true);
   const key = [cwd, sandbox, model || "", effort || ""].join("|");
   const prev = reusable(key, a.nova_conversa === true);
@@ -108,7 +117,7 @@ async function askGpt(a, ctx) {
     const run = (resume) =>
       runChild(CODEX, argsFor(resume), {
         cwd,
-        input: conversationContext(key, { fresh: !resume, enabled: a.com_contexto !== false }) + a.prompt + note + tail,
+        input: conversationContext(key, { fresh: !resume, enabled: contextWanted(a) }) + a.prompt + note + tail,
         timeoutMs: timeout * 1000,
         ctx,
       });
@@ -123,6 +132,10 @@ async function askGpt(a, ctx) {
     if (r.timedOut) return text(`Tempo esgotado (${timeout}s).`, true);
     if (r.spawnError) return text(`Falha ao iniciar o Codex (${CODEX}): ${r.err}`, true);
     const events = parseEvents(r.out);
+    if (events.usage) {
+      const u = events.usage;
+      recordUsage({ engine: "gpt", model: model || "", input: Math.max(0, (u.input_tokens || 0) - (u.cached_input_tokens || 0)), cacheRead: u.cached_input_tokens, output: u.output_tokens });
+    }
     if (events.threadId) sessions.set(key, { id: events.threadId, at: Date.now(), turns: resumed && prev ? prev.turns + 1 : 1 });
     let last = "";
     try {
@@ -131,14 +144,16 @@ async function askGpt(a, ctx) {
     last = last || events.message;
     if (r.code === 0 && last) {
       const out = last;
+      commitContext(key);
       const esc = a.escalar !== false ? escalationRequest(out) : null;
-      if (esc === null) return text((resumed ? "[continuei a sessão anterior com o GPT; use nova_conversa: true para uma tarefa nova]\n\n" : "") + out);
+      if (esc === null) return text((resumed ? "[continuei a sessão anterior com o GPT; use nova_conversa: true para uma tarefa nova]\n\n" : "") + capReply(out));
       const from = effort || "medium";
       if (!nextEffort) return text(`[O GPT (esforço ${from}) pediu um modelo maior, mas este já é o esforço máximo. O que ele disse:]\n\n${esc}`);
       ctx.progress(`GPT pediu escalonamento: esforço ${from} -> ${nextEffort}`);
       const up = await askGpt({ ...a, effort: nextEffort, nova_conversa: true, prompt: escalatedPrompt(a.prompt, `o GPT com esforço ${from}`, esc) }, ctx);
       return prefixed(up, `[escalei o GPT de esforço ${from} para ${nextEffort}: ${esc.split(/\r?\n/)[0].slice(0, 200)}]\n\n`);
     }
+    if (LIMIT.test(r.err + r.out + last)) limitUntil = Date.now() + LIMIT_LOCK_MS;
     const hint = LIMIT.test(r.err + r.out + last)
       ? "\n\nLIMITE: o GPT atingiu o limite de uso da conta. Delegue esta parte para outra IA conectada."
       : /login|auth|sign in/i.test(r.err + r.out)

@@ -516,6 +516,16 @@
           "default": true,
           "description": "No modo unificado, divide o trabalho rápido e de construção entre as IAs conforme o saldo de cota de cada uma."
         },
+        "apotheosys.tools.lean": {
+          "type": "boolean",
+          "default": true,
+          "description": "No Gemini e no GPT, os servidores do Apotheosys mostram só as ferramentas mais usadas; as outras rodam por ide_outras, browser_outras e apotheosys_outras. Economiza o contexto que as definições de todas as ferramentas ocupariam em toda sessão. O Claude já carrega as ferramentas sob demanda."
+        },
+        "apotheosys.guard.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Guarda de economia do Claude: nega ler arquivos pelo terminal, ler arquivo grande inteiro, reler o mesmo trecho sem mudança, abrir as pastas internas das IAs (brain, transcripts) e git diff sem --stat, e pede para delegar quando um pedido passa de 12 leituras. A IA recebe o motivo e segue pelo caminho mais barato."
+        },
         "apotheosys.unified.claudeViaAntigravity": {
           "type": "boolean",
           "default": true,

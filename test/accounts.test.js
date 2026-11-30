@@ -66,7 +66,7 @@ test('o ambiente da conta chega ao processo do Claude, do Codex e dos membros do
   assert.match(src('engines/acp.js'), /env: opts\.env \|\| undefined/);
   assert.match(src('engines/unified.js'), /env: o\.env && o\.env\[id\]/);
   const ext = src('extension.js');
-  assert.match(ext, /env: \{ \.\.\.this\.accountEnv\('claude'\), CLAUDE_PATH/);
+  assert.match(ext, /env: \{ \.\.\.this\.accountEnv\('claude'\), .*CLAUDE_PATH/);
   assert.match(ext, /env: \{ \.\.\.this\.accountEnv\('gpt'\), CODEX_PATH/);
 });
 

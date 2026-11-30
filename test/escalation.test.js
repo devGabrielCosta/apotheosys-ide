@@ -18,9 +18,10 @@ function fakeClaude(dir) {
       "const args = process.argv.slice(2);",
       "const model = args[args.indexOf('--model') + 1];",
       "const tools = args[args.indexOf('--tools') + 1];",
+      "const resume = args.includes('--resume') ? args[args.indexOf('--resume') + 1] : null;",
       "let input = '';",
       "process.stdin.on('data', (d) => (input += d)).on('end', () => {",
-      "  require('fs').appendFileSync(process.env.FAKE_LOG, JSON.stringify({ model, tools, input }) + '\\n');",
+      "  require('fs').appendFileSync(process.env.FAKE_LOG, JSON.stringify({ model, tools, input, resume }) + '\\n');",
       "  const result = model === 'haiku'",
       "    ? 'ESCALAR: a causa envolve concorrencia entre dois modulos\\nachei src/fila.js e src/worker.js'",
       "    : model === 'opus' ? 'ESCALAR: nem eu' : 'RESUMO: corrigido no ' + model;",
@@ -77,8 +78,10 @@ test('ask_claude: haiku pede ESCALAR, a ponte sobe para sonnet com os achados; o
     const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     assert.deepEqual(calls.map((c) => c.model), ['haiku', 'sonnet']);
     // o sonnet recebe o que o haiku descobriu e o pedido original
-    assert.match(calls[1].input, /corrija o travamento da fila/);
+    // o sonnet retoma a MESMA sessão do haiku (já tem o que ele leu) e recebe só os achados
+    assert.equal(calls[1].resume, 'sess-haiku-0001');
     assert.match(calls[1].input, /achei src\/fila\.js e src\/worker\.js/);
+    assert.doesNotMatch(calls[1].input, /corrija o travamento da fila/);
     // os dois sabem que podem escalar e que podem criar subagentes
     assert.match(calls[0].input, /ESCALAR:/);
     assert.match(calls[0].tools, /\bTask\b/);

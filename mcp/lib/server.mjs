@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 
@@ -20,8 +20,72 @@ export const text = (t, isError) => ({ content: [{ type: "text", text: String(t)
 const CTX_MAX = 12000;
 const CTX_ENTRY = 2000;
 const ctxSeen = new Map();
+// o que foi montado para a chamada em curso; só vira "visto" quando a chamada dá certo
+const ctxPending = new Map();
 
-const ctxKey = (e) => `${e.role}\u0000${e.text}`;
+// chave por mensagem: papel + texto + qual ocorrência (dois "ok" seguidos são duas mensagens)
+function keyed(entries) {
+  const count = new Map();
+  return entries.map((e) => {
+    const base = `${e.role}\u0000${e.text}`;
+    const n = (count.get(base) || 0) + 1;
+    count.set(base, n);
+    return { e, key: `${base}\u0000${n}` };
+  });
+}
+
+// Junta a conversa? Se o orquestrador já mandou um pacote grande (provavelmente com o histórico
+// colado), não manda a conversa de novo: ia em dobro. com_contexto: true força.
+export const PACK_MAX = 6000;
+export function contextWanted(a) {
+  if (a.com_contexto === true) return true;
+  if (a.com_contexto === false) return false;
+  return String(a.prompt || "").length < PACK_MAX;
+}
+
+// marca como visto o que a última chamada mandou (chame só quando a IA respondeu)
+export function commitContext(convKey) {
+  const p = ctxPending.get(convKey);
+  if (!p) return;
+  ctxPending.delete(convKey);
+  ctxSeen.set(convKey, p);
+}
+
+// ---------- teto da resposta das pontes ----------
+// A resposta de um ask_* volta para o orquestrador e é relida em todo turno seguinte: uma volta de
+// 40 mil caracteres custa ~11 mil tokens por turno. Acima do teto fica o começo e o fim.
+export const REPLY_MAX = Math.max(2000, Number(process.env.APO_REPLY_MAX) || 8000);
+
+export function capReply(text, max = REPLY_MAX) {
+  const s = String(text || "");
+  if (s.length <= max) return s;
+  const head = Math.floor(max * 0.8);
+  const tail = max - head;
+  return `${s.slice(0, head)}\n\n[… resposta cortada: ${s.length} caracteres no total. Se precisar de um ponto específico, pergunte só sobre ele …]\n\n${s.slice(-tail)}`;
+}
+
+// ---------- gasto das pontes ----------
+// Cada ponte grava o uso da chamada em APO_USAGE_FILE (uma linha JSON); a extensão soma no turno e
+// no gasto da conversa, por IA. Sem isso o que os agentes gastam ficava invisível.
+export function recordUsage(rec) {
+  const file = process.env.APO_USAGE_FILE;
+  if (!file || !rec) return;
+  const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const line = {
+    at: Date.now(),
+    engine: String(rec.engine || ""),
+    model: rec.model ? String(rec.model) : "",
+    input: n(rec.input),
+    output: n(rec.output),
+    cacheRead: n(rec.cacheRead),
+    cacheWrite: n(rec.cacheWrite),
+    costUsd: n(rec.costUsd),
+  };
+  if (!line.input && !line.output && !line.cacheRead && !line.cacheWrite) return;
+  try {
+    appendFileSync(file, JSON.stringify(line) + "\n");
+  } catch {}
+}
 
 export const CONTEXT_PARAM = {
   com_contexto: {
@@ -44,19 +108,23 @@ export function conversationContext(convKey, { fresh, enabled } = {}) {
   const id = String((data && data.id) || "");
   const prev = ctxSeen.get(convKey);
   const seen = !fresh && prev && prev.id === id ? prev.keys : new Set();
-  const fresh_ = entries.filter((e) => !seen.has(ctxKey(e)));
-  ctxSeen.set(convKey, { id, keys: new Set([...seen, ...entries.map(ctxKey)]) });
+  const fresh_ = keyed(entries).filter((x) => !seen.has(x.key));
   if (!fresh_.length) return "";
   const lines = [];
+  const sent = new Set(seen);
   let size = 0;
-  for (let i = fresh_.length - 1; i >= 0 && size < CTX_MAX; i--) {
-    const e = fresh_[i];
+  // do mais novo para o mais antigo, sem passar do teto; só o que entrou conta como enviado
+  for (let i = fresh_.length - 1; i >= 0; i--) {
+    const { e, key } = fresh_[i];
     const t = e.text.trim();
     const who = e.current ? "Usuário (pedido atual)" : e.role === "user" ? "Usuário" : "Orquestrador";
     const line = `${who}: ${t.length > CTX_ENTRY ? t.slice(0, CTX_ENTRY) + "…" : t}`;
+    if (size + line.length > CTX_MAX && lines.length) break;
     size += line.length;
     lines.unshift(line);
+    sent.add(key);
   }
+  ctxPending.set(convKey, { id, keys: sent });
   const what = seen.size ? "o que mudou na conversa desde a sua última consulta" : "a conversa recente do usuário com o orquestrador";
   return `[Contexto (${what}). Serve para entender o pedido; não responda a isto diretamente:]\n${lines.join("\n")}\n[Fim do contexto]\n\n`;
 }
@@ -344,7 +412,7 @@ const statusTool = (deadlineS) => ({
 
 const secs = (ms) => `${Math.round(ms / 1000)}s`;
 
-export function serve({ name, version, tools, call, maxConcurrent, deadlineMs = callDeadlineMs() }) {
+export function serve({ name, version, tools, call, maxConcurrent, core, deadlineMs = callDeadlineMs() }) {
   const send = (msg) => {
     try {
       process.stdout.write(JSON.stringify(msg) + "\n");
@@ -390,13 +458,46 @@ export function serve({ name, version, tools, call, maxConcurrent, deadlineMs = 
     }, 300).unref();
   };
 
-  const baseTools = () => (typeof tools === "function" ? tools() : tools);
+  const allTools = () => (typeof tools === "function" ? tools() : tools);
+  // Conjunto enxuto (APO_TOOLSET=core): só as ferramentas mais usadas aparecem, mais uma "outras"
+  // que roda qualquer uma das demais pelo nome. Nada fica inacessível, mas o peso fixo de cada
+  // sessão (as definições de todas as ferramentas) cai bastante. Usado no Gemini e no GPT; o Claude
+  // já carrega as ferramentas sob demanda.
+  const lean = !!(core && core.names && core.dispatcher && process.env.APO_TOOLSET === "core");
+  const others = () => allTools().filter((t) => !core.names.includes(t.name));
+  const dispatcherTool = () => {
+    const list = others();
+    const brief = (t) => `${t.name}: ${String(t.description || "").split(/(?<=[.!?])\s/)[0].slice(0, 90)}`;
+    return {
+      name: core.dispatcher,
+      description:
+        "Roda uma das outras ferramentas deste servidor pelo nome (ficam fora da lista para economizar contexto). " +
+        `Passe "ferramenta" e os "argumentos" dela. Disponíveis: ${list.map(brief).join(" | ")}`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          ferramenta: { type: "string", enum: list.map((t) => t.name), description: "Nome da ferramenta." },
+          argumentos: { type: "object", description: "Argumentos da ferramenta, como ela pede." },
+        },
+        required: ["ferramenta"],
+      },
+    };
+  };
+  const baseTools = () => (lean ? [...allTools().filter((t) => core.names.includes(t.name)), ...(others().length ? [dispatcherTool()] : [])] : allTools());
   const hasBackground = () => deadlineMs > 0 && baseTools().some((t) => t.background);
   const listTools = () =>
     [...baseTools(), ...(hasBackground() ? [statusTool(Math.round(deadlineMs / 1000))] : [])].map(({ background, ...t }) => ({
       ...t,
       inputSchema: sanitizeSchema(t.inputSchema || { type: "object", properties: {} }),
     }));
+  // "outras" no modo enxuto: vira a chamada da ferramenta de verdade (com as mesmas checagens)
+  const resolveCall = (toolName, args) => {
+    if (!lean || toolName !== core.dispatcher) return { toolName, args };
+    const inner = String((args && args.ferramenta) || "");
+    if (!others().some((t) => t.name === inner)) return { toolName: null, error: `Ferramenta desconhecida em ${core.dispatcher}: ${inner || "(vazia)"}` };
+    const a = args && args.argumentos && typeof args.argumentos === "object" ? args.argumentos : {};
+    return { toolName: inner, args: a };
+  };
 
   // contexto de uma execução: rastreia os processos filhos para poder cancelar
   function makeCtx(progressToken) {
@@ -494,10 +595,14 @@ export function serve({ name, version, tools, call, maxConcurrent, deadlineMs = 
   }
 
   async function handleCall(id, params) {
-    const toolName = params && params.name;
-    const args = (params && params.arguments && typeof params.arguments === "object" && params.arguments) || {};
+    const rawName = params && params.name;
+    const rawArgs = (params && params.arguments && typeof params.arguments === "object" && params.arguments) || {};
     const progressToken = params && params._meta && params._meta.progressToken;
-    const tool = baseTools().find((t) => t.name === toolName);
+    const resolved = resolveCall(rawName, rawArgs);
+    if (!resolved.toolName && resolved.error) return send({ jsonrpc: "2.0", id, result: text(resolved.error, true) });
+    const toolName = resolved.toolName;
+    const args = resolved.args;
+    const tool = allTools().find((t) => t.name === toolName);
     const isStatus = toolName === STATUS_TOOL && hasBackground();
     if (!tool && !isStatus) return send({ jsonrpc: "2.0", id, error: { code: -32602, message: `Ferramenta desconhecida: ${toolName}` } });
     let answered = false;

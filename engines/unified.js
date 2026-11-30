@@ -235,7 +235,7 @@ class UnifiedEngine {
     const o = this.opts;
     let m = o.members && o.members[id];
     if (!m && o.createMember) m = o.createMember(id, { resume: this.resumeMap[id] || null });
-    if (!m) m = createEngine(id, { exe: o.exe && o.exe[id], env: o.env && o.env[id], log: o.log, resume: this.resumeMap[id] || null, onModels: o.onModels && ((list) => o.onModels(id, list)) });
+    if (!m) m = createEngine(id, { exe: o.exe && o.exe[id], env: o.env && o.env[id], guardSettings: id === 'claude' ? o.guardSettings : null, log: o.log, resume: this.resumeMap[id] || null, onModels: o.onModels && ((list) => o.onModels(id, list)) });
     this.members[id] = m;
     return m;
   }

@@ -782,3 +782,40 @@ test('limite numa conta: passa para a próxima da fila desta janela, sem trocar 
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('compactação: o começo da conversa e todos os pedidos entram no resumo, mesmo numa conversa longa', () => {
+  const { compactPrompt } = _test;
+  const t = [{ role: 'assistant', text: 'Resumo anterior: decidimos usar o bucket fotos-prod e Postgres.' }];
+  for (let i = 0; i < 40; i++) {
+    t.push({ role: 'user', text: `pedido ${i}` });
+    t.push({ role: 'assistant', text: 'resposta longa '.repeat(200) + i });
+  }
+  const p = compactPrompt(t, 'a migração do banco');
+  assert.match(p, /decidimos usar o bucket fotos-prod/);
+  assert.match(p, /- pedido 0\n/);
+  assert.match(p, /- pedido 39/);
+  assert.match(p, /preservar com prioridade: a migração do banco/);
+  assert.ok(p.length < 30000);
+});
+
+test('/context mostra o que ocupa o contexto: janela, prompt, histórico, regras, memórias, ferramentas e guarda', () => {
+  const p = Object.create(ApotheosysProvider.prototype);
+  Object.assign(p, {
+    orchestrator: 'gemini:gemini-4-neon',
+    lastUsageCtx: { used: 120000, size: 1000000 },
+    lastSystemPromptLen: 16000,
+    transcript: [{ role: 'user', text: 'a'.repeat(4000) }, { role: 'assistant', text: 'b'.repeat(4000) }],
+    handoff: null,
+    sentMemoryIds: new Set(['m1', 'm2']),
+    rulesNote: () => 'r'.repeat(800),
+    orchestratorName: () => 'Gemini 4 Neon',
+  });
+  const r = p.contextReport();
+  assert.match(r, /Contexto agora: 12% \(120,0 mil de 1000,0 mil tokens no último pedido\)/);
+  assert.match(r, /Prompt do orquestrador: ~4,0 mil tokens/);
+  assert.match(r, /Histórico: 2 mensagens, ~2,0 mil tokens/);
+  assert.match(r, /Regras ativas: ~200 tokens/);
+  assert.match(r, /Memórias já enviadas nesta conversa: 2/);
+  assert.match(r, /modo enxuto/);
+  assert.match(r, /Guarda de leitura do Claude: ligado/);
+});

@@ -1,4 +1,4 @@
-import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, text, conversationContext, CONTEXT_PARAM, ESCALATE_TAIL, ESCALATE_PARAM, escalationRequest, nextRung, escalatedPrompt, prefixed } from "./lib/server.mjs";
+import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, text, conversationContext, CONTEXT_PARAM, ESCALATE_TAIL, ESCALATE_PARAM, escalationRequest, nextRung, escalatedPrompt, prefixed, commitContext, capReply, recordUsage, contextWanted } from "./lib/server.mjs";
 
 // degraus do escalonamento: o agente que responder ESCALAR sobe um
 const CLAUDE_LADDER = ["haiku", "sonnet", "opus"];
@@ -6,6 +6,10 @@ const CLAUDE_LADDER = ["haiku", "sonnet", "opus"];
 const CLAUDE = process.env.CLAUDE_PATH || "claude";
 const DEFAULT_TIMEOUT_S = clampTimeout(process.env.CLAUDE_TIMEOUT_S, 900);
 const MODELS = /^(opus|sonnet|haiku|fable|claude-[\w.-]+)$/i;
+// depois de bater o limite, não tenta de novo até a hora de voltar (evita turnos perdidos)
+const LIMIT_LOCK_MS = 30 * 60 * 1000;
+let limitUntil = 0;
+
 const LIMIT = /usage limit|rate.?limit|limit (reached|exceeded)|reached your|hit your (usage |rate )?limit|quota (exceeded|exhausted|reached)|exceeded (your |the )?(current )?quota|(usage|credits?) exhausted|resource_exhausted|(status|http|error|code)\W{0,3}429|429 too many|too many requests|out of (credits|usage)/i;
 
 // Sessão reaproveitada: chamadas seguidas (mesmo cwd, modo, modelo e agente) continuam a mesma
@@ -69,7 +73,12 @@ const TOOLS = [
 async function askClaude(a, ctx) {
   if (!a.prompt || typeof a.prompt !== "string") return text("Falta o 'prompt'.", true);
   const cwd = resolveCwd(a.cwd);
-  const model = safeOption(a.model, "model") || "sonnet";
+  if (Date.now() < limitUntil) {
+    const mins = Math.ceil((limitUntil - Date.now()) / 60000);
+    return text(`LIMITE: o Claude atingiu o limite de uso da conta há pouco (tento de novo em ~${mins} min). Delegue esta parte para outra IA conectada.`, true);
+  }
+  // sem modelo pedido: leitura e análise (mode plan) vão no degrau leve; o ESCALAR sobe se não der
+  const model = safeOption(a.model, "model") || (a.mode === "edit" ? "sonnet" : "haiku");
   if (!MODELS.test(model)) return text(`Modelo desconhecido: ${model}. Use opus, sonnet ou haiku.`, true);
   const agent = safeOption(a.agent, "agent");
   const timeout = clampTimeout(a.timeout_seconds, DEFAULT_TIMEOUT_S);
@@ -83,12 +92,15 @@ async function askClaude(a, ctx) {
     tools = access === "full" || access === "auto" ? "Read,Edit,Write,Glob,Grep,Bash,PowerShell,Task" : "Read,Edit,Write,Glob,Grep,Task";
   }
   const key = [cwd, permission, tools, model, agent || ""].join("|");
-  const prev = reusable(key, a.nova_conversa === true);
+  // escalonamento: o modelo maior continua a MESMA sessão (já tem o que o anterior leu)
+  const prev = a._resumeId ? { id: a._resumeId, turns: 1 } : reusable(key, a.nova_conversa === true);
   const argsFor = (resume) => {
     const args = ["-p", "--output-format", "json", "--model", model, "--permission-mode", permission, "--strict-mcp-config", "--disable-slash-commands", "--tools", tools];
     if (resume) args.push("--resume", resume);
     validAddDirs().forEach((d) => args.push("--add-dir", d));
     if (agent) args.push("--agent", agent);
+    // guarda de economia (o mesmo do orquestrador) também nos agentes
+    if (process.env.APO_GUARD_SETTINGS) args.push("--settings", process.env.APO_GUARD_SETTINGS);
     return args;
   };
   const canEscalate = a.escalar !== false && !!nextRung(CLAUDE_LADDER, model.toLowerCase());
@@ -102,7 +114,7 @@ async function askClaude(a, ctx) {
   const run = (resume) =>
     runChild(CLAUDE, argsFor(resume), {
       cwd,
-      input: conversationContext(key, { fresh: !resume, enabled: a.com_contexto !== false }) + a.prompt + note + tail,
+      input: (a._resumeId ? "" : conversationContext(key, { fresh: !resume, enabled: contextWanted(a) })) + a.prompt + note + tail,
       timeoutMs: timeout * 1000,
       ctx,
     });
@@ -118,6 +130,10 @@ async function askClaude(a, ctx) {
   if (r.timedOut) return text(`Tempo esgotado (${timeout}s).\n${r.out}`.trim(), true);
   if (r.spawnError) return text(`Falha ao iniciar o Claude (${CLAUDE}): ${r.err}`, true);
   const json = parseResult(r.out);
+  if (json && json.usage) {
+    const u = json.usage;
+    recordUsage({ engine: "claude", model: Object.keys(json.modelUsage || {})[0] || model, input: u.input_tokens, output: u.output_tokens, cacheRead: u.cache_read_input_tokens, cacheWrite: u.cache_creation_input_tokens, costUsd: json.total_cost_usd });
+  }
   if (json && json.session_id && /^[\w-]{8,80}$/.test(String(json.session_id))) {
     sessions.set(key, { id: String(json.session_id), at: Date.now(), turns: resumed && prev ? prev.turns + 1 : 1 });
   }
@@ -125,17 +141,29 @@ async function askClaude(a, ctx) {
   const out = (json ? String(json.result || "") : r.out).trim();
   const failed = json ? json.is_error === true : false;
   if (r.code === 0 && out && !failed) {
+    commitContext(key);
     const esc = a.escalar !== false ? escalationRequest(out) : null;
     if (esc !== null) {
       const next = nextRung(CLAUDE_LADDER, model.toLowerCase());
       if (!next) return text(`[O agente (${model}) pediu um modelo maior, mas este já é o maior. O que ele disse:]\n\n${esc}`);
       ctx.progress(`Claude ${model} pediu escalonamento: subindo para ${next}`);
-      const up = await askClaude({ ...a, model: next, nova_conversa: true, prompt: escalatedPrompt(a.prompt, `o modelo ${model}`, esc) }, ctx);
+      // retoma a mesma sessão no modelo maior: manda só os achados, não o pacote e o contexto de novo
+      const sid = json && json.session_id && /^[\w-]{8,80}$/.test(String(json.session_id)) ? String(json.session_id) : null;
+      const upArgs = sid
+        ? {
+            ...a,
+            model: next,
+            _resumeId: sid,
+            prompt: `[Você assumiu esta tarefa no lugar do modelo ${model}, que pediu um modelo maior. O que ele já descobriu (confira antes de confiar; continue de onde ele parou, sem refazer):]\n${String(esc).slice(0, 6000)}\n\nTermine a tarefa original.`,
+          }
+        : { ...a, model: next, nova_conversa: true, prompt: escalatedPrompt(a.prompt, `o modelo ${model}`, esc) };
+      const up = await askClaude(upArgs, ctx);
       return prefixed(up, `[escalei de ${model} para ${next}: ${esc.split(/\r?\n/)[0].slice(0, 200)}]\n\n`);
     }
     const cont = resumed ? "[continuei a sessão anterior com o Claude; use nova_conversa: true para uma tarefa nova]\n\n" : "";
-    return text(cont + out);
+    return text(cont + capReply(out));
   }
+  if (LIMIT.test(r.err + out)) limitUntil = Date.now() + LIMIT_LOCK_MS;
   const hint = LIMIT.test(r.err + out) ? "\n\nLIMITE: o Claude atingiu o limite de uso da conta. Delegue esta parte para outra IA conectada." : "";
   return text(`Claude saiu com código ${r.code}.\n${out}\n${r.err.trim().slice(-2000)}${hint}`.trim(), true);
 }

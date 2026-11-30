@@ -106,7 +106,7 @@ function toolList() {
       out.push({
         name: "memory_save",
         description:
-          "Guarda algo durável na memória: preferência do usuário, decisão de arquitetura, armadilha que já custou tempo, comando útil, fato do projeto. NÃO guarde coisas temporárias da tarefa. scope 'global' vale para todos os projetos; 'project' só para este.",
+          "Guarda algo durável na memória: preferência do usuário, decisão de arquitetura, armadilha que já custou tempo, comando útil, fato do projeto. NÃO guarde coisas temporárias da tarefa. Curta: até 300 caracteres no texto e 150 no contexto. scope 'global' vale para todos os projetos; 'project' só para este.",
         inputSchema: {
           type: "object",
           properties: {
@@ -323,7 +323,9 @@ async function runTool(a, ctx) {
   const marker = r.out.lastIndexOf("@@APO_RESULT@@\n");
   if (r.code === 0 && marker >= 0) {
     const logs = r.out.slice(0, marker).trim();
-    const result = r.out.slice(marker + 15);
+    // o resultado volta para a IA e é relido em todo turno: no máximo 20 mil caracteres
+    const raw = r.out.slice(marker + 15);
+    const result = raw.length > 20000 ? `${raw.slice(0, 16000)}\n...[resultado cortado: ${raw.length} caracteres no total]...\n${raw.slice(-4000)}` : raw;
     return text(logs ? `${result}\n\n[saída do script]\n${logs.slice(-4000)}` : result);
   }
   return text(`A ferramenta falhou (código ${r.code}).\n${r.err.trim().slice(-3000)}\n${r.out.trim().slice(-1000)}`.trim(), true);
@@ -348,6 +350,11 @@ async function call(name, a, ctx) {
     }
     case "memory_save": {
       if (!ON.autoSave()) return text("O usuário desligou o salvamento automático de memória.", true);
+      // memória é relida em conversas futuras: curta e objetiva, ou a IA reescreve
+      const memText = String(a.text || "").trim();
+      const memCtx = String(a.context || "").trim();
+      if (memText.length > 300 || memCtx.length > 150)
+        return text(`Memória longa demais (${memText.length} caracteres no texto, ${memCtx.length} no contexto). Reescreva com até 300 no texto e 150 no contexto: só o fato e quando ele vale, sem histórico.`, true);
       const m = memory.save(cwd, { text: a.text, tags: a.tags, context: a.context, scope: scopeOf(a.scope), source: "ia", type: a.type, confidence: a.confidence });
       return text(m.merged ? "Já existia uma memória parecida; atualizei ela." : "Memória guardada.");
     }
@@ -462,4 +469,7 @@ async function call(name, a, ctx) {
   throw new Error(`Ferramenta desconhecida: ${name}`);
 }
 
-serve({ name: "apotheosys", tools: toolList, maxConcurrent: 4, call });
+// conjunto enxuto (APO_TOOLSET=core, no Gemini e no GPT): as mais usadas + "apotheosys_outras" para o resto
+const CORE = ["memory_search", "memory_save", "skill_load", "rule_add", "tool_run", "worktree_create", "worktree_diff", "project_chat_notify"];
+
+serve({ name: "apotheosys", tools: toolList, maxConcurrent: 4, call, core: { names: CORE, dispatcher: "apotheosys_outras" } });
