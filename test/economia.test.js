@@ -175,3 +175,26 @@ test('ferramentas enxutas (Gemini e GPT): só as mais usadas + "outras", que rod
     lean.close();
   }
 });
+
+test('agy sem janela piscando: todo agy aberto pelo Apotheosys vai sem a atualização automática dele', () => {
+  const proc = require('../lib/proc');
+  const cp = require('child_process');
+  const orig = cp.spawn;
+  const seen = [];
+  cp.spawn = (cmd, args, opts) => {
+    seen.push({ cmd, env: opts.env });
+    return { on() {}, stdout: { on() {} }, stderr: { on() {} }, stdin: { end() {} } };
+  };
+  try {
+    proc.spawnSafe(path.join('C:', 'agy', 'bin', 'agy.exe'), ['acp']);
+    proc.spawnSafe(path.join('C:', 'agy', 'bin', 'agy.exe'), ['--bg-updater'], { env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'false' } });
+    proc.spawnSafe(process.execPath, ['-v']);
+  } finally {
+    cp.spawn = orig;
+  }
+  assert.equal(seen[0].env.AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
+  // o atualizador que o próprio Apotheosys roda (escondido, 1x por dia) mantém o que pediu
+  assert.equal(seen[1].env.AGY_CLI_DISABLE_AUTO_UPDATE, 'false');
+  // outros programas não ganham a variável
+  assert.equal(seen[2].env.AGY_CLI_DISABLE_AUTO_UPDATE, process.env.AGY_CLI_DISABLE_AUTO_UPDATE);
+});

@@ -1,6 +1,9 @@
 # Changelog
 
-## Próxima versão
+## 2.10.0
+
+**Sem janela piscando**
+- Ao abrir o Gemini (agy), uma janela de terminal piscava na tela: era o atualizador automático do agy, que abre um console separado. Agora o Apotheosys roda o agy sem essa checagem e faz a atualização dele escondida, uma vez por dia.
 
 **As regras de economia agora valem no código, não só no prompt**
 - **Guarda de leitura do Claude** (orquestrador e agentes): nega ler ou buscar arquivos pelo terminal (cat, Get-Content, grep, rg…), ler arquivo de mais de 800 linhas inteiro, reler o mesmo trecho sem mudança, abrir as pastas internas das IAs (brain, transcripts) e git diff sem --stat. A IA recebe o motivo e o caminho mais barato e segue por ele. Quando um pedido passa de 12 leituras no orquestrador, ela é lembrada de delegar. Desliga em `apotheosys.guard.enabled`.

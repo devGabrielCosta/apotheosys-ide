@@ -2253,7 +2253,29 @@ class ApotheosysProvider {
     });
   }
 
+  // O agy roda sem a atualização automática dele (ela abria uma janela de terminal piscando, ver
+  // lib/proc.js). Para ele continuar atualizado, o Apotheosys roda o atualizador escondido, uma vez
+  // por dia, em segundo plano.
+  maybeUpdateAgy() {
+    const root = this.parent || this;
+    if (root._agyUpdating || !this.connected('gemini')) return;
+    const st = root.context && root.context.globalState;
+    const last = (st && st.get('apotheosys.agyUpdatedAt')) || 0;
+    if (Date.now() - last < 24 * 3600 * 1000) return;
+    root._agyUpdating = true;
+    const exe = PROVIDERS.gemini.exe(config());
+    proc
+      .run(exe, ['--bg-updater', '--app_data_dir=antigravity-cli', '--gemini_dir=.gemini'], { timeoutMs: 5 * 60 * 1000, env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'false' } })
+      .then((r) => {
+        this.output.appendLine(`[agy] atualização em segundo plano: ${r.code === 0 ? 'ok' : `código ${r.code}`}`);
+        if (st) st.update('apotheosys.agyUpdatedAt', Date.now());
+      })
+      .catch((e) => this.output.appendLine(`[agy] atualização em segundo plano falhou: ${e.message}`))
+      .finally(() => (root._agyUpdating = false));
+  }
+
   async onProvidersChanged() {
+    this.maybeUpdateAgy();
     if (this.chatWebviews().length || (this.hub && this.hub.view)) this.refreshUsage();
     this.postMentions();
     const kind = this.orchestrator.split(':')[0];
