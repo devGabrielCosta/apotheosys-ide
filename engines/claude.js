@@ -215,6 +215,12 @@ class ClaudeEngine {
     const err = new Error(`O Claude encerrou (${why})`);
     if (this.turn) this.turn.reject(err);
     this.turn = null;
+    if (this.autoTurn) {
+      const a = this.autoTurn;
+      this.autoTurn = null;
+      this.emit({ sessionUpdate: 'autonomous_turn', phase: 'end', error: `o Claude encerrou (${why})` });
+      a.waiters.forEach((w) => w());
+    }
     this.pending.forEach((p) => {
       if (p.timer) clearTimeout(p.timer);
       p.reject(err);
@@ -273,6 +279,14 @@ class ClaudeEngine {
   }
 
   handle(m) {
+    // Resposta que o Claude Code começa sozinho, sem pedido nosso: acontece quando um agente em
+    // segundo plano termina (ele recebe o aviso e continua o trabalho). Vira uma resposta de verdade
+    // para a IDE (com começo e fim), em vez de texto solto.
+    if (!this.turn && !this.autoTurn && !m.parent_tool_use_id && (m.type === 'stream_event' || m.type === 'assistant')) {
+      this.autoTurn = { start: Date.now(), waiters: [] };
+      this.turnStart = this.autoTurn.start;
+      this.emit({ sessionUpdate: 'autonomous_turn', phase: 'start' });
+    }
     switch (m.type) {
       case 'system':
         if (m.subtype === 'init') {
@@ -448,7 +462,14 @@ class ClaudeEngine {
     this.emit({ sessionUpdate: 'usage_update', used: this.lastUsed || 0, size: this.ctxSize });
     const t = this.turn;
     this.turn = null;
-    if (!t) return;
+    if (!t) {
+      const a = this.autoTurn;
+      if (!a) return;
+      this.autoTurn = null;
+      this.emit({ sessionUpdate: 'autonomous_turn', phase: 'end', usage, error: m.is_error ? String(m.result || m.subtype || 'erro') : '' });
+      a.waiters.forEach((w) => w());
+      return;
+    }
     if (this.cancelled) return t.resolve({ stopReason: 'cancelled', usage });
     if (m.is_error || (m.subtype && m.subtype !== 'success')) {
       const why = m.result || (m.errors && m.errors.join('; ')) || m.subtype;
@@ -509,9 +530,17 @@ class ClaudeEngine {
     });
   }
 
-  prompt(blocks) {
-    if (this.exited) return Promise.reject(new Error('O Claude não está rodando'));
-    if (this.turn) return Promise.reject(new Error('Já tem uma resposta em andamento'));
+  async prompt(blocks) {
+    if (this.exited) throw new Error('O Claude não está rodando');
+    if (this.turn) throw new Error('Já tem uma resposta em andamento');
+    // o Claude está numa resposta que começou sozinho: o pedido espera ela acabar, senão o fim
+    // dela encerraria o nosso pedido antes da hora
+    if (this.autoTurn) await new Promise((r) => this.autoTurn.waiters.push(r));
+    if (this.exited) throw new Error('O Claude não está rodando');
+    return this.sendPrompt(blocks);
+  }
+
+  sendPrompt(blocks) {
     const content = toClaudeContent(blocks);
     if (this.autonomy && this.autonomy !== this.lastSentAutonomy) {
       content.unshift({ type: 'text', text: `[autonomia: ${this.autonomy}]` });
@@ -526,6 +555,11 @@ class ClaudeEngine {
   }
 
   cancel() {
+    // Parar também vale para a resposta que o Claude começou sozinho
+    if (!this.turn && this.autoTurn) {
+      this.control('interrupt').catch(() => {});
+      return;
+    }
     if (!this.turn) return;
     this.cancelled = true;
     // se o CLI não responder ao interrupt, o turno nunca terminaria: derruba o processo

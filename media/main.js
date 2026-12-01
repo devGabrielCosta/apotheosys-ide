@@ -225,10 +225,34 @@
   // tempo, a distância até o fim parece grande e "parecia que o usuário subiu". Só solta o fim
   // quando a posição de fato SOBE (roda do mouse, arrastar, teclado); conteúdo crescendo embaixo não conta.
   let lastTop = 0;
+  // Só para de acompanhar o fim quando o USUÁRIO rola para cima (roda, toque, teclado ou barra de
+  // rolagem). Antes bastava a posição diminuir: quando o desenho do fluxo de agentes se redesenha,
+  // a página encolhe e cresce de volta num instante, o navegador puxa a rolagem para cima e o chat
+  // achava que tinha sido o usuário, parando de descer sozinho.
+  let userScrollAt = 0;
+  const userScrolled = () => (userScrollAt = Date.now());
+  msgs.addEventListener('wheel', (e) => e.deltaY < 0 && userScrolled(), { passive: true });
+  msgs.addEventListener('touchmove', userScrolled, { passive: true });
+  msgs.addEventListener('keydown', (e) => /^(PageUp|ArrowUp|Home)$/.test(e.key) && userScrolled());
+  // arrastando a barra de rolagem: vale enquanto o botão estiver apertado
+  let dragging = false;
+  msgs.addEventListener('pointerdown', (e) => {
+    if (e.target !== msgs) return;
+    dragging = true;
+    userScrolled();
+  });
+  window.addEventListener('pointerup', () => (dragging = false));
   msgs.addEventListener('scroll', () => {
     const dist = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight;
+    const byUser = dragging || Date.now() - userScrollAt < 1000;
     if (dist < 60) stick = true;
-    else if (msgs.scrollTop < lastTop - 4) stick = false;
+    else if (byUser && msgs.scrollTop < lastTop - 4) stick = false;
+    else if (stick && !byUser) {
+      // mudança de tamanho que não foi o usuário: volta para o fim
+      lastTop = msgs.scrollTop;
+      follow();
+      return;
+    }
     lastTop = msgs.scrollTop;
     syncJump();
   });

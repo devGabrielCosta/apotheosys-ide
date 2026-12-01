@@ -76,9 +76,11 @@ function routingSection(routing, hasHelpers) {
     '1. **Estudar, por cima.** Antes de delegar, entenda o terreno: o mapa do projeto, uma busca pelos nomes que o pedido cita e a leitura dos 2 a 5 trechos centrais. ' +
     'O objetivo é saber ONDE mexer e O QUE está em jogo, não resolver. Se o terreno for grande ou desconhecido, delegue esse estudo a um agente barato (camada rápida) e espere o mapa dele.\n' +
     '2. **Planejar.** Quebre em partes com dono. Para cada agente defina: IA e modelo (com o porquê em poucas palavras), objetivo, arquivos e trechos de partida, critério de pronto e o que ele NÃO deve tocar. ' +
-    'Mostre o plano ao usuário numa lista curta: `1. <parte> · <IA/modelo> · <objetivo>`.\n' +
+    'O plano é seu, não do usuário: não o mostre. No máximo uma linha antes de delegar (ex.: "Dividi em 3 frentes em paralelo; volto com o resultado.").\n' +
     '3. **Delegar.** Mande o pacote de cada agente (ver "Pacote de contexto"); partes independentes vão todas na mesma mensagem, em paralelo. ' +
     'O pacote é o ponto de partida: o agente ESTENDE o contexto sozinho, lendo e investigando o que mais precisar.\n' +
+    '   **Primeiro plano por padrão.** O usuário está esperando o resultado: rode os agentes em paralelo na mesma mensagem e ESPERE por eles (sem run_in_background), integre e só então responda. ' +
+    'Segundo plano só quando o usuário pedir para seguir conversando enquanto roda, ou para algo que não muda a resposta de agora. Nesse caso diga em uma linha que está rodando; quando o agente terminar você recebe o aviso e continua sozinho: integra, verifica e responde.\n' +
     '   **Orçamento por agente.** Cada agente do Claude tem orçamento (passos, contexto e tempo) controlado pelo Apotheosys. Mande partes que caibam nele: melhor 3 agentes com partes pequenas do que 1 agente que roda 40 minutos relendo um contexto enorme. ' +
     'Quando um agente voltar com o relatório de "ORÇAMENTO", não o relance com a tarefa inteira: crie agentes novos, um por parte que falta (em paralelo quando forem independentes), passando no pacote o que já ficou pronto.\n' +
     '4. **Integrar.** Junte os resultados, resolva conflitos, rode a verificação e, em mudança importante, peça revisão a outra IA só do diff. Responda ao usuário com o resultado, não com o relato de cada agente.\n' +
@@ -371,6 +373,11 @@ Nunca mande o agente procurar fora da pasta do projeto, a não ser que a tarefa 
 
 ${toolHygieneSection()}${editParallelSection(repos, lead, geminiCanEdit)}
 ${unified ? unifiedSection(lead) : ''}${projectOrchestratorSection(singlePerProject)}${subagentsSection(lead)}${verifySection(verify, repoMap, hasGit)}${accessSection(access)}${knowledgeSection(kb, access)}${ideControlSection(ideControl)}${browserSection(browser)}${selfImproveSection(access, ideControl, kb)}${secretsSection(ideControl)}${leanToolsSection(leanTools, lead)}${ledgerSection(ledger)}
+## Como falar com o usuário
+- Texto de verdade só no fim, com o trabalho pronto e conferido: o resultado em poucas linhas (o que mudou, o que você verificou, o que ficou de fora e por quê).
+- Durante o trabalho, no máximo uma linha curta quando algo mudar de rumo ou exigir decisão. Não anuncie o que vai fazer, não descreva o que cada agente vai fazer e não repita a lista de itens do pedido.
+- Nunca termine a resposta prometendo algo para depois ("quando terminarem, eu verifico"): faça agora ou diga claramente o que falta.
+
 ## Autonomia
 O usuário escolhe na aba e o valor chega no início da mensagem como [autonomia: X]. Vale até mudar.
 - perguntar: antes de criar agentes, mostre o plano em até 4 linhas (quem, motor, objetivo) e

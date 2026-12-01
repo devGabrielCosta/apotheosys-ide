@@ -10,7 +10,7 @@ const vm = require('vm');
 function harness() {
   const made = [];
   function fakeEl(tag) {
-    const store = { children: [], dataset: {}, style: {}, attrs: {}, tag };
+    const store = { children: [], dataset: {}, style: {}, attrs: {}, tag, listeners: {} };
     const cls = new Set();
     const target = function () {};
     const p = new Proxy(target, {
@@ -25,6 +25,8 @@ function harness() {
         if (k === 'querySelector' || k === 'closest') return () => fakeEl();
         if (k === 'querySelectorAll' || k === 'getElementsByClassName') return () => [];
         if (k === 'contains') return () => true;
+        if (k === 'addEventListener') return (type, fn) => (store.listeners[type] = store.listeners[type] || []).push(fn);
+        if (k === 'dispatch') return (type, ev) => (store.listeners[type] || []).forEach((fn) => fn({ target: p, ...(ev || {}) }));
         if (k === 'getBoundingClientRect') return () => ({ left: 0, top: 0, width: 100, height: 40, right: 100, bottom: 40 });
         if (k === 'classList')
           return { add: (...c) => c.forEach((x) => cls.add(x)), remove: (...c) => c.forEach((x) => cls.delete(x)), toggle: (c, on) => ((on === undefined ? !cls.has(c) : on) ? cls.add(c) : cls.delete(c)), contains: (c) => cls.has(c) };
@@ -48,6 +50,7 @@ function harness() {
     return p;
   }
   const listeners = {};
+  const byId = {};
   const posted = [];
   const ctx = {
     console,
@@ -73,7 +76,7 @@ function harness() {
     createElementNS: (ns, tag) => fakeEl(tag),
     createTextNode: () => fakeEl(),
     createDocumentFragment: () => fakeEl(),
-    getElementById: () => fakeEl(),
+    getElementById: (id) => byId[id] || (byId[id] = fakeEl()),
     querySelector: () => fakeEl(),
     querySelectorAll: () => [],
     addEventListener() {},
@@ -87,7 +90,7 @@ function harness() {
   for (const f of ['shared/utils.js', 'chat/markdown.js', 'chat/flow-graph.js', 'main.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'media', f), 'utf8'), ctx, { filename: f });
   const send = (data) => (listeners.message || []).forEach((fn) => fn({ data }));
   const texts = () => made.map((e) => String(e.__store.textContent || '') + String(e.__store.innerHTML || ''));
-  return { send, texts, made };
+  return { send, texts, made, byId, ctx };
 }
 
 const user = { type: 'user', text: 'refatora o loader de fases' };
@@ -117,4 +120,51 @@ test('chat: parar no meio fecha as ferramentas que estavam rodando', () => {
   const all = h.texts();
   assert.ok(all.includes('interrompido'));
   assert.ok(!all.some((t) => /Este pedido não terminou/.test(t)));
+});
+
+test('rolagem: o desenho encolher e crescer de volta não faz o chat parar de acompanhar; o usuário rolar para cima faz', () => {
+  const h = harness();
+  const msgs = h.byId.messages;
+  const at = (top, height) => {
+    msgs.scrollTop = top;
+    msgs.scrollHeight = height;
+    msgs.clientHeight = 500;
+  };
+  // no fim da conversa, acompanhando
+  at(1500, 2000);
+  msgs.dispatch('scroll');
+  // o fluxo de agentes se redesenha: a página encolhe (o navegador puxa a rolagem para 1200) e cresce
+  // de volta para 2400 antes do evento de rolagem chegar
+  at(1200, 2400);
+  msgs.dispatch('scroll');
+  // chega mais texto da resposta: o chat tem que descer sozinho
+  h.send({ type: 'update', update: { sessionUpdate: 'tool_call', toolCallId: 'r1', kind: 'read', title: 'ler', status: 'in_progress' } });
+  assert.equal(msgs.scrollTop, 2400, 'o chat parou de acompanhar sem o usuário ter rolado');
+  // agora o usuário rola para cima com a roda do mouse: o chat para de puxar para o fim
+  msgs.dispatch('wheel', { deltaY: -120 });
+  at(1700, 2400);
+  msgs.dispatch('scroll');
+  h.send({ type: 'update', update: { sessionUpdate: 'tool_call', toolCallId: 'r2', kind: 'read', title: 'ler mais', status: 'in_progress' } });
+  assert.equal(msgs.scrollTop, 1700, 'puxou para o fim enquanto o usuário lia lá em cima');
+});
+
+test('rolagem: arrastar a barra devagar (mais de 1 s parado) não briga com o usuário', () => {
+  const h = harness();
+  const msgs = h.byId.messages;
+  msgs.clientHeight = 500;
+  msgs.scrollTop = 1500;
+  msgs.scrollHeight = 2000;
+  msgs.dispatch('scroll');
+  msgs.dispatch('pointerdown'); // target === msgs: clique na barra
+  const D = vm.runInContext('Date', h.ctx);
+  const realNow = D.now;
+  try {
+    D.now = () => realNow() + 3000; // segurou 3 s antes de arrastar
+    msgs.scrollTop = 900;
+    msgs.dispatch('scroll');
+    h.send({ type: 'update', update: { sessionUpdate: 'tool_call', toolCallId: 'd1', kind: 'read', title: 'ler', status: 'in_progress' } });
+    assert.equal(msgs.scrollTop, 900);
+  } finally {
+    D.now = realNow;
+  }
 });

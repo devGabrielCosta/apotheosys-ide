@@ -241,8 +241,30 @@ class UnifiedEngine {
     let m = o.members && o.members[id];
     if (!m && o.createMember) m = o.createMember(id, { resume: this.resumeMap[id] || null });
     if (!m) m = createEngine(id, { exe: o.exe && o.exe[id], env: o.env && o.env[id], guardSettings: id === 'claude' ? o.guardSettings : null, log: o.log, resume: this.resumeMap[id] || null, onModels: o.onModels && ((list) => o.onModels(id, list)) });
+    m.onIdle = (u) => this.onIdleUpdate(id, u);
     this.members[id] = m;
     return m;
+  }
+
+  // Resposta que uma IA começa sozinha, fora de um pedido (o Claude continua o trabalho quando um
+  // agente em segundo plano termina): vai para o chat e entra no histórico comum do time, para a
+  // próxima IA saber o que foi feito.
+  onIdleUpdate(id, u) {
+    if (!u) return;
+    if (!this.autoText) this.autoText = {};
+    if (u.sessionUpdate === 'autonomous_turn' && u.phase === 'start') this.autoText[id] = '';
+    if (u.sessionUpdate === 'agent_message_chunk' && u.content && u.content.type === 'text' && this.autoText[id] != null) this.autoText[id] += u.content.text;
+    if (u.sessionUpdate === 'autonomous_turn' && u.phase === 'end') {
+      const text = String(this.autoText[id] || '').trim();
+      delete this.autoText[id];
+      if (text) {
+        this.record('[Apotheosys: os agentes em segundo plano terminaram e a IA seguiu sozinha]', id, text);
+        this.lastEngine = id;
+      }
+      this.emitUpdate({ ...u, engine: id });
+      return;
+    }
+    this.emitUpdate(u);
   }
 
   modelFor(id, tier) {
@@ -472,7 +494,9 @@ class UnifiedEngine {
   }
 
   cancel() {
-    if (this.turn) this.turn.ctrl.abort();
+    if (this.turn) return this.turn.ctrl.abort();
+    // fora de um pedido: Parar vale para a resposta que uma IA começou sozinha
+    Object.values(this.members).forEach((m) => m && typeof m.cancelIdle === 'function' && m.cancelIdle());
   }
 
   async setAutonomy(autonomy) {

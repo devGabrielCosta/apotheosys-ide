@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.12.3
+
+**Agentes com começo, meio e fim**
+- Quando um agente em segundo plano termina, o Claude continua sozinho (integra, verifica e responde). No modo unificado essa continuação era descartada em silêncio, e no Claude direto virava texto solto. Agora ela aparece como uma resposta de verdade: o chat mostra que está trabalhando, fecha a resposta no fim e guarda tudo no histórico e no Livro.
+- O que você mandar enquanto ela roda espera a vez, em vez de se misturar e ser encerrado antes da hora. O Parar também vale para ela.
+- A IA principal fala menos: não mostra mais o plano nem descreve o que cada agente vai fazer (no máximo uma linha), manda o texto de verdade só no fim, com o trabalho pronto e conferido, e não termina prometendo "quando terminarem, eu verifico".
+- Agentes rodam em primeiro plano por padrão: a IA espera por eles, integra e só então responde. Segundo plano fica para quando você pedir para seguir conversando.
+
+**Correção**
+- O chat voltava a parar de descer sozinho durante a resposta. Quando o desenho do fluxo de agentes se redesenhava, a página encolhia e crescia de volta num instante, e o chat achava que você tinha rolado para cima. Agora ele só para de acompanhar quando você rola de verdade (roda do mouse, toque, teclado ou barra de rolagem).
+
 ## 2.12.2
 
 **Correção**

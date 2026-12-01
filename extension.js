@@ -2481,6 +2481,52 @@ class ApotheosysProvider {
   // e se o modo edit consegue gravar no projeto (ver agy-probe.js). Duas chamadas curtas no flash.
   // Checkpoint sem git guarda o "antes" sob demanda: avisa cada arquivo que a IA vai editar
   // assim que a ferramenta aparece (tool_call chega antes de a edição rodar).
+  // A IA continuou sozinha, sem pedido do usuário (o Claude faz isso quando um agente em segundo plano
+  // termina: recebe o aviso, integra e responde). Para a IDE é uma resposta como outra qualquer:
+  // mostra que está trabalhando, segura o que o usuário mandar até ela acabar, fecha a resposta no
+  // chat e guarda no histórico e no Livro.
+  onAutonomousTurn(u) {
+    if (u.phase === 'start') {
+      // pedido nosso em andamento: não é resposta autônoma para a IDE
+      if (this.turnRunning || this.autoTurn) return;
+      this.autoTurn = { start: Date.now() };
+      this.turnText = '';
+      this.turnFiles = new Set();
+      this.turnCommands = [];
+      this.clearIdleCompact();
+      this.clearPostTurnCompact();
+      this.busy = true;
+      this.post({ type: 'busy', busy: true });
+      this.output.appendLine('[agentes] a IA continuou sozinha depois dos agentes em segundo plano');
+      return;
+    }
+    const a = this.autoTurn;
+    if (!a) return;
+    this.autoTurn = null;
+    const text = this.turnText.trim();
+    if (text) {
+      const ask = '[Apotheosys: os agentes em segundo plano terminaram e a IA continuou sozinha]';
+      this.transcript.push({ role: 'user', text: ask }, { role: 'assistant', text });
+      if (this.transcript.length > 60) this.transcript = this.transcript.slice(-60);
+      this.recordLedger(ask, text, u.engine || (this.engine && this.engine.kind));
+    }
+    const agents = this.takeBridgeUsage();
+    this.post({
+      type: 'turnEnd',
+      stopReason: u.error ? 'error' : 'end_turn',
+      usage: u.usage || null,
+      model: this.orchestratorName(),
+      engine: u.engine || (this.engine && this.engine.kind),
+      ...(agents ? { agents } : {}),
+    });
+    if (u.error) this.post({ type: 'note', text: `A continuação automática parou: ${u.error}.` });
+    this.busy = false;
+    this.post({ type: 'busy', busy: false });
+    this.saveSession();
+    this.scheduleIdleCompact();
+    this.drainNext({ hadError: !!u.error });
+  }
+
   // Diário do turno (inflight.js): o que o orquestrador e cada agente já fizeram, para retomar sem
   // recomeçar se a IDE cair. Passos só das chamadas novas; agentes a cada atualização.
   noteDiary(u) {
@@ -4496,6 +4542,10 @@ class ApotheosysProvider {
     }
     if (/^tool_call/.test(u.sessionUpdate) && u.toolCallId && (/^(agent|gemini|claude|gpt)$/.test(u.kind || '') || this.agentLog.has(u.toolCallId))) this.recordAgent(u);
     if (/^tool_call/.test(u.sessionUpdate || '') && u.toolCallId) this.noteDiary(u);
+    if (u.sessionUpdate === 'autonomous_turn') {
+      this.onAutonomousTurn(u);
+      return;
+    }
     if (u.sessionUpdate === 'subagents_status') {
       this.recordSubagents(u.list || []);
       this.onSubagents(u.list || []);
@@ -4594,6 +4644,11 @@ class ApotheosysProvider {
     this.subWarned.clear();
     this.pendingKills.clear();
     this.runningAgents.clear();
+    // a resposta que a IA tinha começado sozinha morre junto com a engine
+    if (this.autoTurn) {
+      this.autoTurn = null;
+      this.post({ type: 'turnEnd', stopReason: 'cancelled' });
+    }
     const engine = this.engine;
     this.engine = null;
     if (!this.swapDepth) this.busy = false;

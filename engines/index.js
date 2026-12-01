@@ -204,6 +204,11 @@ class EngineRunner {
     }
   }
 
+  // Parar a resposta que a IA começou sozinha (fora de um pedido)
+  cancelIdle() {
+    if (!this.current && this.live && this.live.autoTurn && typeof this.live.cancel === 'function') this.live.cancel();
+  }
+
   async ensure(req) {
     const key = runKey(this.id, req);
     const effortUp = this.id === 'claude' && effortRank(req.effort) > effortRank(this.liveEffort);
@@ -213,7 +218,9 @@ class EngineRunner {
     this.liveEffort = req.effort || null;
     let inst;
     const opts = instanceOptions(this.id, { ...req, resume: req.resume || this.sessionId }, this.deps, {
-      onUpdate: (u) => this.current && this.current(u),
+      // fora de um pedido (o Claude continuando sozinho depois de um agente em segundo plano), o
+      // aviso vai para quem ouve a IA ociosa em vez de ser descartado
+      onUpdate: (u) => (this.current ? this.current(u) : this.onIdle && this.onIdle(u)),
       onPermission: (toolCall, options) => (this.permission ? this.permission(toolCall, options) : null),
       onExit: (info) => {
         if (inst) inst.exited = true;

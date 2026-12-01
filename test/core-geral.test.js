@@ -1075,3 +1075,54 @@ test('sessão rotativa: pedido novo enquanto espera o Estado vivo faz a renovaç
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('continuação automática: vira resposta no chat (trabalhando, fim, histórico, Livro) e libera a fila no fim', () => {
+  const { Ledger } = require('../lib/ledger');
+  const dir = tmp('apo-auto-');
+  try {
+    const p = Object.create(ApotheosysProvider.prototype);
+    const posts = [];
+    let drained = 0;
+    Object.assign(p, {
+      storageDir: dir,
+      session: { id: 'sess-auto' },
+      parent: null,
+      transcript: [],
+      turnText: '',
+      turnRunning: false,
+      busy: false,
+      engine: { kind: 'claude' },
+      output: { appendLine() {} },
+      post: (m) => posts.push(m),
+      saveSession() {},
+      scheduleIdleCompact() {},
+      clearIdleCompact() {},
+      clearPostTurnCompact() {},
+      takeBridgeUsage: () => null,
+      orchestratorName: () => 'Claude',
+      drainNext() {
+        drained++;
+      },
+    });
+    p.onAutonomousTurn({ sessionUpdate: 'autonomous_turn', phase: 'start' });
+    assert.equal(p.busy, true);
+    assert.deepEqual(posts.pop(), { type: 'busy', busy: true });
+    p.turnText += 'Os agentes terminaram e o front passou na verificação.';
+    p.onAutonomousTurn({ sessionUpdate: 'autonomous_turn', phase: 'end', usage: { output: 12, durationMs: 4000 } });
+    const end = posts.find((m) => m.type === 'turnEnd');
+    assert.equal(end.stopReason, 'end_turn');
+    assert.equal(end.usage.output, 12);
+    assert.equal(p.busy, false);
+    assert.equal(drained, 1);
+    assert.equal(p.transcript[1].text, 'Os agentes terminaram e o front passou na verificação.');
+    assert.match(new Ledger(path.join(dir, 'livro'), 'sess-auto').entries()[0].answer, /passou na verificação/);
+    // durante um pedido do usuário, o aviso de começo não abre outra resposta
+    posts.length = 0;
+    p.turnRunning = true;
+    p.onAutonomousTurn({ sessionUpdate: 'autonomous_turn', phase: 'start' });
+    assert.equal(posts.length, 0);
+    assert.equal(p.autoTurn, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
