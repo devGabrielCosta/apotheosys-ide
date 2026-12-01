@@ -2485,6 +2485,13 @@ class ApotheosysProvider {
   // termina: recebe o aviso, integra e responde). Para a IDE é uma resposta como outra qualquer:
   // mostra que está trabalhando, segura o que o usuário mandar até ela acabar, fecha a resposta no
   // chat e guarda no histórico e no Livro.
+  flushDeferredAuto() {
+    const list = this.autoDeferred;
+    this.autoDeferred = null;
+    if (!list || !this.engine) return;
+    list.forEach((u) => this.onUpdate(this.engine, u));
+  }
+
   onAutonomousTurn(u) {
     if (u.phase === 'start') {
       // pedido nosso em andamento: não é resposta autônoma para a IDE
@@ -3601,6 +3608,18 @@ class ApotheosysProvider {
         break;
       }
       case 'send': {
+        // a tela achou que estava livre, mas a IA ainda está respondendo (aviso que se cruzou no
+        // caminho): a mensagem vai para a fila visível em vez de entrar no meio da resposta, e o
+        // balão que a tela já tinha desenhado sai (volta quando for a vez dela)
+        if (this.busy && !this.singlePerProjectEnabled()) {
+          const text = String(m.text || '').trim();
+          if (!text && !(m.images || []).length) break;
+          this.queue.push({ text: text || 'Veja a imagem.', attachments: m.images || [], attach: !!m.attach, label: m.label || null });
+          if (senderWebview) senderWebview.postMessage({ type: 'retractUser', text: text || 'Veja a imagem.' });
+          this.post({ type: 'busy', busy: true });
+          this.postQueue();
+          break;
+        }
         const others = this.chatWebviews().filter((wv) => wv !== senderWebview);
         if (others.length && !this.busy) {
           const text = String(m.text || '').trim();
@@ -4502,6 +4521,14 @@ class ApotheosysProvider {
 
   onUpdate(engine, u) {
     if (engine !== this.engine || this.silentDepth > 0) return;
+    // Resposta que uma IA começou sozinha enquanto o pedido do usuário roda (no modo unificado, outra
+    // IA pode estar respondendo): guarda e mostra depois do pedido, como resposta separada, em vez
+    // de misturar o texto das duas no chat e no histórico.
+    if (u && u.idle && (this.turnRunning || this.autoDeferred)) {
+      (this.autoDeferred || (this.autoDeferred = [])).push(u);
+      if (this.autoDeferred.length > 5000) this.autoDeferred.splice(0, this.autoDeferred.length - 5000);
+      return;
+    }
     this.noteUsageActivity();
     const owner = this._activeRequester || this;
     if (u.sessionUpdate === 'session_info_update' && u.title) {
@@ -4645,6 +4672,7 @@ class ApotheosysProvider {
     this.pendingKills.clear();
     this.runningAgents.clear();
     // a resposta que a IA tinha começado sozinha morre junto com a engine
+    this.autoDeferred = null;
     if (this.autoTurn) {
       this.autoTurn = null;
       this.post({ type: 'turnEnd', stopReason: 'cancelled' });
@@ -6487,6 +6515,8 @@ class ApotheosysProvider {
         this.busy = false;
         this.post({ type: 'busy', busy: false });
         this.saveSession();
+        // a resposta que uma IA começou sozinha durante este pedido aparece agora, separada
+        this.flushDeferredAuto();
         this.drainNext({ wasCancelled, hadError });
       }
       if (!hadError && !wasCancelled) this.schedulePostTurnCompact();

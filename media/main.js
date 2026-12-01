@@ -3658,6 +3658,18 @@
         contextStats = m;
         renderContextBadge();
         break;
+      // a mensagem foi para a fila (a IA ainda respondia): o balão sai daqui e volta quando for a vez
+      case 'retractUser': {
+        if (lastUser && lastUser._text === String(m.text || '')) {
+          lastUser.remove();
+          lastUser = null;
+        }
+        if (turn && turn._flow && !flowMgr.agentCount(turn._flow)) {
+          flowMgr.removeFlow(turn._flow);
+          turn._flow = null;
+        }
+        break;
+      }
       case 'userBubble': {
         const rawAtts = Array.isArray(m.attachments) ? m.attachments : [];
         const imgs = [];

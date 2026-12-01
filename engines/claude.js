@@ -266,6 +266,9 @@ class ClaudeEngine {
   }
 
   emit(update) {
+    // tudo que sai de uma resposta que o Claude começou sozinho vai marcado (idle): a IDE separa isso
+    // de um pedido do usuário que esteja rodando
+    if (this.autoTurn && !this.turn && update && !update.idle) update = { ...update, idle: true };
     this.opts.onUpdate(update);
   }
 

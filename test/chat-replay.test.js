@@ -168,3 +168,15 @@ test('rolagem: arrastar a barra devagar (mais de 1 s parado) não briga com o us
     D.now = realNow;
   }
 });
+
+test('fila: mensagem que a IDE mandou para a fila sai do meio da conversa', () => {
+  const h = harness();
+  const user = h.made.length;
+  h.send({ type: 'userBubble', text: 'segundo pedido' });
+  const bubble = h.made.slice(user).find((e) => e.__store._text === 'segundo pedido');
+  assert.ok(bubble, 'o balão não foi desenhado');
+  let removed = false;
+  bubble.remove = () => (removed = true);
+  h.send({ type: 'retractUser', text: 'segundo pedido' });
+  assert.equal(removed, true);
+});

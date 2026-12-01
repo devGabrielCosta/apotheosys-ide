@@ -1126,3 +1126,79 @@ test('continuação automática: vira resposta no chat (trabalhando, fim, histó
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('atropelo: resposta que uma IA começa sozinha durante um pedido do usuário não se mistura e aparece depois, separada', () => {
+  const dir = tmp('apo-atropelo-');
+  try {
+    const p = Object.create(ApotheosysProvider.prototype);
+    const posts = [];
+    const engine = { kind: 'unified' };
+    Object.assign(p, {
+      storageDir: dir,
+      session: { id: 'sess-atropelo', title: 'x' },
+      parent: null,
+      engine,
+      silentDepth: 0,
+      transcript: [],
+      turnText: 'Resposta do Gemini ao pedido.',
+      turnRunning: true,
+      busy: true,
+      queue: [],
+      permissions: new Map(),
+      agySubs: [],
+      agentLog: new Map(),
+      runningAgents: new Map(),
+      subMeta: new Map(),
+      output: { appendLine() {} },
+      post: (m) => posts.push(m),
+      saveSession() {},
+      scheduleIdleCompact() {},
+      clearIdleCompact() {},
+      clearPostTurnCompact() {},
+      clearSaveTimer() {},
+      takeBridgeUsage: () => null,
+      orchestratorName: () => 'Apotheosys',
+      scheduleSideViews() {},
+      noteUsageActivity() {},
+      drainNext() {},
+    });
+    const idle = (u) => p.onUpdate(engine, { ...u, idle: true });
+    idle({ sessionUpdate: 'autonomous_turn', phase: 'start' });
+    idle({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Claude: agentes terminaram.' } });
+    idle({ sessionUpdate: 'autonomous_turn', phase: 'end', usage: { output: 3 } });
+    // nada disso entrou no pedido em andamento
+    assert.equal(p.turnText, 'Resposta do Gemini ao pedido.');
+    assert.equal(posts.length, 0);
+    // o pedido do usuário termina: aí a resposta automática aparece, separada
+    p.turnRunning = false;
+    p.busy = false;
+    p.flushDeferredAuto();
+    const kinds = posts.map((m) => m.type + (m.update ? ':' + m.update.sessionUpdate : ''));
+    assert.deepEqual(kinds.filter((k) => k !== 'contextStats'), ['busy', 'update:agent_message_chunk', 'turnEnd', 'busy']);
+    assert.equal(p.transcript[1].text, 'Claude: agentes terminaram.');
+    assert.equal(p.autoDeferred, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('atropelo: "enviar" com a IA ainda respondendo vai para a fila, não entra no meio da resposta', async () => {
+  const p = Object.create(ApotheosysProvider.prototype);
+  const posts = [];
+  const toSender = [];
+  let prompted = 0;
+  Object.assign(p, {
+    busy: true,
+    queue: [],
+    post: (m) => posts.push(m),
+    postQueue() {},
+    singlePerProjectEnabled: () => false,
+    prompt: async () => prompted++,
+  });
+  await p.onMessage({ type: 'send', text: 'manda por cima' }, { postMessage: (m) => toSender.push(m) });
+  assert.equal(prompted, 0);
+  assert.equal(p.queue.length, 1);
+  assert.equal(p.queue[0].text, 'manda por cima');
+  assert.deepEqual(toSender, [{ type: 'retractUser', text: 'manda por cima' }]);
+  assert.ok(posts.some((m) => m.type === 'busy' && m.busy === true));
+});

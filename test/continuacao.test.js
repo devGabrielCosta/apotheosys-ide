@@ -89,3 +89,14 @@ test('unificado: o que a IA faz sozinha chega no chat e entra no histórico do t
   u.cancel();
   assert.equal(stopped, 1);
 });
+
+test('Claude: o que sai da resposta automática vem marcado, o que sai de um pedido não', () => {
+  const { eng, ups } = fakeClaude();
+  eng.handle({ type: 'stream_event', event: {} });
+  eng.emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'a' } });
+  assert.equal(ups[ups.length - 1].idle, true);
+  eng.handle({ type: 'result', subtype: 'success', modelUsage: {} });
+  eng.turn = { resolve() {}, reject() {} };
+  eng.emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'b' } });
+  assert.equal(ups[ups.length - 1].idle, undefined);
+});

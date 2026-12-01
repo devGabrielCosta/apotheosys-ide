@@ -261,10 +261,10 @@ class UnifiedEngine {
         this.record('[Apotheosys: os agentes em segundo plano terminaram e a IA seguiu sozinha]', id, text);
         this.lastEngine = id;
       }
-      this.emitUpdate({ ...u, engine: id });
+      this.emitUpdate({ ...u, engine: id, idle: true });
       return;
     }
-    this.emitUpdate(u);
+    this.emitUpdate(u.idle ? u : { ...u, idle: true });
   }
 
   modelFor(id, tier) {

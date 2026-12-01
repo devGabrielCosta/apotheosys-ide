@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.12.4
+
+**Uma mensagem de cada vez**
+- No modo unificado, se um agente do Claude terminava enquanto outra IA respondia ao seu pedido, o texto da continuação do Claude se misturava na resposta, no chat e no histórico. Agora ela espera o seu pedido terminar e aparece depois, como resposta separada.
+- Se a tela achava que a IA estava livre mas ela ainda respondia, a mensagem entrava numa fila escondida e aparecia duas vezes. Agora ela sai do meio da conversa, vai para a fila visível e aparece uma vez só, quando for a vez dela.
+
 ## 2.12.3
 
 **Agentes com começo, meio e fim**
