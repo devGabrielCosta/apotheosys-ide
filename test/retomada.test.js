@@ -83,7 +83,7 @@ test('orçamento por agente: estoura por passos, dá folga para fechar e depois 
     for (let i = 1; i <= 5; i++) assert.equal(checkBudget(ev, b, t0 + i, 0), null, `passo ${i}`);
     assert.match(checkBudget(ev, b, t0 + 6, 0), /ORÇAMENTO: este agente chegou a 6 passos \(limite 5\)/);
     for (let i = 7; i <= 6 + b.grace; i++) assert.equal(checkBudget(ev, b, t0 + i, 0), null, `folga ${i}`);
-    assert.match(checkBudget(ev, b, t0 + 99, 0), /Não use mais ferramentas: responda AGORA/);
+    assert.match(checkBudget(ev, b, t0 + 99, 0), /^\[Apotheosys, regra do ambiente[\s\S]*ferramentas estão bloqueadas/);
     // o orquestrador e outro agente não são afetados
     assert.equal(checkBudget({ session_id: sess, tool_name: 'Read' }, b, t0, 0), null);
     assert.equal(checkBudget({ ...ev, agent_id: 'ag2' }, b, t0, 0), null);

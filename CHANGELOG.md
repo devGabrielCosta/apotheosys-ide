@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.12.6
+
+**Ajustes vindos de testes com o Claude de verdade**
+- Orçamento dos agentes: no teste real, o agente achou que o aviso de orçamento era uma tentativa de manipulação vinda de um arquivo e o ignorou. Agora o aviso diz claramente que vem do Apotheosys, e o orquestrador avisa cada agente no pacote de tarefa que essas recusas valem. No teste seguinte, o agente parou no limite, devolveu o que faltava e o orquestrador mandou um agente novo só para o resto.
+- A folga depois do orçamento caiu de 8 para 4 chamadas.
+- Resposta final mais curta: o resultado numa resposta só (o que mudou, o que foi verificado, o que precisa de decisão), sem relatar agente por agente. No teste, caiu de ~20 para 11 linhas.
+
 ## 2.12.5
 
 **Regra: o orquestrador não responde com agente rodando**

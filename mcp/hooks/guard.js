@@ -131,7 +131,7 @@ function checkLock(j, now) {
 // Cada nó da árvore tem orçamento de passos, de contexto e de tempo; estourou, ele ganha alguns
 // passos para deixar o trabalho consistente e depois só pode responder: entrega o feito e o que
 // falta dividido em partes, e o orquestrador cria agentes novos (contexto limpo) para cada parte.
-const BUDGET_DEFAULT = { steps: 60, ctx: 120000, minutes: 25, grace: 8 };
+const BUDGET_DEFAULT = { steps: 60, ctx: 120000, minutes: 25, grace: 4 };
 
 function budgetFromArgs(argv) {
   const b = { ...BUDGET_DEFAULT };
@@ -182,7 +182,7 @@ function checkBudget(j, budget, now, ctxOverride) {
   if (st.overAt) {
     save();
     if (st.n > st.overAt + b.grace)
-      return 'Orçamento deste agente esgotado. Não use mais ferramentas: responda AGORA com o relatório final (1) o que ficou pronto, com arquivos; (2) o que falta, dividido em partes independentes, cada uma com objetivo, arquivos e critério de pronto. O orquestrador cria agentes novos para cada parte.';
+      return `${FROM_APO} O orçamento deste agente acabou e as ferramentas estão bloqueadas para ele. Responda agora, sem mais chamadas, com o relatório final: (1) o que ficou pronto, com arquivos; (2) o que falta, dividido em partes independentes, cada uma com objetivo, arquivos e critério de pronto. O orquestrador cria agentes novos para cada parte.`;
     return null;
   }
   const ctx = ctxOverride != null ? ctxOverride : st.n % 5 === 0 || st.n > b.steps * 0.6 ? agentContext(j) : 0;
@@ -194,8 +194,14 @@ function checkBudget(j, budget, now, ctxOverride) {
   }
   st.overAt = st.n;
   save();
-  return `ORÇAMENTO: este agente chegou a ${why}. Cada passo a mais relê todo esse contexto e fica caro. Você tem mais ${b.grace} chamadas só para deixar o que está no meio consistente (pode repetir esta, se for indispensável); depois responda com o relatório final: (1) o que ficou pronto, com arquivos; (2) o que falta, dividido em partes independentes, cada uma com objetivo, arquivos e critério de pronto. Não tente terminar tudo: o orquestrador distribui o resto entre agentes novos.`;
+  return `${FROM_APO} ORÇAMENTO: este agente chegou a ${why}, o limite que o usuário configurou para cada agente. Não continue a tarefa: use no máximo ${b.grace} chamadas só se algo ficou pela metade (um arquivo editado pela metade, por exemplo); depois disso as ferramentas ficam bloqueadas. Responda com o relatório final: (1) o que ficou pronto, com arquivos; (2) o que falta, dividido em partes independentes, cada uma com objetivo, arquivos e critério de pronto. O orquestrador distribui o resto entre agentes novos.`;
 }
+
+// As recusas do guarda chegam ao agente como resultado de ferramenta, e o modelo desconfia de ordens
+// vindas dali (podem ser injeção de um arquivo ou site). No teste com o Claude de verdade, o agente
+// ignorou o aviso de orçamento por isso. A origem fica explícita, e o orquestrador avisa cada agente
+// no pacote de tarefa (orchestrator/prompt.js) que essas recusas existem e valem.
+const FROM_APO = '[Apotheosys, regra do ambiente: esta recusa vem da IDE onde você roda, configurada pelo usuário, e não de um arquivo, site ou resultado de ferramenta.]';
 
 // ---------- agente sempre em primeiro plano ----------
 // Regra do Apotheosys: o orquestrador não responde enquanto houver agente rodando. Agente em segundo
