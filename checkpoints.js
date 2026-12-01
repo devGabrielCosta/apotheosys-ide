@@ -393,6 +393,17 @@ class CheckpointStore {
     return true;
   }
 
+  // grava no disco o "antes" anotado até agora: se a IDE cair no meio do turno, o finalize feito na
+  // retomada (a partir do meta.json) ainda sabe o que restaurar
+  persistPending(id) {
+    const pend = this.pending.get(id);
+    if (!pend || !pend.dir) return;
+    const { dir, usedBytes, hasOverLimit, ...record } = pend;
+    try {
+      writeAtomicJson(path.join(dir, 'meta.json'), record);
+    } catch {}
+  }
+
   discardPending(id, cwd) {
     const pend = this.pending.get(id);
     const cpDirPath = (pend && pend.dir) || this.findCpDir(id, cwd);

@@ -5,10 +5,12 @@ import { serve, runChild, clampTimeout, text, accessLevel, proc } from "./lib/se
 
 const require = createRequire(import.meta.url);
 const http = require("node:http");
+const { readFileSync } = require("node:fs");
 const { MemoryStore, SkillsStore, RulesStore, MEMORY_TYPES } = require("../knowledge.js");
 const { ToolStore, McpStore } = require("../toolsmith.js");
 const { WorktreeManager } = require("../worktrees.js");
 const aiCatalog = require("../ai-catalog.js");
+const { Ledger } = require("../lib/ledger.js");
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CWD = process.env.APO_CWD || process.cwd();
@@ -82,8 +84,53 @@ const ON = {
 const autoApprove = () => ["auto", "full"].includes(accessLevel());
 const scopeOf = (s) => (s === "project" && HAS_PROJECT ? "project" : "global");
 
+// Livro da conversa: a extensão grava em APO_LEDGER_POINTER qual conversa está aberta ({ dir, id })
+function currentLedger() {
+  const ptr = process.env.APO_LEDGER_POINTER;
+  if (!ptr) return null;
+  try {
+    const p = JSON.parse(readFileSync(ptr, "utf8"));
+    return p && p.dir && p.id ? new Ledger(p.dir, p.id) : null;
+  } catch {
+    return null;
+  }
+}
+
+const LEDGER_TOOLS = [
+  {
+    name: "conversa_estado",
+    description:
+      "Estado vivo desta conversa: objetivos em andamento, decisões em vigor (com a entrada de onde vieram), regras do projeto e pendências. Comece por aqui quando o pedido depender do que já foi combinado.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "conversa_buscar",
+    description:
+      "Busca no Livro desta conversa (tudo o que o usuário pediu e o que foi feito, inclusive o que já saiu do seu contexto). Use quando o pedido for curto ou depender de algo dito antes, em vez de supor ou perguntar de novo. Devolve as entradas mais relevantes com resumo; leia o detalhe com conversa_ler.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        consulta: { type: "string", description: "O que você procura (ex.: anúncios entre fases, versão 1.0.4, tutorial do trio)." },
+        limite: { type: "number", description: "Máximo de entradas (padrão 5)." },
+      },
+      required: ["consulta"],
+    },
+  },
+  {
+    name: "conversa_ler",
+    description: "Lê entradas do Livro desta conversa por número (pedido completo, resposta, arquivos e comandos). Ex.: de 40 a 42.",
+    inputSchema: { type: "object", properties: { de: { type: "number" }, ate: { type: "number" } }, required: ["de"] },
+  },
+  {
+    name: "conversa_arquivo",
+    description: "Tudo o que esta conversa já fez e decidiu sobre um arquivo: entradas que o alteraram ou citaram e decisões que valem para ele. Use antes de mexer num arquivo que já foi trabalhado.",
+    inputSchema: { type: "object", properties: { caminho: { type: "string", description: "Caminho ou nome do arquivo." } }, required: ["caminho"] },
+  },
+];
+
 function toolList() {
   const out = [];
+  if (process.env.APO_LEDGER_POINTER) out.push(...LEDGER_TOOLS);
   if (ON.memory()) {
     out.push(
       {
@@ -333,6 +380,22 @@ async function runTool(a, ctx) {
 
 async function call(name, a, ctx) {
   const cwd = HAS_PROJECT ? CWD : null;
+  if (/^conversa_/.test(name)) {
+    const led = currentLedger();
+    if (!led) return text("Esta conversa ainda não tem registro (é a primeira mensagem).");
+    if (name === "conversa_estado") {
+      const st = led.stateText();
+      return text(st ? `Estado vivo (conversa com ${led.count()} entradas):
+
+${st}` : `Ainda sem estado registrado (${led.count()} entradas). Use conversa_buscar.`);
+    }
+    if (name === "conversa_buscar") {
+      const r = led.search(String(a.consulta || ""), Number(a.limite) || 5);
+      return text(r.length ? JSON.stringify(r, null, 1) : "Nada encontrado no Livro desta conversa para essa busca.");
+    }
+    if (name === "conversa_ler") return text(JSON.stringify(led.read(a.de, a.ate || a.de), null, 1));
+    if (name === "conversa_arquivo") return text(JSON.stringify(led.byFile(String(a.caminho || "")), null, 1));
+  }
   switch (name) {
     case "memory_search": {
       const found = memory.search(cwd, { query: String(a.query || ""), tags: Array.isArray(a.tags) ? a.tags : [], types: Array.isArray(a.types) ? a.types : null, limit: Math.max(1, Math.min(20, Number(a.limit) || 6)), minScore: 0.3, touch: true });
@@ -470,6 +533,6 @@ async function call(name, a, ctx) {
 }
 
 // conjunto enxuto (APO_TOOLSET=core, no Gemini e no GPT): as mais usadas + "apotheosys_outras" para o resto
-const CORE = ["memory_search", "memory_save", "skill_load", "rule_add", "tool_run", "worktree_create", "worktree_diff", "project_chat_notify"];
+const CORE = ["conversa_estado", "conversa_buscar", "conversa_ler", "conversa_arquivo", "memory_search", "memory_save", "skill_load", "rule_add", "tool_run", "worktree_create", "worktree_diff", "project_chat_notify"];
 
 serve({ name: "apotheosys", tools: toolList, maxConcurrent: 4, call, core: { names: CORE, dispatcher: "apotheosys_outras" } });

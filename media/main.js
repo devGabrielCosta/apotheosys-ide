@@ -1853,6 +1853,7 @@
     { name: 'contexto', description: 'Ver o que está ocupando o contexto agora' },
     { name: 'compact', description: 'Compactar a conversa (ex.: /compact foco na migração)' },
     { name: 'compactar', description: 'Compactar a conversa e renovar o contexto' },
+    { name: 'voltar-sessao', description: 'Desfazer a última renovação de sessão (volta ao histórico completo)' },
     { name: 'editor', description: 'Abrir o chat em uma aba de editor no meio do VS Code' },
     { name: 'config', description: 'Abrir as configurações', local: true },
     { name: 'uso', description: 'Ver o uso e os limites', local: true },
@@ -2137,7 +2138,7 @@
       input.setSelectionRange(pos, pos);
     } else {
       const b = BUILTIN.find((x) => x.name === item.name);
-      if (b && (b.local || ['nova', 'conversas', 'regras', 'exportar', 'compact', 'compactar', 'context', 'contexto', 'editor'].includes(b.name))) {
+      if (b && (b.local || ['nova', 'conversas', 'regras', 'exportar', 'compact', 'compactar', 'voltar-sessao', 'context', 'contexto', 'editor'].includes(b.name))) {
         input.value = '';
         hidePopup();
         autosize();

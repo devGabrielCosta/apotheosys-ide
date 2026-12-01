@@ -25,6 +25,16 @@ function deny(reason) {
 function stateFile(sessionId) {
   const dir = path.join(os.tmpdir(), 'apotheosys-guard');
   fs.mkdirSync(dir, { recursive: true });
+  // de vez em quando, apaga o estado de sessões e agentes de mais de 2 dias (um arquivo por agente)
+  if (Math.random() < 0.02) {
+    try {
+      const old = Date.now() - 2 * 86400000;
+      for (const f of fs.readdirSync(dir)) {
+        const full = path.join(dir, f);
+        if (fs.statSync(full).mtimeMs < old) fs.rmSync(full, { force: true });
+      }
+    } catch {}
+  }
   return path.join(dir, `${String(sessionId || 'sem-sessao').replace(/[^\w-]/g, '')}.json`);
 }
 
@@ -84,12 +94,167 @@ function checkShell(command) {
   return null;
 }
 
-function main(input) {
+// ---------- trava de arquivo entre agentes irmãos ----------
+// Dois subagentes editando o mesmo arquivo ao mesmo tempo sobrescrevem o trabalho um do outro (e o
+// segundo costuma reler tudo para entender o que mudou). O primeiro que edita fica com o arquivo
+// enquanto continuar editando (LOCK_TTL_MS desde a última edição dele); o outro recebe a recusa
+// com o que fazer. O orquestrador nunca é barrado nem trava: ele coordena.
+const EDITORS = /^(Edit|Write|MultiEdit|NotebookEdit)$/;
+const LOCK_TTL_MS = Number(process.env.APO_GUARD_LOCK_MS) || 5 * 60 * 1000;
+
+function checkLock(j, now) {
+  const ti = j.tool_input || {};
+  const target = String(ti.file_path || ti.notebook_path || ti.path || '');
+  if (!target || !j.agent_id) return null;
+  const file = stateFile(j.session_id).replace(/\.json$/, '.locks.json');
+  let locks = {};
+  try {
+    locks = JSON.parse(fs.readFileSync(file, 'utf8')) || {};
+  } catch {}
+  const t = now || Date.now();
+  for (const [k, v] of Object.entries(locks)) if (!v || t - (v.at || 0) > LOCK_TTL_MS) delete locks[k];
+  const key = path.resolve(target).toLowerCase();
+  const cur = locks[key];
+  if (cur && cur.agent !== j.agent_id) {
+    const mins = Math.max(1, Math.ceil((LOCK_TTL_MS - (t - cur.at)) / 60000));
+    return `Outro agente${cur.type ? ` (${cur.type})` : ''} está editando "${path.basename(target)}" agora. Não edite ao mesmo tempo, senão um sobrescreve o outro: faça o resto da sua parte sem esse arquivo e, no seu resumo final, diga exatamente o que falta mudar nele para o orquestrador aplicar. Se essa mudança for indispensável agora, tente de novo em ${mins} min.`;
+  }
+  locks[key] = { agent: j.agent_id, type: String(j.agent_type || '').slice(0, 40), at: t };
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(locks));
+  fs.renameSync(tmp, file);
+  return null;
+}
+
+// ---------- orçamento por agente (árvore de agentes) ----------
+// Um subagente que roda 170 passos chega a 200k tokens de contexto e cada passo relê tudo isso.
+// Cada nó da árvore tem orçamento de passos, de contexto e de tempo; estourou, ele ganha alguns
+// passos para deixar o trabalho consistente e depois só pode responder: entrega o feito e o que
+// falta dividido em partes, e o orquestrador cria agentes novos (contexto limpo) para cada parte.
+const BUDGET_DEFAULT = { steps: 60, ctx: 120000, minutes: 25, grace: 8 };
+
+function budgetFromArgs(argv) {
+  const b = { ...BUDGET_DEFAULT };
+  const a = argv || [];
+  const num = (flag, key) => {
+    const i = a.indexOf(flag);
+    if (i >= 0 && Number(a[i + 1]) > 0) b[key] = Number(a[i + 1]);
+  };
+  num('--agent-steps', 'steps');
+  num('--agent-ctx', 'ctx');
+  num('--agent-min', 'minutes');
+  return b;
+}
+
+// tamanho do contexto do subagente agora: o "usage" da última resposta no transcript dele
+function agentContext(j) {
+  if (!j.transcript_path || !j.agent_id) return 0;
+  const file = path.join(path.dirname(j.transcript_path), String(j.session_id || ''), 'subagents', `agent-${String(j.agent_id).replace(/[^\w-]/g, '')}.jsonl`);
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    const size = fs.fstatSync(fd).size;
+    const len = Math.min(size, 256 * 1024);
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, size - len);
+    const all = [...buf.toString('utf8').matchAll(/"usage":\{"input_tokens":(\d+),"cache_creation_input_tokens":(\d+),"cache_read_input_tokens":(\d+)/g)];
+    const m = all[all.length - 1];
+    return m ? Number(m[1]) + Number(m[2]) + Number(m[3]) : 0;
+  } catch {
+    return 0;
+  } finally {
+    if (fd != null) fs.closeSync(fd);
+  }
+}
+
+function checkBudget(j, budget, now, ctxOverride) {
+  if (!j.agent_id) return null;
+  const b = budget || BUDGET_DEFAULT;
+  const file = stateFile(j.session_id).replace(/\.json$/, `.agent-${String(j.agent_id).replace(/[^\w-]/g, '')}.json`);
+  let st = {};
+  try {
+    st = JSON.parse(fs.readFileSync(file, 'utf8')) || {};
+  } catch {}
+  const t = now || Date.now();
+  st.n = (st.n || 0) + 1;
+  st.firstAt = st.firstAt || t;
+  const save = () => fs.writeFileSync(file, JSON.stringify(st));
+  if (st.overAt) {
+    save();
+    if (st.n > st.overAt + b.grace)
+      return 'Orçamento deste agente esgotado. Não use mais ferramentas: responda AGORA com o relatório final (1) o que ficou pronto, com arquivos; (2) o que falta, dividido em partes independentes, cada uma com objetivo, arquivos e critério de pronto. O orquestrador cria agentes novos para cada parte.';
+    return null;
+  }
+  const ctx = ctxOverride != null ? ctxOverride : st.n % 5 === 0 || st.n > b.steps * 0.6 ? agentContext(j) : 0;
+  const mins = (t - st.firstAt) / 60000;
+  const why = st.n > b.steps ? `${st.n} passos (limite ${b.steps})` : ctx > b.ctx ? `${Math.round(ctx / 1000)}k tokens de contexto (limite ${Math.round(b.ctx / 1000)}k)` : mins > b.minutes ? `${Math.round(mins)} min rodando (limite ${b.minutes})` : '';
+  if (!why) {
+    save();
+    return null;
+  }
+  st.overAt = st.n;
+  save();
+  return `ORÇAMENTO: este agente chegou a ${why}. Cada passo a mais relê todo esse contexto e fica caro. Você tem mais ${b.grace} chamadas só para deixar o que está no meio consistente (pode repetir esta, se for indispensável); depois responda com o relatório final: (1) o que ficou pronto, com arquivos; (2) o que falta, dividido em partes independentes, cada uma com objetivo, arquivos e critério de pronto. Não tente terminar tudo: o orquestrador distribui o resto entre agentes novos.`;
+}
+
+function argValue(argv, flag) {
+  const i = (argv || []).indexOf(flag);
+  return i >= 0 ? argv[i + 1] || '' : '';
+}
+
+// ---------- decisões presas ao arquivo ----------
+// Depois de uma renovação de sessão (ou numa conversa longa), a IA pode não lembrar que o usuário
+// decidiu algo sobre o arquivo que ela vai editar. Na primeira edição de cada arquivo, se o Livro
+// tiver decisões em vigor para ele, a chamada volta uma vez com as decisões; repetir libera.
+function checkDecisions(j, ptrFile) {
+  if (!ptrFile) return null;
+  const ti = j.tool_input || {};
+  const target = String(ti.file_path || ti.notebook_path || ti.path || '');
+  if (!target) return null;
+  let ptr;
+  try {
+    ptr = JSON.parse(fs.readFileSync(ptrFile, 'utf8'));
+  } catch {
+    return null;
+  }
+  if (!ptr || !ptr.dir || !ptr.id) return null;
+  const { Ledger } = require('../../lib/ledger.js');
+  const dec = new Ledger(ptr.dir, ptr.id).decisionsFor(target);
+  if (!dec.length) return null;
+  const file = stateFile(j.session_id).replace(/\.json$/, '.decisoes.json');
+  let seen = {};
+  try {
+    seen = JSON.parse(fs.readFileSync(file, 'utf8')) || {};
+  } catch {}
+  const key = `${ptr.id}|${path.resolve(target).toLowerCase()}|${dec.map((d) => `${d.entrada}:${d.texto}`).join('|')}`;
+  if (seen[key]) return null;
+  seen[key] = Date.now();
+  const keys = Object.keys(seen);
+  if (keys.length > 300) keys.slice(0, keys.length - 300).forEach((k) => delete seen[k]);
+  fs.writeFileSync(file, JSON.stringify(seen));
+  return `Antes de editar "${path.basename(target)}": decisões em vigor nesta conversa para este arquivo (do Livro da conversa):\n${dec.map((d) => `- ${d.texto} (entrada ${d.entrada})`).join('\n')}\nSe a sua edição respeita essas decisões, repita a mesma chamada. Se o usuário mudou de ideia agora, siga o pedido novo.`;
+}
+
+function main(input, argv) {
   const j = JSON.parse(input || '{}');
   if (j.hook_event_name && j.hook_event_name !== 'PreToolUse') return;
   const tool = String(j.tool_name || '');
   const ti = j.tool_input || {};
   const mainAgent = !j.agent_id;
+
+  if (!mainAgent) {
+    const over = checkBudget(j, budgetFromArgs(argv || process.argv.slice(2)));
+    if (over) {
+      deny(over);
+      return;
+    }
+  }
+
+  if (EDITORS.test(tool)) {
+    const why = checkLock(j) || checkDecisions(j, argValue(argv || process.argv.slice(2), '--ledger'));
+    if (why) deny(why);
+    return;
+  }
 
   if (tool === 'Bash' || tool === 'PowerShell') {
     const why = checkShell(ti.command);
@@ -166,4 +331,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { checkShell, main, PRIVATE };
+module.exports = { checkShell, checkLock, checkBudget, checkDecisions, budgetFromArgs, agentContext, main, PRIVATE };

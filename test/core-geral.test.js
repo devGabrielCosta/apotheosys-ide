@@ -912,3 +912,166 @@ test('cotas separadas: Claude via Antigravity a 97% na semana ainda tem cota (pa
   assert.equal(quotaStatus('agy3p', { subUsage: sub, live: {}, forced, threshold: 0.99 }).exhausted, false);
   assert.equal(quotaStatus('gemini', { subUsage: sub, live: {}, forced, threshold: 0.99 }).exhausted, false);
 });
+
+test('sessão rotativa: contexto acima do teto renova a sessão e o próximo pedido leva o pacote do Livro', async () => {
+  const { Ledger } = require('../lib/ledger');
+  const dir = tmp('apo-rot-');
+  try {
+    const p = Object.create(ApotheosysProvider.prototype);
+    const gs = new Map();
+    let starts = 0;
+    Object.assign(p, {
+      storageDir: dir,
+      session: { id: 'sess-rot' },
+      parent: null,
+      transcript: [1, 2, 3, 4, 5, 6].map((i) => ({ role: i % 2 ? 'user' : 'assistant', text: `msg ${i}` })),
+      lastUsageCtx: { used: 150000, size: 200000 },
+      engine: { kind: 'claude' },
+      busy: false,
+      turnRunning: false,
+      swapDepth: 0,
+      queue: [],
+      permissions: new Map(),
+      agySubs: [],
+      compacting: null,
+      output: { appendLine() {} },
+      context: { globalState: { get: (k, d) => (gs.has(k) ? gs.get(k) : d), update: (k, v) => gs.set(k, v) } },
+      post() {},
+      saveSession() {},
+      postContextStats() {},
+      start: async () => {
+        starts++;
+      },
+    });
+    // sem Livro ainda: não renova (cai na compactação normal)
+    assert.equal(p.rotationReady(), false);
+    const led = new Ledger(path.join(dir, 'livro'), 'sess-rot');
+    led.append({ user: 'configura o anúncio premiado', answer: 'Premiado configurado em ads.dart.', files: ['lib/ads.dart'] });
+    led.append({ user: 'agora ajusta a loja', answer: 'Loja com preços em 0.99.', files: ['lib/shop.dart'] });
+    led.mergeState({ decisoes_novas: [{ texto: 'Anúncio só premiado e opcional', arquivos: ['ads.dart'] }] }, 1);
+    assert.equal(p.rotationReady(), true);
+    assert.equal(p.postTurnCompactReason().reason, 'rotate');
+    await p.tryPostTurnCompact();
+    assert.equal(starts, 1);
+    assert.equal(p.handoff.rotate, true);
+    assert.equal(p.transcript.length, 4);
+    const pack = p.handoffText('e o anúncio premiado?');
+    assert.match(pack, /sessão foi renovada/);
+    assert.match(pack, /Anúncio só premiado e opcional/);
+    assert.match(pack, /Última troca completa \(#2\)[\s\S]*Loja com preços/);
+    assert.match(pack, /conversa_buscar/);
+    // primeiro pedido depois: mede quanto deixou de reler
+    p.lastUsageCtx = { used: 9000, size: 200000 };
+    p.noteRotationResult();
+    assert.deepEqual({ count: gs.get('apotheosys.rotation').count, saved: gs.get('apotheosys.rotation').saved }, { count: 1, saved: 141000 });
+    // contexto pequeno: não renova depois do pedido
+    assert.equal(p.postTurnCompactReason(), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sessão rotativa: /voltar-sessao retoma a sessão anterior, conta o que veio depois e desliga a renovação', async () => {
+  const { Ledger } = require('../lib/ledger');
+  const dir = tmp('apo-rot2-');
+  try {
+    const p = Object.create(ApotheosysProvider.prototype);
+    const notes = [];
+    const starts = [];
+    Object.assign(p, {
+      storageDir: dir,
+      session: { id: 'sess-volta' },
+      parent: null,
+      transcript: [1, 2, 3, 4, 5, 6].map((i) => ({ role: i % 2 ? 'user' : 'assistant', text: `msg ${i}` })),
+      lastUsageCtx: { used: 150000, size: 200000 },
+      engine: { kind: 'claude', sessionId: 'sessao-antiga' },
+      busy: false,
+      turnRunning: false,
+      swapDepth: 0,
+      silentDepth: 0,
+      queue: [],
+      permissions: new Map(),
+      agySubs: [],
+      agentLog: new Map(),
+      compacting: null,
+      output: { appendLine() {} },
+      context: { globalState: { get: (k, d) => d, update() {} } },
+      post: (m) => m.type === 'note' && notes.push(m.text),
+      saveSession() {},
+      postContextStats() {},
+      async start(resume) {
+        starts.push(resume);
+        this.engine = { kind: 'claude', sessionId: resume ? resume.sessionId : `nova-${starts.length}` };
+      },
+    });
+    const led = new Ledger(path.join(dir, 'livro'), 'sess-volta');
+    led.append({ user: 'pedido antes', answer: 'feito antes' });
+    // agente em segundo plano rodando: não renova (mataria o agente)
+    p.agentLog.set('bg', { background: true, status: 'running' });
+    await p.tryPostTurnCompact();
+    assert.equal(starts.length, 0);
+    p.agentLog.clear();
+    await p.tryPostTurnCompact();
+    assert.deepEqual(starts, [null]);
+    assert.match(notes.pop(), /\/voltar-sessao/);
+    // um pedido na sessão nova
+    led.append({ user: 'pedido depois da renovação', answer: 'resposta depois' });
+    await p.undoRotation();
+    assert.deepEqual(starts[1], { sessionId: 'sessao-antiga', resumed: true });
+    assert.equal(p.transcript.length, 6);
+    assert.match(p.handoff.summary, /pedido depois da renovação[\s\S]*resposta depois/);
+    assert.doesNotMatch(p.handoff.summary, /pedido antes/);
+    assert.match(notes.pop(), /Voltei para a sessão anterior/);
+    assert.equal(p.rotationReady(), false); // desligada nesta conversa
+    await p.undoRotation();
+    assert.match(notes.pop(), /Não há renovação/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sessão rotativa: pedido novo enquanto espera o Estado vivo faz a renovação ceder a vez', async () => {
+  const { Ledger } = require('../lib/ledger');
+  const dir = tmp('apo-rot3-');
+  try {
+    const p = Object.create(ApotheosysProvider.prototype);
+    let starts = 0;
+    let release;
+    Object.assign(p, {
+      storageDir: dir,
+      session: { id: 'sess-cede' },
+      parent: null,
+      transcript: [],
+      lastUsageCtx: { used: 150000, size: 200000 },
+      engine: { kind: 'claude', sessionId: 's1' },
+      busy: false,
+      turnRunning: false,
+      queue: [],
+      permissions: new Map(),
+      agySubs: [],
+      agentLog: new Map(),
+      compacting: null,
+      _ledgerDraining: true,
+      _ledgerQueue: new Promise((r) => (release = r)),
+      output: { appendLine() {} },
+      post() {},
+      saveSession() {},
+      postContextStats() {},
+      start: async () => {
+        starts++;
+      },
+    });
+    new Ledger(path.join(dir, 'livro'), 'sess-cede').append({ user: 'a', answer: 'b' });
+    const run = p.rotateSession({ reason: 'rotate' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(p.compactBackground, true);
+    assert.equal(p.compactPhase, 'summary');
+    p.compactAbandoned = true; // o que prompt() faz quando o usuário manda algo nessa fase
+    release();
+    await run;
+    assert.equal(starts, 0);
+    assert.equal(p.handoff, undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1,5 +1,35 @@
 # Changelog
 
+## 2.12.0
+
+**Livro da conversa (fase 1 da memória que não se perde)**
+- Cada pedido e o que foi feito (resposta, arquivos alterados, comandos) ficam gravados no disco, fora da sessão da IA. Reiniciar o PC ou trocar de IA não apaga nada.
+- Estado vivo: objetivos, decisões em vigor (com a entrada de origem e os arquivos a que se aplicam), regras e pendências. Uma IA barata atualiza depois de cada pedido; uma decisão que muda fica marcada como substituída em vez de sumir.
+- Ferramentas novas para qualquer IA (Claude, Gemini, GPT): `conversa_estado`, `conversa_buscar`, `conversa_ler` e `conversa_arquivo`. A IA consulta só o trecho de que precisa, em vez de reler a conversa inteira.
+- `/context` mostra o tamanho do Livro e do Estado vivo. Para desligar: `apotheosys.livro.enabled`.
+- A IA barata atualiza em lote: os pedidos que chegam enquanto uma atualização roda vão todos na próxima chamada, em vez de formar fila. Ela também anota palavras-chave e sinônimos de cada pedido, e a busca passa a achar um pedido feito com outras palavras.
+- Apagar uma conversa apaga também o Livro dela.
+
+**Retomar sem recomeçar (fase 2)**
+- Diário do turno no disco: os passos do orquestrador e, de cada agente, a tarefa, o que já fez, os arquivos que mexeu e o resultado de quem terminou.
+- Se a IDE ou o PC cair, a retomada passa esse diário para a IA: agentes que terminaram não são refeitos, os interrompidos são relançados só com o que falta, e ela confere só os arquivos alterados, sem reler o projeto.
+- Na volta, a pergunta "continuar de onde parou?" ganhou "Desfazer o que ela mudou", que restaura os arquivos como estavam antes da tarefa interrompida.
+- Agentes em paralelo não editam mais o mesmo arquivo ao mesmo tempo (Claude): o primeiro fica com o arquivo enquanto estiver editando, e o outro recebe a orientação de deixar a mudança descrita no resumo para o orquestrador aplicar.
+
+**Árvore de agentes com orçamento (fase 3)**
+- Cada agente do Claude tem orçamento de passos (60), de contexto (120k tokens) e de tempo (25 min), em `apotheosys.agents.budget.*`. O contexto é lido do próprio agente, da última resposta dele.
+- Estourou: o agente ganha alguns passos para fechar o que está no meio e depois só pode responder, com o que ficou pronto e o que falta dividido em partes. O orquestrador cria agentes novos, de contexto limpo, para cada parte, em vez de um agente rodar 40 minutos relendo 200k tokens a cada passo.
+- O orquestrador foi orientado a mandar partes que caibam no orçamento e a não relançar a tarefa inteira quando um agente volta pelo orçamento.
+
+**Sessão rotativa (fase 4)**
+- Em vez de arrastar o histórico inteiro (cada pedido relia tudo) ou pagar um resumo, o Apotheosys renova a sessão da IA depois de 10 min sem uso (passado o cache, o próximo pedido releria tudo pelo preço cheio) ou quando o contexto passa de 80 mil tokens.
+- Antes de renovar, espera a atualização do Estado vivo em andamento (até 20 s), para o pacote não sair atrasado. Se você mandar algo nesse meio tempo, a renovação fica para depois. Agentes em segundo plano rodando também adiam a renovação.
+- `/voltar-sessao`: se a IA se perder depois de uma renovação, retoma a sessão anterior com o histórico completo, conta a ela o que veio depois e desliga a renovação automática naquela conversa.
+- A primeira mensagem da sessão nova leva o pacote do Livro: Estado vivo, resumo dos últimos pedidos, entradas antigas ligadas ao pedido atual (achadas pela busca) e a última troca completa. O resto a IA busca com `conversa_buscar`/`conversa_ler`.
+- Decisões presas ao arquivo: antes da primeira edição de um arquivo, o guarda do Claude mostra as decisões em vigor da conversa para ele. Uma sessão renovada não "esquece" o que você decidiu.
+- `/context` mostra quantas renovações houve e quantos tokens o primeiro pedido depois de cada uma deixou de reler. Configurável em `apotheosys.rotate.*`.
+- Replay offline (`node scripts/replay-rotacao.mjs`): relê as conversas reais do Claude Code da máquina e simula a política. Nos últimos 14 dias desta máquina (60 conversas, 1.636 pedidos): custo de entrada 79% menor.
+
 ## 2.11.1
 
 **Cotas que não se misturam**

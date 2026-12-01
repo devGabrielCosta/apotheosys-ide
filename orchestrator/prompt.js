@@ -79,6 +79,8 @@ function routingSection(routing, hasHelpers) {
     'Mostre o plano ao usuário numa lista curta: `1. <parte> · <IA/modelo> · <objetivo>`.\n' +
     '3. **Delegar.** Mande o pacote de cada agente (ver "Pacote de contexto"); partes independentes vão todas na mesma mensagem, em paralelo. ' +
     'O pacote é o ponto de partida: o agente ESTENDE o contexto sozinho, lendo e investigando o que mais precisar.\n' +
+    '   **Orçamento por agente.** Cada agente do Claude tem orçamento (passos, contexto e tempo) controlado pelo Apotheosys. Mande partes que caibam nele: melhor 3 agentes com partes pequenas do que 1 agente que roda 40 minutos relendo um contexto enorme. ' +
+    'Quando um agente voltar com o relatório de "ORÇAMENTO", não o relance com a tarefa inteira: crie agentes novos, um por parte que falta (em paralelo quando forem independentes), passando no pacote o que já ficou pronto.\n' +
     '4. **Integrar.** Junte os resultados, resolva conflitos, rode a verificação e, em mudança importante, peça revisão a outra IA só do diff. Responda ao usuário com o resultado, não com o relato de cada agente.\n' +
     '\n## Escolha da IA e do modelo de cada agente\n' +
     'Comece cada agente no degrau mais barato que dá conta da parte dele:\n' +
@@ -130,7 +132,8 @@ function editParallelSection(repos, lead, canEdit) {
     '## Edição em paralelo\n' +
     `${head}${wtTools}\n` +
     'Ao terminar, confira o `git diff --stat` e só os trechos que o agente apontou; não releia\n' +
-    'arquivos inteiros. Junte com git. Só abra o conteúdo de um conflito se ele existir.'
+    'arquivos inteiros. Junte com git. Só abra o conteúdo de um conflito se ele existir.\n' +
+    'Agentes paralelos na mesma pasta: dê a cada um arquivos diferentes. O Apotheosys barra um agente de editar um arquivo que outro está editando; quem é barrado diz no resumo o que falta naquele arquivo, e você aplica.'
   );
 }
 
@@ -236,6 +239,19 @@ function projectOrchestratorSection(singlePerProject) {
 }
 
 // Gemini e GPT com o conjunto enxuto de ferramentas: as menos usadas ficam dentro de *_outras
+// Livro da conversa: o registro de tudo o que foi pedido e feito, fora do contexto da IA
+function ledgerSection(ledger) {
+  if (!ledger) return '';
+  return (
+    '\n## Livro da conversa\n' +
+    'Tudo o que foi pedido e feito nesta conversa fica salvo no Livro, inclusive o que já saiu do seu contexto (depois de uma compactação, por exemplo). ' +
+    'Quando o pedido for curto ou depender do que veio antes ("pode", "faz aquilo", "e o outro?"), ou antes de mexer num arquivo já trabalhado, consulte: ' +
+    'conversa_estado (objetivos, decisões em vigor e pendências), conversa_buscar (procura por assunto), conversa_ler (entradas pelo número) e conversa_arquivo (o que já foi feito e decidido sobre um arquivo). ' +
+    'Não pergunte ao usuário o que já está no Livro, e não suponha: confira.\n' +
+    'O Apotheosys renova a sua sessão de tempos em tempos para não reler o histórico inteiro a cada pedido: quando isso acontece, a mensagem traz o Estado vivo e as últimas trocas, e o resto está no Livro. Busque lá só o que o pedido precisar.\n'
+  );
+}
+
 function leanToolsSection(lean, lead) {
   if (!lean || lead === 'claude') return '';
   return (
@@ -244,7 +260,7 @@ function leanToolsSection(lean, lead) {
   );
 }
 
-function orchestratorPrompt({ cwd, lead: rawLead, member, helpers: rawHelpers = {}, access, kb, repos, repoMap, routing, verify, ideControl, browser, singlePerProject, leanTools }) {
+function orchestratorPrompt({ cwd, lead: rawLead, member, helpers: rawHelpers = {}, access, kb, repos, repoMap, routing, verify, ideControl, browser, singlePerProject, leanTools, ledger }) {
   const unified = rawLead === 'unified';
   const lead = unified ? MEMBER_LEAD[member] || 'claude' : rawLead;
   const helpers = rawHelpers || {};
@@ -354,7 +370,7 @@ Um "não encontrei" com o que foi tentado é uma resposta válida; varrer o disc
 Nunca mande o agente procurar fora da pasta do projeto, a não ser que a tarefa peça.
 
 ${toolHygieneSection()}${editParallelSection(repos, lead, geminiCanEdit)}
-${unified ? unifiedSection(lead) : ''}${projectOrchestratorSection(singlePerProject)}${subagentsSection(lead)}${verifySection(verify, repoMap, hasGit)}${accessSection(access)}${knowledgeSection(kb, access)}${ideControlSection(ideControl)}${browserSection(browser)}${selfImproveSection(access, ideControl, kb)}${secretsSection(ideControl)}${leanToolsSection(leanTools, lead)}
+${unified ? unifiedSection(lead) : ''}${projectOrchestratorSection(singlePerProject)}${subagentsSection(lead)}${verifySection(verify, repoMap, hasGit)}${accessSection(access)}${knowledgeSection(kb, access)}${ideControlSection(ideControl)}${browserSection(browser)}${selfImproveSection(access, ideControl, kb)}${secretsSection(ideControl)}${leanToolsSection(leanTools, lead)}${ledgerSection(ledger)}
 ## Autonomia
 O usuário escolhe na aba e o valor chega no início da mensagem como [autonomia: X]. Vale até mudar.
 - perguntar: antes de criar agentes, mostre o plano em até 4 linhas (quem, motor, objetivo) e

@@ -11,6 +11,7 @@ const { orchestratorPrompt } = require('./orchestrator/prompt');
 const { PROVIDERS, run, fetchClaudeUsage, fetchGeminiUsage, groupGptModels, unifiedChoice } = require('./providers');
 const { UnifiedEngine } = require('./engines/unified');
 const { modelLabel } = require('./engines/agy-subagents');
+const { Ledger, ledgerUpdatePrompt, applyLedgerUpdate, rehydrationPack } = require('./lib/ledger');
 const { AccountStore, PROVIDERS: ACCOUNT_PROVIDERS, MACHINE: MACHINE_ACCOUNT, orderQueue, activeAccount, moveInQueue } = require('./accounts');
 // contas extras de Claude e GPT (uma lista para todas as janelas; a ordem de uso é de cada janela)
 // sob node --test, nunca o ~/.apotheosys de quem roda os testes
@@ -195,18 +196,30 @@ function nodeRuntime() {
 // shell (command + args), então funciona no Windows mesmo sem Git Bash. Sem "onFailure": esta versão
 // do Claude Code ignora o hook inteiro se o valor não for aceito. Erro no guarda libera a ferramenta
 // (ele mesmo trata as exceções). Desligável em apotheosys.guard.enabled.
-function guardSettingsFile(storageDir) {
-  if (vscode.workspace.getConfiguration('apotheosys').get('guard.enabled', true) === false) return null;
+// ledgerPtr: ponteiro do Livro da conversa deste chat, para o guarda lembrar as decisões presas a
+// um arquivo antes de editá-lo (cada chat tem o seu arquivo de settings)
+function guardSettingsFile(storageDir, ledgerPtr) {
+  const c = vscode.workspace.getConfiguration('apotheosys');
+  if (c.get('guard.enabled', true) === false) return null;
   try {
     const rt = nodeRuntime();
     const script = path.join(__dirname, 'mcp', 'hooks', 'guard.js');
+    // orçamento de cada subagente (passos, contexto, minutos); 0 desliga aquele limite
+    const big = 1e9;
+    const b = (k, d) => {
+      const v = Number(c.get(k, d));
+      return String(v > 0 ? v : big);
+    };
+    const args = [script, '--agent-steps', b('agents.budget.steps', 60), '--agent-ctx', b('agents.budget.contextTokens', 120000), '--agent-min', b('agents.budget.minutes', 25)];
+    if (ledgerPtr) args.push('--ledger', ledgerPtr);
     const settings = {
       hooks: {
-        PreToolUse: [{ matcher: 'Read|Grep|Glob|Bash|PowerShell', hooks: [{ type: 'command', command: rt.command, args: [script], timeout: 10 }] }],
+        // todas as ferramentas: o orçamento conta cada passo do subagente
+        PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: rt.command, args, timeout: 10 }] }],
       },
     };
     fs.mkdirSync(storageDir, { recursive: true });
-    const file = path.join(storageDir, 'guard-settings.json');
+    const file = path.join(storageDir, ledgerPtr ? `guard-settings-${path.basename(ledgerPtr, '.json')}.json` : 'guard-settings.json');
     const text = JSON.stringify(settings, null, 2);
     let cur = '';
     try {
@@ -1255,6 +1268,8 @@ class ApotheosysProvider {
       if (sub.status !== 'running' && entry.status === 'running') entry.endedAt = sub.lastAt || Date.now();
       entry.status = sub.status || 'running';
       this.agentLog.set(key, entry);
+      if (this.turnRunning && this.session && this.inflight)
+        this.inflight.agent(this.session.id, { id: key, role: entry.role, task: entry.task, engine: 'gemini', status: entry.status, activity: entry.activity });
     });
     this.trimAgentLog();
   }
@@ -1489,6 +1504,7 @@ class ApotheosysProvider {
 
   newSessionRecord() {
     this.session = this.store.create({ cwd: workspaceCwd(), orchestrator: this.orchestrator, orchestratorName: this.orchestratorName() });
+    this.writeLedgerPointer();
   }
 
   saveSession() {
@@ -1536,12 +1552,14 @@ class ApotheosysProvider {
     this.saveSession();
     this.stop();
     this.session = s;
+    this.writeLedgerPointer();
     this.transcript = s.transcript || [];
     this.lastUsageCtx = null;
     this.turnAudit = null;
     if (s.orchestrator && this.orchestratorChoices().some((c) => c.value === s.orchestrator)) this.orchestrator = s.orchestrator;
     this.pendingResume = { engines: s.engines || {} };
     this.handoff = null;
+    this.rotatedFrom = null;
     this.post({ type: 'reset' });
     this.setTitle(s.title || '');
     if (this.parent && this.singlePerProjectEnabled()) {
@@ -2463,6 +2481,31 @@ class ApotheosysProvider {
   // e se o modo edit consegue gravar no projeto (ver agy-probe.js). Duas chamadas curtas no flash.
   // Checkpoint sem git guarda o "antes" sob demanda: avisa cada arquivo que a IA vai editar
   // assim que a ferramenta aparece (tool_call chega antes de a edição rodar).
+  // Diário do turno (inflight.js): o que o orquestrador e cada agente já fizeram, para retomar sem
+  // recomeçar se a IDE cair. Passos só das chamadas novas; agentes a cada atualização.
+  noteDiary(u) {
+    if (!this.turnRunning || !this.session || !this.inflight) return;
+    const sid = this.session.id;
+    const a = this.agentLog.get(u.toolCallId);
+    if (a) {
+      const files = new Set(Array.isArray(u.subFiles) ? u.subFiles.filter((f) => typeof f === 'string') : []);
+      // resultado: o Claude manda em rawOutput.output; as engines ACP, em content
+      let result = '';
+      if (a.status !== 'running') {
+        if (u.rawOutput && typeof u.rawOutput.output === 'string') result = u.rawOutput.output.trim();
+        else if (Array.isArray(u.content))
+          result = u.content
+            .map((c) => (c && c.content && c.content.text) || (c && c.text) || '')
+            .join(' ')
+            .trim();
+      }
+      this.inflight.agent(sid, { id: a.id, role: a.role, task: a.task, engine: a.engine, status: a.status, activity: a.activity, files: [...files], result });
+      return;
+    }
+    if (u.sessionUpdate !== 'tool_call' || !u.title) return;
+    this.inflight.step(sid, `${u.kind || 'ferramenta'}: ${u.title}`);
+  }
+
   noteCheckpointFiles(u) {
     const cp = this.activeCheckpoint;
     if (!cp || !u) return;
@@ -2475,7 +2518,7 @@ class ApotheosysProvider {
     if (raw) ['file_path', 'path', 'notebook_path', 'target_file'].forEach((k) => typeof raw[k] === 'string' && raw[k] && files.add(raw[k]));
     for (const f of files) {
       try {
-        this.checkpoints.noteFile(cp.id, cp.cwd, path.isAbsolute(f) ? f : path.join(cp.cwd, f));
+        if (this.checkpoints.noteFile(cp.id, cp.cwd, path.isAbsolute(f) ? f : path.join(cp.cwd, f))) this.checkpoints.persistPending(cp.id);
       } catch (e) {
         this.output.appendLine(`[checkpoint] não guardei o antes de ${f}: ${e.message}`);
       }
@@ -2492,13 +2535,35 @@ class ApotheosysProvider {
       list.slice(1).forEach((x) => this.inflight.clear(x.sessionId));
       const title = e.text.replace(/\s+/g, ' ').slice(0, 80);
       const files = (e.files || []).length;
+      const agents = Object.values(e.agents || {});
+      const agentsDone = agents.filter((a) => a.status === 'done').length;
+      const agentsInfo = agents.length ? `, ${agents.length} ${agents.length === 1 ? 'agente' : 'agentes'} (${agentsDone} já ${agentsDone === 1 ? 'terminado' : 'terminados'})` : '';
+      // o ponto de restauração do turno ficou pela metade (a IDE caiu antes de fechar): fecha agora,
+      // para o "desfazer" funcionar daqui e pelo histórico do chat
+      let cpReady = false;
+      if (e.cpId) {
+        try {
+          const fin = await this.checkpoints.finalize(e.cpId, e.cwd || workspaceCwd());
+          cpReady = !!(fin && fin.ok !== false);
+        } catch (err) {
+          this.output.appendLine(`[retomar] ponto de restauração: ${err.message}`);
+        }
+      }
+      const opts = ['Continuar', 'Só abrir a conversa', ...(cpReady && files ? ['Desfazer o que ela mudou'] : []), 'Descartar'];
       const pick = await vscode.window.showInformationMessage(
-        `A IDE fechou no meio de uma tarefa: "${title}"${files ? ` (${files} ${files === 1 ? 'arquivo alterado' : 'arquivos alterados'})` : ''}. Continuar de onde parou?`,
-        'Continuar',
-        'Só abrir a conversa',
-        'Descartar'
+        `A IDE fechou no meio de uma tarefa: "${title}"${files ? ` (${files} ${files === 1 ? 'arquivo alterado' : 'arquivos alterados'}${agentsInfo})` : agentsInfo ? ` (${agentsInfo.slice(2)})` : ''}. Continuar de onde parou, com o diário do que já foi feito?`,
+        ...opts
       );
       this.inflight.clear(e.sessionId);
+      if (pick === 'Desfazer o que ela mudou') {
+        try {
+          const r = await this.checkpoints.undo(e.cpId, e.cwd || workspaceCwd());
+          vscode.window.showInformationMessage(r.ok ? 'Alterações da tarefa interrompida desfeitas.' : `Não deu para desfazer tudo: ${(r.errors || []).join('; ') || 'erro desconhecido'}`);
+        } catch (err) {
+          vscode.window.showWarningMessage(`Não deu para desfazer: ${err.message}`);
+        }
+        return;
+      }
       if (pick !== 'Continuar' && pick !== 'Só abrir a conversa') return;
       try {
         await this.focusChatSurface();
@@ -2964,6 +3029,19 @@ class ApotheosysProvider {
       `- Histórico: ${this.transcript.length} mensagens, ~${fmtK(tk(trChars))} tokens${handoff ? `, mais o resumo da última compactação (~${fmtK(tk(handoff))})` : ''}`,
       `- Regras ativas: ~${fmtK(tk(rules))} tokens`,
       `- Memórias já enviadas nesta conversa: ${this.sentMemoryIds ? this.sentMemoryIds.size : 0} (cada uma entra uma vez, curta)`,
+      (() => {
+        const led = this.ledger();
+        if (!led) return '- Livro da conversa: desligado ou ainda vazio';
+        const st = led.stateText();
+        return `- Livro da conversa: ${led.count()} entradas no disco (fora do contexto; a IA busca quando precisa), Estado vivo ~${fmtK(tk(st.length))} tokens`;
+      })(),
+      (() => {
+        const r = this.rotateConfig();
+        if (!r.enabled) return '- Sessão rotativa: desligada';
+        const s = (this.context && this.context.globalState.get('apotheosys.rotation', null)) || null;
+        const tot = s && s.count ? `; ${s.count} ${s.count === 1 ? 'renovação' : 'renovações'} até agora, ~${fmtK(s.saved)} tokens a menos no primeiro pedido depois de cada uma` : '';
+        return `- Sessão rotativa: renova depois de ${r.idleMinutes} min sem uso ou acima de ~${fmtK(r.maxTokens)} tokens${tot}`;
+      })(),
       `- Ferramentas: ${tools}`,
       `- Guarda de leitura do Claude: ${c.get('guard.enabled', true) !== false ? 'ligado' : 'desligado'}`,
       '',
@@ -2999,14 +3077,155 @@ class ApotheosysProvider {
     }
   }
 
+  // ---------- sessão rotativa ----------
+  // Em vez de arrastar o histórico inteiro (cada pedido relê tudo) ou pagar um resumo, o Apotheosys
+  // renova a sessão da IA e a próxima mensagem leva o pacote do Livro (Estado vivo, resumos, busca
+  // pelo pedido atual e a última troca). Renova quando o usuário fica fora além do cache da IA
+  // (o próximo pedido pagaria o histórico inteiro de novo) ou quando o contexto passa do teto.
+  rotateConfig() {
+    const c = config();
+    return {
+      enabled: c.get('rotate.enabled', true) !== false && c.get('livro.enabled', true) !== false,
+      idleMinutes: Math.max(1, Math.min(240, Number(c.get('rotate.idleMinutes', 10)) || 10)),
+      maxTokens: Math.max(20000, Number(c.get('rotate.maxTokens', 80000)) || 80000),
+      minTokens: Math.max(5000, Number(c.get('rotate.minTokens', 20000)) || 20000),
+    };
+  }
+
+  rotationReady() {
+    if (!this.rotateConfig().enabled || (this.parent && this.singlePerProjectEnabled())) return false;
+    if (this.session && this.session.noRotate) return false;
+    const led = this.ledger();
+    try {
+      return !!(led && led.count() > 0);
+    } catch {
+      return false;
+    }
+  }
+
+  contextTokens() {
+    return this.lastUsageCtx && this.lastUsageCtx.used ? this.lastUsageCtx.used : Math.round(this.estimateContextChars() / 3.5);
+  }
+
+  async rotateSession(o) {
+    if (this.compacting || this.engineBusy()) return;
+    const run = async () => {
+      this.clearIdleCompact();
+      this.clearPostTurnCompact();
+      // espera o Estado vivo do último pedido (até 20 s), para o pacote não sair atrasado. Se o
+      // usuário mandar algo nesse meio tempo, a renovação cede a vez (fica para depois do pedido)
+      this.compactBackground = true;
+      this.compactPhase = 'summary';
+      this.compactAbandoned = false;
+      await this.ledgerSettled(20000);
+      this.compactBackground = false;
+      this.compactPhase = 'apply';
+      if (this.compactAbandoned || this.engineBusy()) {
+        this.output.appendLine('[renovar] adiada: chegou um pedido novo');
+        return;
+      }
+      const before = this.contextTokens();
+      // a sessão de agora fica anotada: se a IA se perder depois da renovação, /voltar-sessao a retoma
+      const kind = this.engine && this.engine.kind;
+      const sid = this.engine && this.engine.sessionId;
+      this.rotatedFrom = sid ? { kind, sessionId: sid, transcript: this.transcript.slice(), at: Date.now(), lastN: this.ledgerCount() } : null;
+      const intro =
+        o.reason === 'idle'
+          ? `a sessão foi renovada pelo Apotheosys porque o usuário ficou ${o.idleMinutes} min fora (o histórico inteiro seria relido do zero)`
+          : 'a sessão foi renovada pelo Apotheosys porque o contexto ficou grande e cada pedido relia tudo';
+      this.handoff = { intro, rotate: true };
+      // a última troca fica no transcript para o caso de o Livro não estar disponível na hora
+      this.transcript = this.transcript.slice(-4);
+      this.lastUsageCtx = null;
+      this.turnsSinceCompact = 0;
+      this.unifiedFailover = false;
+      this.rotationPending = { before, at: Date.now() };
+      this.output.appendLine(`[renovar] ${o.reason}: contexto ~${Math.round(before / 1000)}k tokens; próximo pedido segue com o pacote do Livro`);
+      if (this.engine) await this.start(null, true);
+      this.saveSession();
+      this.postContextStats();
+      this.post({
+        type: 'note',
+        text: `Sessão renovada: o próximo pedido começa do Livro da conversa (Estado vivo e últimas trocas) em vez de reler ~${Math.round(before / 1000)} mil tokens de histórico.${this.rotatedFrom ? ' Se a IA se perder, /voltar-sessao retoma a sessão anterior com o histórico completo.' : ''}`,
+      });
+    };
+    this.compacting = run();
+    try {
+      await this.compacting;
+    } finally {
+      this.compacting = null;
+      this.compactBackground = false;
+      this.compactPhase = null;
+    }
+  }
+
+  ledgerCount() {
+    try {
+      const led = this.ledger();
+      return led ? led.count() : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  // /voltar-sessao: desfaz a última renovação. Retoma a sessão anterior da IA (histórico completo) e
+  // conta a ela o que foi conversado depois; a renovação automática fica desligada nesta conversa.
+  async undoRotation() {
+    const note = (text) => this.post({ type: 'note', text });
+    const prev = this.rotatedFrom;
+    if (!prev) return note('Não há renovação de sessão para desfazer nesta conversa.');
+    if (this.engineBusy() || this.compacting) return note('Aguarde o pedido atual terminar para voltar à sessão anterior.');
+    if (this.engine && this.engine.kind !== prev.kind) return note('A IA que orquestra mudou desde a renovação; não dá para voltar àquela sessão.');
+    let summary = '';
+    try {
+      const led = this.ledger();
+      const after = led ? led.entries().filter((e) => e.n > (prev.lastN || 0)) : [];
+      summary = after.map((e) => `Usuário: ${e.user.slice(0, 1500)}\nVocê: ${String(e.answer || '').slice(0, 2500)}`).join('\n\n');
+    } catch {}
+    this.rotatedFrom = null;
+    this.rotationPending = null;
+    this.transcript = prev.transcript;
+    if (this.session) this.session.noRotate = true;
+    this.silentDepth++;
+    try {
+      await this.start({ sessionId: prev.sessionId, resumed: true }, true);
+      this.resumedFrom = prev.sessionId;
+    } catch (e) {
+      note(`Não deu para retomar a sessão anterior: ${e.message}`);
+      return;
+    } finally {
+      this.silentDepth = Math.max(0, this.silentDepth - 1);
+    }
+    this.handoff = summary ? { intro: 'o usuário desfez uma renovação de sessão e você voltou para a sessão anterior. Isto foi conversado depois dela', summary } : null;
+    this.saveSession();
+    this.postContextStats();
+    note('Voltei para a sessão anterior, com o histórico completo. A renovação automática ficou desligada nesta conversa.');
+  }
+
+  // primeiro pedido depois de renovar: quanto contexto ele deixou de reler
+  noteRotationResult() {
+    const p = this.rotationPending;
+    if (!p || !this.lastUsageCtx || !this.lastUsageCtx.used) return;
+    this.rotationPending = null;
+    const saved = Math.max(0, p.before - this.lastUsageCtx.used);
+    const gs = this.context && this.context.globalState;
+    if (!gs) return;
+    const st = gs.get('apotheosys.rotation', null) || { count: 0, saved: 0, since: Date.now() };
+    st.count++;
+    st.saved += saved;
+    gs.update('apotheosys.rotation', st);
+  }
+
   scheduleIdleCompact() {
     this.clearIdleCompact();
     const cfg = this.autoCompactConfig();
-    if (!cfg.enabled || (this.parent && this.singlePerProjectEnabled())) return;
+    const rot = this.rotateConfig();
+    if ((!cfg.enabled && !rot.enabled) || (this.parent && this.singlePerProjectEnabled())) return;
+    const minutes = rot.enabled ? rot.idleMinutes : cfg.idleMinutes;
     this.idleCompactTimer = setTimeout(() => {
       this.idleCompactTimer = null;
       this.tryIdleCompact().catch((e) => this.output.appendLine(`[compactar] automático falhou: ${e.message}`));
-    }, cfg.idleMinutes * 60000);
+    }, minutes * 60000);
   }
 
   clearPostTurnCompact() {
@@ -3022,6 +3241,7 @@ class ApotheosysProvider {
   // - em qualquer IA, quando o contexto passa de compact.hardPercent ou compact.maxChars.
   postTurnCompactReason() {
     const cfg = this.autoCompactConfig();
+    if (this.rotationReady() && this.contextTokens() >= this.rotateConfig().maxTokens) return { reason: 'rotate', percent: this.contextPercent() };
     if (!cfg.enabled || this.transcript.length < 8) return null;
     const percent = this.contextPercent();
     const failoverActive = !!(this.fallback && this.orchestrator !== this.preferred) || !!this.unifiedFailover;
@@ -3051,6 +3271,9 @@ class ApotheosysProvider {
       this.pendingVerifyFix ||
       this.pendingSteer ||
       this.agySubs.some((x) => x.status === 'running') ||
+      // agentes em segundo plano do Claude Code morrem junto com a sessão: renovar ou compactar
+      // enquanto um deles roda jogaria fora o trabalho dele
+      [...(this.agentLog || new Map()).values()].some((a) => a.background && a.status === 'running') ||
       (po && !this.parent && (po.activeItem || po.queue.length))
     );
   }
@@ -3070,16 +3293,24 @@ class ApotheosysProvider {
     if (!this.engine || this.compacting || !this.engineIdleForCompact()) return;
     const why = this.postTurnCompactReason();
     if (!why) return;
+    // com o Livro, renovar sai mais barato que resumir (o Estado vivo já está pronto)
+    if (this.rotationReady()) return this.rotateSession({ reason: why.reason });
     await this.compactConversation({ auto: true, background: true, reason: why.reason, percent: why.percent });
   }
 
   async tryIdleCompact() {
     const cfg = this.autoCompactConfig();
-    if (!cfg.enabled || !this.engine || this.compacting) return;
+    const rot = this.rotateConfig();
+    if ((!cfg.enabled && !rot.enabled) || !this.engine || this.compacting) return;
     if (!this.engineIdleForCompact()) {
       this.scheduleIdleCompact();
       return;
     }
+    if (this.rotationReady()) {
+      if (this.contextTokens() >= rot.minTokens) await this.rotateSession({ reason: 'idle', idleMinutes: rot.idleMinutes });
+      return;
+    }
+    if (!cfg.enabled) return;
     if (this.transcript.length < 4) return;
     const percent = this.contextPercent();
     if (percent < cfg.threshold) return;
@@ -3898,6 +4129,7 @@ class ApotheosysProvider {
       browser: config().get('browser.enabled', true) !== false,
       singlePerProject: this.singlePerProjectEnabled(),
       leanTools: c.get('tools.lean', true) !== false,
+      ledger: c.get('livro.enabled', true) !== false,
     });
     this.lastSystemPromptLen = systemPrompt.length;
     const addDirsEnv = bridgeAccess.dirs.join('|');
@@ -3911,6 +4143,8 @@ class ApotheosysProvider {
       APO_SKILLS: kbc.skillsOn ? '1' : '0',
       APO_DISABLED_SKILLS: kbc.disabledSkills.join('|'),
       APO_SELF: selfAllowed ? '1' : '0',
+      // Livro da conversa: as ferramentas conversa_* leem a conversa aberta por este ponteiro
+      ...(c.get('livro.enabled', true) !== false ? { APO_LEDGER_POINTER: this.ledgerPointerFile() } : {}),
     };
     if (bridgeInfo && bridgeInfo.url && bridgeInfo.token) {
       apoServerEnv.APO_IDE_URL = bridgeInfo.url;
@@ -3971,7 +4205,7 @@ class ApotheosysProvider {
     const bridges = {
       claude: {
         file: 'claude-bridge.mjs',
-        env: { ...this.accountEnv('claude'), ...(guardSettingsFile(this.storageDir) ? { APO_GUARD_SETTINGS: guardSettingsFile(this.storageDir) } : {}), CLAUDE_PATH: PROVIDERS.claude.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv, APO_CONTEXT_FILE: this.bridgeContextFile(), APO_USAGE_FILE: this.bridgeUsageFile() },
+        env: { ...this.accountEnv('claude'), ...(guardSettingsFile(this.storageDir, this.guardLedgerPtr()) ? { APO_GUARD_SETTINGS: guardSettingsFile(this.storageDir, this.guardLedgerPtr()) } : {}), CLAUDE_PATH: PROVIDERS.claude.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv, APO_CONTEXT_FILE: this.bridgeContextFile(), APO_USAGE_FILE: this.bridgeUsageFile() },
       },
       gemini: {
         file: 'gemini-agy.mjs',
@@ -4051,6 +4285,7 @@ class ApotheosysProvider {
             browser: config().get('browser.enabled', true) !== false,
             singlePerProject: this.singlePerProjectEnabled(),
             leanTools: c.get('tools.lean', true) !== false,
+      ledger: c.get('livro.enabled', true) !== false,
           })),
         resume: resumeFrom && resumeFrom.sessionId,
         history: this.transcript,
@@ -4080,7 +4315,7 @@ class ApotheosysProvider {
         exe: { claude: c.get('claudePath'), codex: PROVIDERS.gpt.exe(c), agy: c.get('path'), agyc: c.get('path') },
         // conta da vez de cada IA nesta janela (lida de novo quando o membro reinicia)
         env: { claude: () => ({ ...nodeRuntime().env, ...this.accountEnv('claude') }), codex: () => this.accountEnv('gpt'), agy: () => this.accountEnv('gemini'), agyc: () => this.accountEnv('gemini') },
-        guardSettings: guardSettingsFile(this.storageDir),
+        guardSettings: guardSettingsFile(this.storageDir, this.guardLedgerPtr()),
         onModels: (id, list) => (id === 'codex' ? this.onGptModels(list) : null),
       });
       return engine;
@@ -4134,7 +4369,7 @@ class ApotheosysProvider {
         exe: c.get('claudePath'),
         // ELECTRON_RUN_AS_NODE: o hook do guarda roda com o Node da própria IDE
         env: { ...nodeRuntime().env, ...this.accountEnv('claude') },
-        guardSettings: guardSettingsFile(this.storageDir),
+        guardSettings: guardSettingsFile(this.storageDir, this.guardLedgerPtr()),
         mcpConfig: { mcpServers },
         allowedTools: [...bridgeIds.map((id) => `mcp__${id}__ask_${id}`), ...apoTools, ...ideTools, ...browserTools],
         tools,
@@ -4242,6 +4477,11 @@ class ApotheosysProvider {
       if (this.turnRunning && this.session && this.inflight) this.inflight.files(this.session.id, [...this.turnFiles]);
     }
     if (/^tool_call/.test(u.sessionUpdate || '')) this.noteCheckpointFiles(u);
+    // comandos do turno, para o Livro (uma vez por chamada)
+    if (u.sessionUpdate === 'tool_call' && u.kind === 'execute' && this.turnCommands && this.turnCommands.length < 30) {
+      const cmd = (u.rawInput && (u.rawInput.command || u.rawInput.CommandLine)) || u.title;
+      if (cmd) this.turnCommands.push(String(cmd).replace(/\s+/g, ' ').slice(0, 200));
+    }
     if (u.sessionUpdate === 'usage_update' && u.size) {
       this.lastUsageCtx = { used: u.used || 0, size: u.size };
       this.postContextStats();
@@ -4255,6 +4495,7 @@ class ApotheosysProvider {
       }
     }
     if (/^tool_call/.test(u.sessionUpdate) && u.toolCallId && (/^(agent|gemini|claude|gpt)$/.test(u.kind || '') || this.agentLog.has(u.toolCallId))) this.recordAgent(u);
+    if (/^tool_call/.test(u.sessionUpdate || '') && u.toolCallId) this.noteDiary(u);
     if (u.sessionUpdate === 'subagents_status') {
       this.recordSubagents(u.list || []);
       this.onSubagents(u.list || []);
@@ -4387,9 +4628,11 @@ class ApotheosysProvider {
       this.fallback = null;
     }
     this.handoff = null;
+    this.rotatedFrom = null;
     if (this.parent && this.singlePerProjectEnabled()) {
       this.transcript = [];
       this.session = null;
+      this.writeLedgerPointer();
       this.channelLabel = `Chat #${this.channelNumber}`;
       this.projectOrchestrator.updateChannelLabel(this.channelId, this.channelLabel);
       this.setTitle('');
@@ -4554,6 +4797,8 @@ class ApotheosysProvider {
       case 'context':
       case 'contexto':
         return note(this.contextReport());
+      case 'voltar-sessao':
+        return this.undoRotation();
       case 'compact':
       case 'compactar':
         // /compact <foco>: o resumo preserva isso com prioridade
@@ -5356,8 +5601,27 @@ class ApotheosysProvider {
     return true;
   }
 
-  handoffText() {
+  handoffText(userText) {
     if (!this.handoff) return '';
+    // sessão renovada: o pacote é montado agora, com o Estado vivo já atualizado e a busca no
+    // Livro feita com o pedido atual
+    if (this.handoff.rotate) {
+      const led = this.ledger();
+      let pack = '';
+      try {
+        pack = led ? rehydrationPack(led, userText || '') : '';
+      } catch (e) {
+        this.output.appendLine(`[renovar] pacote do Livro falhou: ${e.message}`);
+      }
+      if (pack) {
+        return (
+          `[Apotheosys: ${this.handoff.intro}. O histórico completo desta conversa está no Livro da conversa: ` +
+          'use conversa_buscar, conversa_ler e conversa_arquivo só se o pedido depender de algo que não está abaixo. ' +
+          'Não peça ao usuário para repetir o que está no Livro.]\n\n' +
+          `${pack}\n\n[Mensagem atual do usuário:]`
+        );
+      }
+    }
     if (this.handoff.summary) {
       return `[Apotheosys: ${this.handoff.intro}.]\n\n${this.handoff.summary}\n\n[Mensagem atual do usuário:]`;
     }
@@ -5530,6 +5794,145 @@ class ApotheosysProvider {
   // arquivo que os bridges ask_* leem para dar à IA consultada a conversa do usuário (só deste chat)
   // Gasto das pontes (ask_claude, ask_gpt, ask_gemini): cada chamada grava uma linha aqui e o turno
   // soma o que entrou desde o último. Sem isso o que os agentes gastam ficava fora dos números.
+// ---------- Livro da conversa ----------
+  ledgerDir() {
+    return path.join(this.storageDir, 'livro');
+  }
+
+  ledger() {
+    if (config().get('livro.enabled', true) === false || !this.session || !this.session.id) return null;
+    try {
+      return new Ledger(this.ledgerDir(), this.session.id);
+    } catch {
+      return null;
+    }
+  }
+
+  // o ponteiro e o settings do guarda são deste chat: saem junto com ele. Os que ficaram de uma
+  // janela que caiu são apagados na próxima ativação (pruneLedgerPointers)
+  removeLedgerPointer() {
+    const ptr = this._ledgerPtr;
+    if (!ptr) return;
+    this._ledgerPtr = null;
+    for (const f of [ptr, path.join(this.storageDir, `guard-settings-${path.basename(ptr, '.json')}.json`)]) {
+      try {
+        fs.rmSync(f, { force: true });
+      } catch {}
+    }
+  }
+
+  pruneLedgerPointers() {
+    const old = Date.now() - 3 * 86400000;
+    const scan = (dir, re) => {
+      try {
+        for (const f of fs.readdirSync(dir)) {
+          if (!re.test(f)) continue;
+          const full = path.join(dir, f);
+          if (fs.statSync(full).mtimeMs < old) fs.rmSync(full, { force: true });
+        }
+      } catch {}
+    };
+    scan(this.ledgerDir(), /^ptr-[\w-]+\.json$/);
+    scan(this.storageDir, /^guard-settings-ptr-[\w-]+\.json$/);
+  }
+
+  // apagar a conversa apaga também o Livro dela (pedidos, respostas, resumos e Estado vivo)
+  removeLedgerOf(sessionId) {
+    try {
+      new Ledger(this.ledgerDir(), sessionId).remove();
+    } catch (e) {
+      this.output.appendLine(`[livro] não apaguei o Livro de ${sessionId}: ${e.message}`);
+    }
+  }
+
+  guardLedgerPtr() {
+    return config().get('livro.enabled', true) !== false ? this.ledgerPointerFile() : '';
+  }
+
+  // arquivo que diz às ferramentas conversa_* qual conversa está aberta neste chat
+  ledgerPointerFile() {
+    if (!this._ledgerPtr) {
+      const dir = this.ledgerDir();
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+      } catch {}
+      this._ledgerPtr = path.join(dir, `ptr-${crypto.randomUUID()}.json`);
+    }
+    this.writeLedgerPointer();
+    return this._ledgerPtr;
+  }
+
+  writeLedgerPointer() {
+    if (!this._ledgerPtr) return;
+    try {
+      const id = this.session && this.session.id;
+      fs.writeFileSync(this._ledgerPtr, JSON.stringify(id ? { dir: this.ledgerDir(), id } : {}));
+    } catch {}
+  }
+
+  // fim de um pedido: entra no Livro e o Estado vivo é atualizado em segundo plano (IA barata)
+  recordLedger(userText, answer, engine) {
+    const led = this.ledger();
+    if (!led) return;
+    let entry;
+    try {
+      entry = led.append({ user: userText, answer, files: [...(this.turnFiles || [])], commands: this.turnCommands || [], engine: engine || (this.engine && this.engine.kind) });
+    } catch (e) {
+      this.output.appendLine(`[livro] não gravei a entrada: ${e.message}`);
+      return;
+    }
+    this.writeLedgerPointer();
+    // pedido trivial (resposta curta, nada alterado) não muda o Estado vivo: não gasta uma chamada
+    if (String(answer || '').length < 200 && !entry.files.length) return;
+    // Uma atualização leva ~1 min. Os pedidos que chegam enquanto ela roda esperam juntos e vão
+    // todos na próxima chamada (lote), em vez de formar uma fila de chamadas.
+    const root = this.parent || this;
+    if (!root._ledgerPending) root._ledgerPending = new Map();
+    const job = root._ledgerPending.get(led.file) || { led, ns: [] };
+    job.ns.push(entry.n);
+    root._ledgerPending.set(led.file, job);
+    if (root._ledgerDraining) return;
+    root._ledgerDraining = true;
+    root._ledgerQueue = (async () => {
+      try {
+        while (root._ledgerPending.size) {
+          const [key, next] = root._ledgerPending.entries().next().value;
+          root._ledgerPending.delete(key);
+          await this.updateLedgerState(next.led, next.ns);
+        }
+      } finally {
+        root._ledgerDraining = false;
+      }
+    })();
+  }
+
+  async updateLedgerState(led, ns) {
+    try {
+      const all = led.entries();
+      // lote grande (muitos pedidos seguidos): os mais recentes; os antigos ficam com o resumo provisório
+      const batch = ns
+        .slice(-6)
+        .map((n) => all.find((e) => e.n === n))
+        .filter(Boolean);
+      if (!batch.length) return;
+      const exes = await this.quickAiExes();
+      const j = await quickAI(ledgerUpdatePrompt(led.stateText(), batch), exes);
+      applyLedgerUpdate(led, j, batch);
+    } catch (e) {
+      this.output.appendLine(`[livro] Estado vivo não atualizado: ${e.message}`);
+    }
+  }
+
+  // espera a atualização do Estado vivo em andamento (com limite), para o pacote não sair atrasado
+  async ledgerSettled(maxMs) {
+    const root = this.parent || this;
+    if (!root._ledgerDraining || !root._ledgerQueue) return true;
+    let timer;
+    const done = await Promise.race([root._ledgerQueue.then(() => true), new Promise((r) => (timer = setTimeout(() => r(false), maxMs)))]);
+    clearTimeout(timer);
+    return done;
+  }
+
   bridgeUsageFile() {
     if (this._bridgeUsageFile) return this._bridgeUsageFile;
     const dir = path.join(this.storageDir, 'bridge-usage');
@@ -5767,6 +6170,7 @@ class ApotheosysProvider {
           const cpRes = await this.checkpoints.capture(cwd, { text: text.slice(0, 120) });
           cpId = cpRes && cpRes.id;
           this.activeCheckpoint = cpId ? { id: cpId, cwd } : null;
+          if (cpId && !fromOrchestrator && this.session && this.inflight) this.inflight.setCheckpoint(this.session.id, cpId);
         } catch (e) {
           this.output.appendLine(`[checkpoint] falha ao capturar: ${e.message}`);
         }
@@ -5792,6 +6196,7 @@ class ApotheosysProvider {
       let failovers = 0;
       let accountRotations = 0;
       this.turnFiles = new Set();
+      this.turnCommands = [];
       const resumeGone = async () => {
         this.output.appendLine('[sessões] a IA não achou a sessão antiga; seguindo com o resumo');
         this.resumedFrom = null;
@@ -5821,7 +6226,7 @@ class ApotheosysProvider {
           notes.push(`[Apotheosys: ${this.steerNote}]`);
         }
         if (this.handoff) {
-          const ht = this.handoffText();
+          const ht = this.handoffText(text);
           if (ht) notes.push(ht);
         }
         const hn = this.helperNote();
@@ -5906,6 +6311,8 @@ class ApotheosysProvider {
         this.transcript.push({ role: 'user', text }, { role: 'assistant', text: this.turnText.trim() });
         if (this.transcript.length > 60) this.transcript = this.transcript.slice(-60);
         if (!wasCancelled) this.turnsSinceCompact++;
+        this.recordLedger(text, this.turnText.trim(), res && res.engine);
+        this.noteRotationResult();
       }
       if (fromOrchestrator && this._activeRequester === this) this._selfTurnRecorded = true;
       let fin = null;
@@ -6248,6 +6655,7 @@ class ApotheosysProvider {
       const ok = await vscode.window.showWarningMessage(`Apagar a conversa "${e.item.label}"?`, { modal: true }, 'Apagar');
       if (ok === 'Apagar') {
         this.store.remove(e.item.id);
+        this.removeLedgerOf(e.item.id);
         qp.items = build();
         this.postRecent();
       }
@@ -6355,6 +6763,7 @@ ${isEditor ? '' : '<div id="tabstrip" class="tabstrip" role="tablist" aria-label
   dispose() {
     if (this.disposePromise) return this.disposePromise;
     this.removeBridgeContext();
+    this.removeLedgerPointer();
     clearTimeout(this.postSessionTimer);
     this.postSessionTimer = null;
     this.clearPostTurnCompact();
@@ -6477,6 +6886,7 @@ function activate(context) {
   provider.scheduleWorktreeSweep();
   provider.scheduleAgyProbe();
   provider.scheduleInflightCheck();
+  provider.pruneLedgerPointers();
   provider.noteVersionOnActivate();
   provider.scheduleUpdateCheck();
   provider
