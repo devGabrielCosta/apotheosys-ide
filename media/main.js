@@ -488,7 +488,7 @@
   }
 
   const KIND = { read: 'Ler', edit: 'Editar', delete: 'Apagar', move: 'Mover', search: 'Buscar', execute: 'Terminal', think: 'Pensar', fetch: 'Web', switch_mode: 'Modo', agent: 'Agente', gemini: 'Gemini', claude: 'Claude', gpt: 'GPT', other: 'Ferramenta' };
-  const STATUS = { pending: 'aguardando', in_progress: 'rodando', completed: 'feito', failed: 'falhou' };
+  const STATUS = { pending: 'aguardando', in_progress: 'rodando', completed: 'feito', failed: 'falhou', interrupted: 'interrompido' };
 
   function fileLink(p, line) {
     const a = el('a', 'loc', ICON_FILE + esc(basename(p)) + (line ? ':' + esc(line) : ''));
@@ -1035,6 +1035,8 @@
   function endTurn(m) {
     const stopReason = m.stopReason;
     closeThought();
+    // parado, com erro ou no limite: o que estava rodando não termina mais
+    if (turn && stopReason && stopReason !== 'end_turn') closeOpenTools(turn);
     const NOTE = { cancelled: 'Interrompido.', max_tokens: 'Parou no limite de tokens.', max_turn_requests: 'Parou no limite de passos.', refusal: 'O modelo recusou o pedido.' };
     if (turn && NOTE[stopReason]) turn.appendChild(el('div', 'note', esc(NOTE[stopReason])));
     if (turn && turn._flow) {
@@ -3007,11 +3009,14 @@
         return;
       }
       finalizePending();
+      // o último pedido não chegou ao fim (sem turnEnd): a conversa foi fechada no meio. Nada continua
+      // rodando; o que estava "rodando" fica como interrompido e o chat diz por quê.
+      if (turn) markUnfinished(turn);
       if (turn && turn._flow) {
         if (!flowMgr.agentCount(turn._flow)) {
           flowMgr.removeFlow(turn._flow);
           turn._flow = null;
-        } else flowMgr.finishFlow(turn._flow, 'cancelled');
+        } else flowMgr.finishFlow(turn._flow, 'interrupted');
       }
       finalizeCur();
       turn = cur = null;
@@ -3023,6 +3028,29 @@
     if ((events || []).length) add(el('div', 'note resumed', 'Conversa reaberta. Pode continuar de onde parou.'));
     archiveAfterReplay();
     restoreScrollForActive();
+  }
+
+  // ferramentas deste turno que ficaram "rodando" sem resposta: o turno acabou, elas não rodam mais.
+  // Agentes em segundo plano ficam de fora (seguem rodando depois do turno e avisam quando terminam).
+  function closeOpenTools(t) {
+    tools.forEach((x) => {
+      const st = x.data.status || 'pending';
+      if ((st !== 'pending' && st !== 'in_progress') || x.data.background || x.data.asyncAgent) return;
+      if (t && x.node && !t.contains(x.node)) return;
+      x.data.status = 'interrupted';
+      renderTool(x);
+    });
+  }
+
+  function markUnfinished(t) {
+    closeOpenTools(t);
+    t.appendChild(
+      el(
+        'div',
+        'note',
+        'Este pedido não terminou: a conversa foi fechada antes da resposta (a IDE fechou, a janela foi recarregada ou a IA parou). Nada está rodando agora. Para seguir de onde parou, mande "continua".'
+      )
+    );
   }
 
   function archiveAfterReplay() {

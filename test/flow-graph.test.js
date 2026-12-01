@@ -110,3 +110,19 @@ test('desenho: conversa reaberta marca como interrompido o agente em segundo pla
   assert.equal(f.nodes.get('vivo').status, 'running');
   assert.equal(f.nodes.get('morto').status, 'stopped');
 });
+
+test('desenho: pedido que não terminou (conversa fechada no meio) diz o motivo, e não "a pedido seu"', () => {
+  const { mgr, f } = loadFlow();
+  const t = { data: {}, node: fakeEl() };
+  update(t, { toolCallId: 'a1', kind: 'agent', status: 'in_progress', rawInput: { description: 'revisar' } });
+  mgr.agentNode(t, 'a1');
+  mgr.finishFlow(f, 'interrupted');
+  assert.equal(f.nodes.get('a1').status, 'stopped');
+  const fim = f.nodes.get('final');
+  assert.equal(fim.title, 'Interrompido');
+  assert.equal(fim.sub, 'a conversa foi fechada antes de terminar');
+  // parar de propósito continua dizendo que foi a pedido do usuário
+  const b = loadFlow();
+  b.mgr.finishFlow(b.f, 'cancelled');
+  assert.equal(b.f.nodes.get('final').sub, 'interrompido a pedido seu');
+});

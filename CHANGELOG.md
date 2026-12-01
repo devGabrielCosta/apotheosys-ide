@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.12.2
+
+**Correção**
+- Conversa reaberta cujo último pedido não terminou (IDE fechada, janela recarregada ou IA parada no meio) ficava mostrando "rodando" para sempre, e o fluxo dizia "interrompido a pedido seu". Agora o chat explica que o pedido não terminou, que nada está rodando e como seguir ("continua"). O que estava rodando aparece como interrompido.
+- Parar, erro ou limite no meio de um pedido também fecham as ferramentas que estavam rodando, em vez de deixá-las piscando.
+
 ## 2.12.1
 
 **Correção**

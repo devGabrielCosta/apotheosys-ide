@@ -495,8 +495,11 @@
       syncTimer();
     }
 
-    function finishFlow(f, stopReason, durationMs) {
+    function finishFlow(f, reason, durationMs) {
       if (!f) return;
+      // interrupted: a conversa foi fechada no meio (não foi o usuário que parou)
+      const interrupted = reason === 'interrupted';
+      const stopReason = interrupted ? 'cancelled' : reason;
       const root = f.nodes.get('root');
       if (!root) return;
       f.nodes.forEach((n) => {
@@ -513,12 +516,13 @@
       const finalSt = stopReason === 'error' ? 'failed' : stopReason === 'cancelled' ? 'stopped' : 'done';
       if (existingFinal) {
         existingFinal.title = stopReason === 'cancelled' ? 'Interrompido' : 'Resposta';
+        if (interrupted) existingFinal.sub = 'a conversa foi fechada antes de terminar';
         existingFinal.status = finalSt;
         paintNode(existingFinal);
       } else {
         const finalNode = makeNode(f, 'final', {
           title: stopReason === 'cancelled' ? 'Interrompido' : 'Resposta',
-          sub: stopReason === 'cancelled' ? 'interrompido a pedido seu' : 'síntese do orquestrador',
+          sub: interrupted ? 'a conversa foi fechada antes de terminar' : stopReason === 'cancelled' ? 'interrompido a pedido seu' : 'síntese do orquestrador',
           eng: deps.getEngineKind(),
           status: finalSt,
           final: true,
