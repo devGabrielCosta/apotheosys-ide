@@ -1631,8 +1631,20 @@ class ApotheosysProvider {
           this.saveForecastSoon();
           return forecastText(this.quotaForecast.forecast(k));
         };
-        if (five) out.push({ label: label ? `${label} · 5h` : 'Janela de 5h', utilization: five.utilization, exhausted: st.exhausted, until: untilText(st.until), forecast: st.exhausted ? '' : fc(five) });
-        if (week && !label) out.push({ label: 'Semana', utilization: week.utilization, exhausted: false, forecast: fc(week) });
+        // Cada linha mostra o estado DELA: a semana cheia não aparece como "5h sem cota". A cota do
+        // Claude via Antigravity (agy3p) é outra cota: não marca a linha do Gemini como sem cota.
+        const threshold = this.limitsConfig().threshold;
+        const nowS = Date.now() / 1000;
+        const full = (w) => !!w && w.utilization >= threshold && (!w.resetsAt || w.resetsAt > nowS);
+        const anyFull = full(five) || full(week);
+        const primary = key !== 'agy3p';
+        if (five) {
+          // trava sem janela cheia (a IA recusou por limite): aparece na linha de 5h
+          const ex = full(five) || (st.exhausted && !anyFull);
+          out.push({ label: label ? `${label} · 5h` : 'Janela de 5h', utilization: five.utilization, exhausted: ex, until: ex ? untilText(full(five) ? five.resetsAt : st.until) : '', forecast: ex ? '' : fc(five), primary });
+        }
+        if (week) out.push({ label: label ? `${label} · semana` : 'Semana', utilization: week.utilization, exhausted: full(week), until: full(week) ? untilText(week.resetsAt) : '', forecast: full(week) ? '' : fc(week), primary });
+        if (!five && !week && st.exhausted) out.push({ label: label || 'Limite', utilization: 1, exhausted: true, until: untilText(st.until), primary });
       });
       return out;
     };
@@ -2221,6 +2233,7 @@ class ApotheosysProvider {
     let five = null;
     let week = null;
     let extra = null;
+    let extraWeek = null;
     if (provider === 'gemini') {
       const groups = u.groups || [];
       const gem = groups.find((g) => /gemini/i.test(g.name)) || groups[0];
@@ -2228,11 +2241,12 @@ class ApotheosysProvider {
       five = pick(gem && gem.windows, 'five_hour');
       week = pick(gem && gem.windows, 'seven_day');
       extra = pick(other && other.windows, 'five_hour');
+      extraWeek = pick(other && other.windows, 'seven_day');
     } else {
       five = pick(u.windows, 'five_hour');
       week = pick(u.windows, 'seven_day');
     }
-    return { five, week, extra };
+    return { five, week, extra, extraWeek };
   }
 
   accountUsageOf(provider, id) {
@@ -2297,6 +2311,7 @@ class ApotheosysProvider {
         five: u ? u.five : null,
         week: u ? u.week : null,
         extra: u ? u.extra : null,
+        extraWeek: u ? u.extraWeek : null,
         ago: u ? timeAgo(new Date(u.at).toISOString()) : '',
       };
     });
@@ -4893,7 +4908,7 @@ class ApotheosysProvider {
 
   limitsConfig() {
     const c = config();
-    return { autoSwitch: c.get('limits.autoSwitch', true) !== false, threshold: Number(c.get('limits.threshold', 0.95)) || 0.95 };
+    return { autoSwitch: c.get('limits.autoSwitch', true) !== false, threshold: Number(c.get('limits.threshold', 0.99)) || 0.99 };
   }
 
   quota(key) {

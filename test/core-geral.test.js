@@ -891,3 +891,24 @@ test('leitura de uso acelera com o uso e desacelera até parar', () => {
   p._usageLastAct = now - 40 * 60000;
   assert.equal(p.usagePace(), null);
 });
+
+test('cotas separadas: Claude via Antigravity a 97% na semana ainda tem cota (padrão 99%) e não contamina o Gemini', () => {
+  const { quotaStatus } = require('../limits');
+  const now = Date.now() / 1000;
+  const sub = {
+    gemini: {
+      at: Date.now(),
+      groups: [
+        { name: 'Modelos Gemini', windows: [{ key: 'five_hour', utilization: 0.29, resetsAt: now + 3600 }, { key: 'seven_day', utilization: 0.09, resetsAt: now + 6 * 86400 }] },
+        { name: 'Claude e GPT (via Antigravity)', windows: [{ key: 'five_hour', utilization: 0, resetsAt: null }, { key: 'seven_day', utilization: 0.97, resetsAt: now + 8 * 3600 }] },
+      ],
+    },
+  };
+  assert.equal(quotaStatus('agy3p', { subUsage: sub, live: {}, forced: {}, threshold: 0.99 }).exhausted, false);
+  assert.equal(quotaStatus('gemini', { subUsage: sub, live: {}, forced: {}, threshold: 0.99 }).exhausted, false);
+  // Claude da assinatura travado não mexe nas cotas do Antigravity
+  const forced = { claude: { until: now + 3600, reason: 'limite', at: Date.now() } };
+  assert.equal(quotaStatus('claude', { subUsage: sub, live: {}, forced, threshold: 0.99 }).exhausted, true);
+  assert.equal(quotaStatus('agy3p', { subUsage: sub, live: {}, forced, threshold: 0.99 }).exhausted, false);
+  assert.equal(quotaStatus('gemini', { subUsage: sub, live: {}, forced, threshold: 0.99 }).exhausted, false);
+});

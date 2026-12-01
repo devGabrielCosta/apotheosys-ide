@@ -3,7 +3,7 @@
   "displayName": "Apotheosys",
   "description": "Central de IAs no VS Code: Claude, Gemini e GPT orquestrando agentes juntos, com regras, memória, skills e limites de uso.",
   "publisher": "matheus-local",
-  "version": "2.11.0",
+  "version": "2.11.1",
   "icon": "media/logo.png",
   "license": "MIT",
   "private": true,
@@ -449,10 +449,10 @@
         },
         "apotheosys.limits.threshold": {
           "type": "number",
-          "default": 0.95,
+          "default": 0.99,
           "minimum": 0.5,
           "maximum": 1,
-          "description": "A partir de quanto do limite (0 a 1) uma IA é tratada como esgotada. 0.95 = 95%."
+          "description": "A partir de quanto do limite (0 a 1) uma IA é tratada como esgotada. 0.99 = 99%. Antes disso ela segue em uso; a recusa por limite da própria IA também conta como esgotada."
         },
         "apotheosys.codexPath": {
           "type": "string",

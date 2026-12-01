@@ -155,7 +155,9 @@
           ['5h', x.five],
           ['Semana', x.week],
         ];
-        if (x.extra != null) rows.push(['Claude/GPT', x.extra]);
+        // cota separada do Claude/GPT pelo Antigravity: as duas janelas (a semana costuma ser a que enche)
+        if (x.extra != null) rows.push(['Claude/GPT · 5h', x.extra]);
+        if (x.extraWeek != null) rows.push(['Claude/GPT · semana', x.extraWeek]);
         rows.forEach(([label, v]) => {
           if (v == null) return;
           h += `<div class="lim-row acct-lim"><span>${esc(label)}</span><span>${esc(pct(v))}</span></div>${barHtml(clamp01(v))}`;

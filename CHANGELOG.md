@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.11.1
+
+**Cotas que não se misturam**
+- A cota do Claude pelo Antigravity não marca mais o Gemini como sem cota (e vice-versa): cada IA mostra "sem cota" só pela cota principal dela, e cada linha (5h e semana) mostra o próprio estado.
+- A semana do Claude/GPT pelo Antigravity aparece na Central e nos cartões de conta (antes só a janela de 5h, que costuma estar vazia).
+- "Sem cota" só quando a cota acaba de fato: o padrão de `apotheosys.limits.threshold` subiu de 95% para 99%. Antes, 97% já aparecia como esgotado.
+
 ## 2.11.0
 
 **Atualizar direto da IDE**

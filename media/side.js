@@ -118,7 +118,8 @@
       const stCls = off ? 'off' : esc(String(p.status || 'unknown').replace(/[^\w-]/g, ''));
       const pid = esc(p.id);
       const limits = Array.isArray(p.limits) ? p.limits : [];
-      const outLim = !off && p.status === 'connected' ? limits.find((l) => l && l.exhausted) : null;
+      // só a cota principal da IA marca a linha dela como sem cota (o Claude via Antigravity é outra cota)
+      const outLim = !off && p.status === 'connected' ? limits.find((l) => l && l.exhausted && l.primary !== false) : null;
       const stText = off ? 'desligado' : outLim ? 'sem cota' + (outLim.until ? ', volta ' + outLim.until : '') : ST[p.status] || p.status;
       h += `<div class="ia${off ? ' off' : ''}${outLim ? ' out' : ''}"><div class="ia-row"><span class="acct-dot st-${outLim ? 'out' : stCls}"></span><b>${esc(p.name)}</b><span class="ia-st${outLim ? ' q-out' : ''}">${esc(stText)}</span>`;
       if (p.status === 'connected') {
