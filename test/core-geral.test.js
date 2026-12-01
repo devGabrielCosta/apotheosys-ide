@@ -1202,3 +1202,70 @@ test('atropelo: "enviar" com a IA ainda respondendo vai para a fila, não entra 
   assert.deepEqual(toSender, [{ type: 'retractUser', text: 'manda por cima' }]);
   assert.ok(posts.some((m) => m.type === 'busy' && m.busy === true));
 });
+
+test('regra: resposta que acaba com agente rodando segura o chat; quando eles terminam, a IA é chamada para juntar', async () => {
+  const p = Object.create(ApotheosysProvider.prototype);
+  const posts = [];
+  const prompts = [];
+  Object.assign(p, {
+    busy: true,
+    turnRunning: false,
+    autoTurn: null,
+    agySubs: [{ id: 's1', role: 'Canais e Campanhas', status: 'running' }],
+    agentLog: new Map(),
+    runningAgents: new Map(),
+    output: { appendLine() {} },
+    post: (m) => posts.push(m),
+    hub: { schedule() {} },
+    subLimits: () => ({}),
+    subWarned: new Set(),
+    prompt: async (text, a, l, i, opts) => prompts.push({ text, opts }),
+  });
+  assert.equal(p.holdForAgents(), true);
+  assert.equal(p.busy, true, 'o chat tem que continuar ocupado');
+  assert.match(posts.pop().text, /Esperando o agente terminar/);
+  // subagente ainda rodando: nada acontece
+  p.onSubagents([{ id: 's1', role: 'Canais e Campanhas', status: 'running' }]);
+  assert.equal(p.agentHold.timer, null);
+  // terminou: espera uns segundos para a IA continuar sozinha; não continuou, a IDE chama
+  p.onSubagents([{ id: 's1', role: 'Canais e Campanhas', status: 'done' }]);
+  assert.ok(p.agentHold.timer);
+  p.releaseAgentHold();
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0].text, /todos os agentes que você lançou terminaram/);
+  assert.equal(p.agentHold, null);
+
+  // Claude: a IA continuou sozinha antes do tempo: a espera só é solta, sem chamar de novo
+  prompts.length = 0;
+  p.agySubs = [];
+  p.agentLog.set('bg1', { id: 'bg1', background: true, status: 'running' });
+  assert.equal(p.holdForAgents(), true);
+  p.agentLog.get('bg1').status = 'done';
+  p.checkAgentHold();
+  Object.assign(p, { turnText: '', clearIdleCompact() {}, clearPostTurnCompact() {} });
+  p.onAutonomousTurn({ sessionUpdate: 'autonomous_turn', phase: 'start' });
+  assert.equal(p.agentHold, null);
+  p.releaseAgentHold();
+  assert.equal(prompts.length, 0);
+});
+
+test('regra: Parar durante a espera encerra os agentes e libera o chat', () => {
+  const p = Object.create(ApotheosysProvider.prototype);
+  const killed = [];
+  const posts = [];
+  Object.assign(p, {
+    busy: true,
+    agySubs: [{ id: 's1', status: 'running' }, { id: 's2', status: 'done' }],
+    agentLog: new Map(),
+    output: { appendLine() {} },
+    post: (m) => posts.push(m),
+    killSubagent: async (id) => killed.push(id),
+    drainNext() {},
+  });
+  p.holdForAgents();
+  p.cancelLocalEngine();
+  assert.deepEqual(killed, ['s1']);
+  assert.equal(p.busy, false);
+  assert.equal(p.agentHold, null);
+  assert.ok(posts.some((m) => m.type === 'busy' && m.busy === false));
+});

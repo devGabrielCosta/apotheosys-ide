@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.12.5
+
+**Regra: o orquestrador não responde com agente rodando**
+- Se a resposta da IA principal acaba com agente ainda trabalhando, o chat continua ocupado (o que você mandar entra na fila). Quando os agentes terminam, a IA é chamada de volta para juntar os resultados, verificar e responder. Vale para os subagentes do Gemini, que sempre rodam soltos, e para o Claude.
+- No Claude, o guarda recusa lançar agente em segundo plano: os agentes rodam em primeiro plano (vários na mesma mensagem rodam em paralelo) e a resposta só sai depois que eles entregam.
+- Parar durante a espera encerra os agentes que ainda rodam e libera o chat.
+
+**Testes**
+- Os testes rodam numa pasta temporária própria, apagada no fim. Antes, pastas deixadas por eles (algumas com uma cópia do node.exe) se acumulavam a cada rodada e chegaram a encher o disco C:.
+
 ## 2.12.4
 
 **Uma mensagem de cada vez**

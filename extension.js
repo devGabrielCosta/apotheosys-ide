@@ -1251,6 +1251,7 @@ class ApotheosysProvider {
     }
     this.agentLog.set(u.toolCallId, entry);
     this.trimAgentLog();
+    if (done) this.checkAgentHold();
   }
 
   recordSubagents(list) {
@@ -2485,6 +2486,68 @@ class ApotheosysProvider {
   // termina: recebe o aviso, integra e responde). Para a IDE é uma resposta como outra qualquer:
   // mostra que está trabalhando, segura o que o usuário mandar até ela acabar, fecha a resposta no
   // chat e guarda no histórico e no Livro.
+  // ---------- regra: o orquestrador não fecha a resposta com agente rodando ----------
+  // A resposta da IA acabou, mas ainda há agentes trabalhando (subagentes do Gemini sempre rodam
+  // soltos; agente do Claude em segundo plano, se escapar do guarda). O chat continua ocupado: o que
+  // o usuário mandar entra na fila. Quando os agentes terminam, a IA é chamada de volta para juntar
+  // os resultados e responder (o Claude costuma continuar sozinho; aí basta soltar a espera).
+  agentsRunning() {
+    const subs = (this.agySubs || []).filter((x) => x.status === 'running').length;
+    const bg = [...(this.agentLog || new Map()).values()].filter((a) => a.background && a.status === 'running').length;
+    return subs + bg;
+  }
+
+  holdForAgents() {
+    const n = this.agentsRunning();
+    if (!n) return false;
+    this.agentHold = { since: Date.now(), timer: null };
+    this.output.appendLine(`[agentes] resposta acabou com ${n} agente(s) rodando; esperando para juntar os resultados`);
+    this.post({ type: 'note', text: `Esperando ${n === 1 ? 'o agente terminar' : `os ${n} agentes terminarem`} para fechar a resposta. O que você mandar agora entra logo depois.` });
+    return true;
+  }
+
+  checkAgentHold() {
+    const h = this.agentHold;
+    if (!h || h.timer || this.agentsRunning()) return;
+    // alguns segundos para a IA continuar sozinha (o Claude faz isso ao receber o aviso)
+    h.timer = setTimeout(() => this.releaseAgentHold(), 8000);
+    if (h.timer.unref) h.timer.unref();
+  }
+
+  clearAgentHold() {
+    if (!this.agentHold) return;
+    clearTimeout(this.agentHold.timer);
+    this.agentHold = null;
+  }
+
+  releaseAgentHold() {
+    if (!this.agentHold) return;
+    this.clearAgentHold();
+    // a IA já está juntando os resultados sozinha
+    if (this.autoTurn || this.turnRunning) return;
+    this.busy = false;
+    this.post({ type: 'note', text: 'Os agentes terminaram. Juntando os resultados…' });
+    this.prompt(
+      '[Apotheosys: todos os agentes que você lançou terminaram. Junte o que eles entregaram (os relatórios chegaram para você), rode a verificação e responda ao usuário com o resultado final, curto.]',
+      false,
+      null,
+      [],
+      { agentFollowUp: true }
+    ).catch((e) => this.postError(e));
+  }
+
+  // Parar durante a espera: encerra os agentes que ainda rodam e libera o chat
+  cancelAgentHold() {
+    if (!this.agentHold) return false;
+    this.clearAgentHold();
+    (this.agySubs || []).filter((x) => x.status === 'running').forEach((s) => this.killSubagent(s.id, true).catch(() => {}));
+    this.busy = false;
+    this.post({ type: 'busy', busy: false });
+    this.post({ type: 'note', text: 'Parei de esperar: os agentes que ainda rodavam foram encerrados.' });
+    this.drainNext({ wasCancelled: true });
+    return true;
+  }
+
   flushDeferredAuto() {
     const list = this.autoDeferred;
     this.autoDeferred = null;
@@ -2496,6 +2559,7 @@ class ApotheosysProvider {
     if (u.phase === 'start') {
       // pedido nosso em andamento: não é resposta autônoma para a IDE
       if (this.turnRunning || this.autoTurn) return;
+      this.clearAgentHold();
       this.autoTurn = { start: Date.now() };
       this.turnText = '';
       this.turnFiles = new Set();
@@ -4673,6 +4737,7 @@ class ApotheosysProvider {
     this.runningAgents.clear();
     // a resposta que a IA tinha começado sozinha morre junto com a engine
     this.autoDeferred = null;
+    this.clearAgentHold();
     if (this.autoTurn) {
       this.autoTurn = null;
       this.post({ type: 'turnEnd', stopReason: 'cancelled' });
@@ -5133,6 +5198,7 @@ class ApotheosysProvider {
 
   onSubagents(list) {
     this.agySubs = list;
+    this.checkAgentHold();
     for (const [id, isAsync] of this.runningAgents) if (isAsync) this.runningAgents.delete(id);
     const lim = this.subLimits();
     list.forEach((sub) => {
@@ -5753,6 +5819,7 @@ class ApotheosysProvider {
   }
 
   cancelLocalEngine() {
+    if (this.cancelAgentHold()) return;
     // a engine pode estar sendo trocada (failover) ou ainda subindo: o turno confere isto antes
     // de cada envio, então o Parar não se perde
     if (this.turnRunning) this.cancelPending = true;
@@ -6512,12 +6579,18 @@ class ApotheosysProvider {
       this.cancelPending = false;
       if (!fromOrchestrator) {
         if (this.session && this.inflight) this.inflight.clear(this.session.id);
-        this.busy = false;
-        this.post({ type: 'busy', busy: false });
         this.saveSession();
-        // a resposta que uma IA começou sozinha durante este pedido aparece agora, separada
-        this.flushDeferredAuto();
-        this.drainNext({ wasCancelled, hadError });
+        if (!wasCancelled && !hadError && this.holdForAgents()) {
+          // agentes ainda rodando: o chat segue ocupado até eles entregarem (ver holdForAgents)
+          this.flushDeferredAuto();
+          this.checkAgentHold();
+        } else {
+          this.busy = false;
+          this.post({ type: 'busy', busy: false });
+          // a resposta que uma IA começou sozinha durante este pedido aparece agora, separada
+          this.flushDeferredAuto();
+          this.drainNext({ wasCancelled, hadError });
+        }
       }
       if (!hadError && !wasCancelled) this.schedulePostTurnCompact();
     }

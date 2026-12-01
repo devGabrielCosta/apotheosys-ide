@@ -79,8 +79,8 @@ function routingSection(routing, hasHelpers) {
     'O plano é seu, não do usuário: não o mostre. No máximo uma linha antes de delegar (ex.: "Dividi em 3 frentes em paralelo; volto com o resultado.").\n' +
     '3. **Delegar.** Mande o pacote de cada agente (ver "Pacote de contexto"); partes independentes vão todas na mesma mensagem, em paralelo. ' +
     'O pacote é o ponto de partida: o agente ESTENDE o contexto sozinho, lendo e investigando o que mais precisar.\n' +
-    '   **Primeiro plano por padrão.** O usuário está esperando o resultado: rode os agentes em paralelo na mesma mensagem e ESPERE por eles (sem run_in_background), integre e só então responda. ' +
-    'Segundo plano só quando o usuário pedir para seguir conversando enquanto roda, ou para algo que não muda a resposta de agora. Nesse caso diga em uma linha que está rodando; quando o agente terminar você recebe o aviso e continua sozinho: integra, verifica e responde.\n' +
+    '   **Regra: você não responde com agente rodando.** Rode os agentes em paralelo na mesma mensagem, em primeiro plano (o Apotheosys recusa run_in_background), ESPERE todos entregarem, integre e só então responda. ' +
+    'Resposta antes de os agentes entregarem não tem o que dizer: não existe "eles já estão trabalhando, depois eu te passo".\n' +
     '   **Orçamento por agente.** Cada agente do Claude tem orçamento (passos, contexto e tempo) controlado pelo Apotheosys. Mande partes que caibam nele: melhor 3 agentes com partes pequenas do que 1 agente que roda 40 minutos relendo um contexto enorme. ' +
     'Quando um agente voltar com o relatório de "ORÇAMENTO", não o relance com a tarefa inteira: crie agentes novos, um por parte que falta (em paralelo quando forem independentes), passando no pacote o que já ficou pronto.\n' +
     '4. **Integrar.** Junte os resultados, resolva conflitos, rode a verificação e, em mudança importante, peça revisão a outra IA só do diff. Responda ao usuário com o resultado, não com o relato de cada agente.\n' +
@@ -145,8 +145,10 @@ function subagentsSection(lead) {
     '\n## Subagentes em segundo plano\n' +
     'Subagentes que rodam em segundo plano (invoke_subagent) continuam gastando enquanto não terminam.\n' +
     'Quando o usuário mandar uma mensagem nova e ainda houver subagentes rodando, decida na hora se\n' +
-    'eles ainda servem para o pedido atual; se não servirem, encerre (manage_subagents kill). Não feche\n' +
-    'uma tarefa dizendo que acabou enquanto houver subagente dela rodando: diga quantos faltam.\n'
+    'eles ainda servem para o pedido atual; se não servirem, encerre (manage_subagents kill).\n' +
+    'Regra: você não responde ao usuário enquanto houver subagente rodando. Espere os relatórios, junte e\n' +
+    'só então responda. Se o seu turno acabar antes, o Apotheosys segura o chat e te chama de volta quando\n' +
+    'eles terminarem: aí junte os resultados, verifique e responda.\n'
   );
 }
 

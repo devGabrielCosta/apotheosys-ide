@@ -197,6 +197,15 @@ function checkBudget(j, budget, now, ctxOverride) {
   return `ORÇAMENTO: este agente chegou a ${why}. Cada passo a mais relê todo esse contexto e fica caro. Você tem mais ${b.grace} chamadas só para deixar o que está no meio consistente (pode repetir esta, se for indispensável); depois responda com o relatório final: (1) o que ficou pronto, com arquivos; (2) o que falta, dividido em partes independentes, cada uma com objetivo, arquivos e critério de pronto. Não tente terminar tudo: o orquestrador distribui o resto entre agentes novos.`;
 }
 
+// ---------- agente sempre em primeiro plano ----------
+// Regra do Apotheosys: o orquestrador não responde enquanto houver agente rodando. Agente em segundo
+// plano deixa a resposta sair antes de ele entregar o trabalho, então é recusado: o orquestrador
+// lança em primeiro plano (vários na mesma mensagem rodam em paralelo), espera e só então responde.
+function checkBackgroundAgent(tool, ti) {
+  if (!/^(Agent|Task)$/.test(tool) || !ti || ti.run_in_background !== true) return null;
+  return 'No Apotheosys os agentes rodam em primeiro plano: você não responde ao usuário antes de eles entregarem o trabalho. Repita esta chamada sem run_in_background (para rodar vários em paralelo, mande todos na mesma mensagem), espere os resultados, integre e só então responda.';
+}
+
 function argValue(argv, flag) {
   const i = (argv || []).indexOf(flag);
   return i >= 0 ? argv[i + 1] || '' : '';
@@ -248,6 +257,12 @@ function main(input, argv) {
       deny(over);
       return;
     }
+  }
+
+  const bg = checkBackgroundAgent(tool, ti);
+  if (bg) {
+    deny(bg);
+    return;
   }
 
   if (EDITORS.test(tool)) {
@@ -331,4 +346,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { checkShell, checkLock, checkBudget, checkDecisions, budgetFromArgs, agentContext, main, PRIVATE };
+module.exports = { checkShell, checkLock, checkBudget, checkDecisions, checkBackgroundAgent, budgetFromArgs, agentContext, main, PRIVATE };

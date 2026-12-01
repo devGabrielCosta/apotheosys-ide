@@ -112,3 +112,11 @@ test('orçamento lê o contexto real do agente no transcript dele', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('regra: guarda recusa agente em segundo plano e deixa o de primeiro plano', () => {
+  const { checkBackgroundAgent } = require('../mcp/hooks/guard');
+  assert.match(checkBackgroundAgent('Agent', { prompt: 'x', run_in_background: true }), /primeiro plano/);
+  assert.match(checkBackgroundAgent('Task', { prompt: 'x', run_in_background: true }), /sem run_in_background/);
+  assert.equal(checkBackgroundAgent('Agent', { prompt: 'x' }), null);
+  assert.equal(checkBackgroundAgent('Bash', { command: 'npm test', run_in_background: true }), null); // comando em segundo plano não é agente
+});
