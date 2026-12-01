@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.12.1
+
+**Correção**
+- O desenho do fluxo de agentes mostrava "concluído" 6 s depois do fim da resposta, com um agente do Claude ainda rodando em segundo plano. Agora o agente aparece rodando até avisar que terminou. Se a IA que o rodava for encerrada (conversa reaberta, IA reiniciada), ele aparece como interrompido, e não rodando para sempre.
+
 ## 2.12.0
 
 **Livro da conversa (fase 1 da memória que não se perde)**

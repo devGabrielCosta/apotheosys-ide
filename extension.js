@@ -1367,7 +1367,7 @@ class ApotheosysProvider {
       this.postRecent();
       this.postMentions();
       if (this.session && Array.isArray(this.session.events) && this.session.events.length) {
-        target.postMessage({ type: 'replay', events: this.session.events, live: !!this.busy });
+        target.postMessage({ type: 'replay', events: this.session.events, live: !!this.busy, liveAgents: this.liveBackgroundAgents() });
       }
       if (this.engine || (this.parent && this.singlePerProjectEnabled())) target.postMessage({ type: 'status', state: 'ready' });
       target.postMessage({ type: 'busy', busy: !!this.busy });
@@ -3538,7 +3538,7 @@ class ApotheosysProvider {
         } else if (this.engine) {
           this.postSession();
           if (this.session && Array.isArray(this.session.events) && this.session.events.length && senderWebview) {
-            senderWebview.postMessage({ type: 'replay', events: this.session.events, live: !!this.busy });
+            senderWebview.postMessage({ type: 'replay', events: this.session.events, live: !!this.busy, liveAgents: this.liveBackgroundAgents() });
           }
           if (this.agySubs.length && senderWebview) senderWebview.postMessage(this.subagentsMsg());
           this.post({ type: 'status', state: 'ready' });
@@ -4531,20 +4531,32 @@ class ApotheosysProvider {
     this.post({ type: 'update', update: u });
   }
 
+  // ids dos agentes em segundo plano que a IA de agora ainda está rodando (para o desenho do chat)
+  liveBackgroundAgents() {
+    return [...(this.agentLog || new Map()).values()].filter((a) => a.background && a.status === 'running').map((a) => a.id);
+  }
+
+  // agentes em segundo plano do Claude Code morrem junto com o processo dele: não podem ficar
+  // "rodando" para sempre no painel nem no desenho do chat
+  markBackgroundKilled() {
+    let any = false;
+    for (const a of (this.agentLog || new Map()).values()) {
+      if (a.background && a.status === 'running') {
+        a.status = 'killed';
+        a.endedAt = Date.now();
+        any = true;
+        this.post({ type: 'update', update: { sessionUpdate: 'tool_call_update', toolCallId: a.id, status: 'failed', rawOutput: { output: 'Interrompido: a IA que rodava este agente foi encerrada.' } } });
+      }
+    }
+    if (any) this.scheduleSideViews();
+  }
+
   onEngineExit(engine, info) {
     if (engine !== this.engine) return;
     this.output.appendLine(`[motor] encerrou: ${info}`);
     this.engine = null;
     this.failPermissions();
-    // agentes em segundo plano do Claude Code morrem junto com o processo dele: não podem ficar
-    // "rodando" para sempre no painel
-    for (const a of this.agentLog.values()) {
-      if (a.background && a.status === 'running') {
-        a.status = 'killed';
-        a.endedAt = Date.now();
-      }
-    }
-    this.scheduleSideViews();
+    this.markBackgroundKilled();
     // com turno em andamento, o prompt pendente é rejeitado pela engine e o próprio turno
     // libera busy no finally (e pode retomar ou trocar de IA); soltar aqui abriria um prompt paralelo
     if (this.turnRunning || this.swapDepth) {
@@ -4585,7 +4597,10 @@ class ApotheosysProvider {
     const engine = this.engine;
     this.engine = null;
     if (!this.swapDepth) this.busy = false;
-    if (engine) engine.dispose();
+    if (engine) {
+      this.markBackgroundKilled();
+      engine.dispose();
+    }
   }
 
   // Sobe uma engine nova no meio de um turno sem abrir a janela em que busy fica falso.

@@ -423,7 +423,9 @@
         else if (!n.end) n.start = Math.min(n.start, Date.now() - s.durationMs);
       }
       let st = d.status === 'completed' ? 'done' : d.status === 'failed' ? 'failed' : 'running';
-      if (d.asyncAgent && st === 'done' && !t.returned) st = 'running';
+      // Gemini (invoke_subagent): a chamada "conclui" na hora e o subagente segue; o fim vem pelo leitor
+      // do agy. Agente em segundo plano do Claude: o fim vem pelo próprio aviso de conclusão (vale)
+      if (d.asyncAgent && !d.background && st === 'done' && !t.returned) st = 'running';
       if (st !== 'running' && !n.end) n.end = s.durationMs ? n.start + s.durationMs : Date.now();
       n.status = st;
       paintNode(n);
@@ -482,7 +484,8 @@
     function subagentsReturned(f) {
       if (!f) return;
       f.nodes.forEach((n) => {
-        if (n.tool && n.tool.data.asyncAgent && !n.tool.returned && !n.subId) {
+        // agente em segundo plano do Claude não "volta" junto com o turno: termina quando avisar
+        if (n.tool && n.tool.data.asyncAgent && !n.tool.data.background && !n.tool.returned && !n.subId) {
           n.tool.returned = true;
           agentNode(n.tool, n.id);
         }
@@ -497,7 +500,7 @@
       const root = f.nodes.get('root');
       if (!root) return;
       f.nodes.forEach((n) => {
-        if (n.status === 'running' && !n.root && !n.subId) {
+        if (n.status === 'running' && !n.root && !n.subId && !(n.tool && n.tool.data.background)) {
           n.status = stopReason === 'error' ? 'failed' : stopReason === 'cancelled' ? 'stopped' : 'done';
           n.end = n.end || Date.now();
           paintNode(n);
@@ -523,6 +526,29 @@
         addRow(f, [finalNode]);
       }
       flowSummary(f);
+      syncTimer();
+    }
+
+    // agentes em segundo plano que ainda aparecem rodando, mas cuja IA já não existe (conversa
+    // reaberta, IA reiniciada): ficam como interrompidos em vez de "rodando" para sempre
+    function stopBackground(keepIds) {
+      const keep = new Set(keepIds || []);
+      flows.forEach((f) => {
+        let changed = false;
+        f.nodes.forEach((n) => {
+          if (n.status === 'running' && n.tool && n.tool.data.background && !keep.has(n.id)) {
+            n.status = 'stopped';
+            n.end = n.end || Date.now();
+            paintNode(n);
+            changed = true;
+          }
+        });
+        if (changed) {
+          rootPhase(f);
+          flowSummary(f);
+          scheduleDraw(f);
+        }
+      });
       syncTimer();
     }
 
@@ -676,6 +702,7 @@
       rootPhase,
       hasAsyncRunning,
       subagentsReturned,
+      stopBackground,
       finishFlow,
       removeFlow,
       reset,

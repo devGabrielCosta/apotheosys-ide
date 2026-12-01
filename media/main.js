@@ -2987,7 +2987,7 @@
     requestAnimationFrame(apply);
   }
 
-  function replay(events, live) {
+  function replay(events, live, liveAgents) {
     replaying = true;
     try {
       (events || []).forEach((ev) => {
@@ -2998,6 +2998,8 @@
         else if (ev.type === 'turnEnd') endTurn(ev);
         else if (ev.type === 'note') add(el('div', 'note', esc(ev.text)));
       });
+      // agentes em segundo plano que a IA de agora não está rodando já morreram
+      flowMgr.stopBackground(liveAgents);
       if (live) {
         replaying = false;
         archiveAfterReplay();
@@ -3505,7 +3507,7 @@
         mentions = m.list || [];
         break;
       case 'replay':
-        replay(m.events, !!m.live);
+        replay(m.events, !!m.live, m.liveAgents || []);
         break;
       case 'recent':
         renderRecent(m.list);
