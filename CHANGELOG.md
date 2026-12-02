@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.12.7
+
+**Cota acabou com agentes do Gemini rodando: para tudo em vez de travar**
+- Quando a cota acaba, o Antigravity avisa só o orquestrador, e o registro do subagente continua dizendo que ele está vivo. O Apotheosys não lia esse aviso: achava que os agentes ainda rodavam, mostrava "rodando há 11 min" e segurava o chat esperando por eles para sempre.
+- Agora o aviso é lido e o subagente aparece como falho. Se a falha for de cota, o Apotheosys para tudo na hora: marca a IA como sem cota, solta a espera sem chamar o orquestrador de novo (ele também está sem cota), cancela o turno e libera o chat. A mensagem diz quando a cota volta, e a próxima mensagem já vai para outra IA.
+- Subagente que cai por outro erro também deixa de parecer rodando, e a resposta é fechada com o que os outros entregaram.
+
 ## 2.12.6
 
 **Ajustes vindos de testes com o Claude de verdade**

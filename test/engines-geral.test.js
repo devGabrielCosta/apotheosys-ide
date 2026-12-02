@@ -272,6 +272,41 @@ test('agy-subagents: espaça a checagem quando nada muda e volta ao ritmo rápid
   }
 });
 
+test('agy-subagents: aviso de erro do agy (cota) na pasta messages marca o subagente como falho', () => {
+  const { subagentFailure } = require('../engines/agy-subagents');
+  const { brain } = brainWith('p', [
+    { id: 'sem-cota', state: 'SUBAGENT_STATE_ALIVE' },
+    { id: 'vivo', state: 'SUBAGENT_STATE_ALIVE' },
+  ]);
+  try {
+    const msgDir = path.join(brain, 'p', '.system_generated', 'messages');
+    fs.mkdirSync(msgDir, { recursive: true });
+    const ts = new Date(Date.now() + 1000).toISOString();
+    const content = 'The subagent MSW Admin (self) with id "sem-cota" encountered an error and has either stopped or failed to start execution: RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h20m56s.';
+    fs.writeFileSync(path.join(msgDir, 'm1.json'), JSON.stringify({ id: 'm1', sender: 'system', timestamp: ts, content }));
+    const f = subagentFailure({ sender: 'system', timestamp: ts, content });
+    assert.equal(f.id, 'sem-cota');
+    assert.equal(f.limit, true);
+    assert.equal(f.resetAt, Math.floor(Date.parse(ts) / 1000) + 4 * 3600 + 20 * 60 + 56);
+    assert.equal(subagentFailure({ sender: 'vivo', content: 'relatório' }), null);
+    const w = new AgySubagentWatcher({ parentId: 'p', brain, onChange: () => {} });
+    const list = w.snapshot();
+    const s = list.find((x) => x.id === 'sem-cota');
+    assert.equal(s.status, 'failed');
+    assert.equal(s.limit, true);
+    assert.match(s.error, /RESOURCE_EXHAUSTED/);
+    assert.equal(list.find((x) => x.id === 'vivo').status, 'running');
+    assert.ok(!w.reported.has('system'));
+    // o orquestrador reenviou a tarefa e o subagente voltou a trabalhar: não está mais falho
+    const log = path.join(brain, 'sem-cota', '.system_generated', 'logs', 'transcript.jsonl');
+    fs.appendFileSync(log, JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: new Date(Date.now() + 120000).toISOString(), tool_calls: [{ name: 'grep', args: {} }] }) + '\n');
+    assert.equal(w.snapshot().find((x) => x.id === 'sem-cota').status, 'running');
+  } finally {
+    fs.rmSync(brain, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+
 test('agy-subagents: subagente terminado sai do cache de transcript e some quando o registro some', () => {
   const { brain, regDir } = brainWith('p', [
     { id: 'vivo', state: 'RUNNING' },

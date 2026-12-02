@@ -2492,7 +2492,8 @@ class ApotheosysProvider {
   // o usuário mandar entra na fila. Quando os agentes terminam, a IA é chamada de volta para juntar
   // os resultados e responder (o Claude costuma continuar sozinho; aí basta soltar a espera).
   agentsRunning() {
-    const subs = (this.agySubs || []).filter((x) => x.status === 'running').length;
+    const halted = this.subsHalted || new Set();
+    const subs = (this.agySubs || []).filter((x) => x.status === 'running' && !halted.has(x.id)).length;
     const bg = [...(this.agentLog || new Map()).values()].filter((a) => a.background && a.status === 'running').length;
     return subs + bg;
   }
@@ -5198,11 +5199,12 @@ class ApotheosysProvider {
 
   onSubagents(list) {
     this.agySubs = list;
+    if (this.onSubagentLimit(list)) return;
     this.checkAgentHold();
     for (const [id, isAsync] of this.runningAgents) if (isAsync) this.runningAgents.delete(id);
     const lim = this.subLimits();
     list.forEach((sub) => {
-      if (sub.status !== 'running' || this.subWarned.has(sub.id)) return;
+      if (sub.status !== 'running' || this.subWarned.has(sub.id) || (this.subsHalted && this.subsHalted.has(sub.id))) return;
       const mins = (Date.now() - (sub.startedAt || Date.now())) / 60000;
       const overTime = lim.maxMinutes && mins > lim.maxMinutes;
       const overSteps = lim.maxSteps && sub.steps > lim.maxSteps;
@@ -5220,6 +5222,47 @@ class ApotheosysProvider {
       });
     });
     this.hub.schedule();
+  }
+
+  // Subagente caiu por falta de cota: a conta é a mesma do orquestrador e dos irmãos, então nada mais
+  // anda. Para tudo na hora em vez de esperar: marca a IA sem cota (o próximo pedido vai para outra),
+  // larga a espera pelos agentes sem chamar o orquestrador de volta, cancela o turno e libera o chat.
+  onSubagentLimit(list) {
+    this.subLimitSeen = this.subLimitSeen || new Set();
+    const hit = list.filter((s) => s.status === 'failed' && s.limit && !this.subLimitSeen.has(s.id));
+    if (!hit.length) return false;
+    hit.forEach((s) => this.subLimitSeen.add(s.id));
+    const resets = hit.map((s) => s.resetAt).filter(Boolean);
+    const until = resets.length ? Math.max(...resets) : null;
+    const key = hit.some((s) => /claude|gpt/i.test(s.model || '')) ? 'agy3p' : 'gemini';
+    this.forceExhausted(key, 'subagente parou por falta de cota', until);
+    const others = list.filter((s) => s.status === 'running');
+    // os irmãos usam a mesma conta: param no próximo passo; não segura o chat por eles
+    this.subsHalted = new Set([...(this.subsHalted || []), ...others.map((s) => s.id)]);
+    const when = until ? untilText(until) : '';
+    const names = hit.map((s) => `"${s.role}"`).join(', ');
+    this.output.appendLine(`[agentes] cota acabou em ${names}; parando tudo`);
+    const wasHolding = !!this.agentHold;
+    this.clearAgentHold();
+    if (this.turnRunning && this.engine && this.engine.cancel) {
+      try {
+        this.engine.cancel();
+      } catch {}
+    }
+    this.post({
+      type: 'note',
+      text:
+        `A cota do ${QUOTA_NAME[key]} acabou${when ? ` (volta ${when})` : ''} e ${hit.length === 1 ? `o agente ${names} parou` : `os agentes ${names} pararam`}. ` +
+        `Parei tudo aqui${others.length ? `; ${others.map((s) => `"${s.role}"`).join(', ')} também ${others.length === 1 ? 'para' : 'param'} no próximo passo` : ''}. ` +
+        'O que eles já escreveram ficou nos arquivos. Mande a próxima mensagem para continuar com outra IA, ou espere a cota voltar.',
+    });
+    if (wasHolding && !this.turnRunning) {
+      this.busy = false;
+      this.post({ type: 'busy', busy: false });
+      this.drainNext();
+    }
+    this.hub.schedule();
+    return true;
   }
 
   backgroundNote() {

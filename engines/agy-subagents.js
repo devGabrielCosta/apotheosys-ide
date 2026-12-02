@@ -4,7 +4,29 @@ const path = require('path');
 const os = require('os');
 const { StringDecoder } = require('string_decoder');
 
+const { isLimitError } = require('../limits');
+
 const BRAIN = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
+
+// Quando um subagente cai (ex.: cota acabou), o agy avisa só o orquestrador, por uma mensagem do
+// "system" na pasta messages. O registro do subagente continua ALIVE e o transcript dele para no
+// meio, sem erro: sem ler esse aviso, ele pareceria rodando para sempre.
+//   "The subagent X (self) with id "<id>" encountered an error and has either stopped or failed to
+//    start execution: RESOURCE_EXHAUSTED (code 429): Individual quota reached. ... Resets in 4h20m56s."
+function subagentFailure(m) {
+  if (!m || m.sender !== 'system' || typeof m.content !== 'string') return null;
+  const hit = /with id "([^"]+)" encountered an error[^:]*:\s*([\s\S]*)$/.exec(m.content);
+  if (!hit) return null;
+  const error = hit[2].trim();
+  const limit = isLimitError(error);
+  let resetAt = null;
+  const at = Date.parse(m.timestamp) || 0;
+  const r = /resets? in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m(?!s))?\s*(?:(\d+)\s*s)?/i.exec(error);
+  if (r && (r[1] || r[2] || r[3])) {
+    resetAt = Math.floor((at || Date.now()) / 1000) + (+r[1] || 0) * 3600 + (+r[2] || 0) * 60 + (+r[3] || 0);
+  }
+  return { id: hit[1], error, limit, resetAt, at };
+}
 
 function readJson(p) {
   try {
@@ -94,6 +116,7 @@ class AgySubagentWatcher {
     this.regCache = new Map();
     this.ended = new Map();
     this.reported = new Set();
+    this.failures = new Map();
     this.seenMessages = new Set();
     this.timer = null;
     this.idleSince = 0;
@@ -167,7 +190,9 @@ class AgySubagentWatcher {
       const m = readJson(path.join(dir, f));
       if (!m) continue;
       this.seenMessages.add(f);
-      if (m.sender) this.reported.add(m.sender);
+      const fail = subagentFailure(m);
+      if (fail) this.failures.set(fail.id, fail);
+      else if (m.sender) this.reported.add(m.sender);
     }
   }
 
@@ -284,8 +309,11 @@ class AgySubagentWatcher {
         continue;
       }
       const t = this.transcript(id) || { steps: 0, startedAt: 0, lastAt: 0, activity: '', context: 0, error: '', finished: false, sentReport: false };
+      // vale até o subagente voltar a trabalhar (o orquestrador pode reenviar a tarefa a ele)
+      const known = this.failures.get(id);
+      const fail = known && !(known.at && t.lastAt > known.at + 30000) ? known : null;
       let status = 'running';
-      if (/ERROR|FAILED/.test(reg.state) || t.error) status = 'failed';
+      if (fail || /ERROR|FAILED/.test(reg.state) || t.error) status = 'failed';
       else if (this.reported.has(id) || t.sentReport || /DONE|COMPLETED|FINISHED/.test(reg.state)) status = 'done';
       else if (/KILLED/.test(reg.state)) status = t.finished ? 'done' : 'killed';
       else if (t.finished && Date.now() - t.lastAt > 15000) status = 'done';
@@ -296,6 +324,7 @@ class AgySubagentWatcher {
         spawnStep: reg.spawnStepIndex,
         status,
         ...t,
+        ...(fail ? { error: fail.error, limit: fail.limit, resetAt: fail.resetAt } : {}),
       };
       if (ENDED.has(status)) {
         const c = this.cache.get(id);
@@ -338,4 +367,4 @@ class AgySubagentWatcher {
   }
 }
 
-module.exports = { AgySubagentWatcher, BRAIN, modelLabel };
+module.exports = { AgySubagentWatcher, BRAIN, modelLabel, subagentFailure };

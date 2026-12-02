@@ -1269,3 +1269,52 @@ test('regra: Parar durante a espera encerra os agentes e libera o chat', () => {
   assert.equal(p.agentHold, null);
   assert.ok(posts.some((m) => m.type === 'busy' && m.busy === false));
 });
+
+test('cota: subagente que cai sem cota para tudo na hora, sem chamar o orquestrador e sem segurar o chat', () => {
+  const p = Object.create(ApotheosysProvider.prototype);
+  const posts = [];
+  const prompts = [];
+  const forced = [];
+  let drained = 0;
+  let cancelled = 0;
+  Object.assign(p, {
+    busy: true,
+    turnRunning: false,
+    autoTurn: null,
+    agySubs: [],
+    agentLog: new Map(),
+    runningAgents: new Map(),
+    output: { appendLine() {} },
+    post: (m) => posts.push(m),
+    hub: { schedule() {} },
+    subLimits: () => ({ maxMinutes: 10, maxSteps: 80 }),
+    subWarned: new Set(),
+    engine: { cancel: () => cancelled++ },
+    forceExhausted: (k, r, u) => forced.push({ k, u }),
+    prompt: async (text) => prompts.push(text),
+    drainNext: () => drained++,
+  });
+  const running = (id) => ({ id, role: id, status: 'running', steps: 90, startedAt: Date.now() - 11 * 60000 });
+  p.agySubs = [running('Admin'), running('Tags'), running('Loja')];
+  assert.equal(p.holdForAgents(), true);
+  const resetAt = Math.floor(Date.now() / 1000) + 4 * 3600;
+  p.onSubagents([
+    { id: 'Admin', role: 'Admin', status: 'failed', limit: true, resetAt, model: 'Gemini 4 Carbon (High)' },
+    running('Tags'),
+    running('Loja'),
+  ]);
+  assert.deepEqual(forced, [{ k: 'gemini', u: resetAt }]);
+  assert.equal(p.agentHold, null, 'a espera tem que cair');
+  assert.equal(p.busy, false, 'o chat tem que ser liberado');
+  assert.equal(drained, 1, 'a fila segue (para a outra IA)');
+  assert.equal(prompts.length, 0, 'sem cota não adianta chamar o orquestrador para juntar');
+  assert.equal(p.agentsRunning(), 0, 'os irmãos na mesma conta não seguram mais o chat');
+  const note = posts.find((m) => m.type === 'note' && /cota do Gemini acabou/.test(m.text));
+  assert.ok(note);
+  assert.match(note.text, /"Tags", "Loja" também param/);
+  // os irmãos que passam do tempo não abrem aviso de "Encerrar / Deixar rodar"
+  p.onSubagents([{ id: 'Admin', role: 'Admin', status: 'failed', limit: true, resetAt }, running('Tags'), running('Loja')]);
+  assert.equal(p.subWarned.size, 0);
+  assert.equal(forced.length, 1, 'o mesmo aviso não marca a cota de novo');
+  assert.equal(cancelled, 0, 'sem turno rodando não há o que cancelar');
+});
