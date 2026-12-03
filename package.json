@@ -3,7 +3,7 @@
   "displayName": "Apotheosys",
   "description": "Central de IAs no VS Code: Claude, Gemini e GPT orquestrando agentes juntos, com regras, memória, skills e limites de uso.",
   "publisher": "matheus-local",
-  "version": "2.12.7",
+  "version": "2.13.0",
   "icon": "media/logo.png",
   "license": "MIT",
   "private": true,
@@ -36,7 +36,15 @@
     "configurationDefaults": {
       "git.autoRepositoryDetection": true,
       "git.repositoryScanMaxDepth": 4,
-      "git.repositoryScanIgnoredFolders": ["node_modules", "dist", "build", "out", "coverage", "vendor", "target"],
+      "git.repositoryScanIgnoredFolders": [
+        "node_modules",
+        "dist",
+        "build",
+        "out",
+        "coverage",
+        "vendor",
+        "target"
+      ],
       "git.openRepositoryInParentFolders": "always",
       "git.detectSubmodules": true,
       "git.detectSubmodulesLimit": 30,

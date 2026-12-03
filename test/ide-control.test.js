@@ -337,14 +337,7 @@ test('orchestratorPrompt com ideControl inclui seção apotheosys-ide sem traves
     ideControl: true,
   });
   assert.match(withIde, /## Controle total da IDE \(servidor "apotheosys-ide"\)/);
-  assert.match(withIde, /ide_state/);
-  assert.match(withIde, /ide_layout/);
-  assert.match(withIde, /ide_editor_edit/);
   assert.match(withIde, /ide_diagnostics/);
-  assert.match(withIde, /ide_editor_diff/);
-  assert.match(withIde, /ide_terminal_run/);
-  assert.match(withIde, /ide_debug_start/);
-  assert.match(withIde, /ide_command/);
   assert.match(withIde, /ide_config_set/);
   assert.equal(DASH_RE.test(withIde), false);
 

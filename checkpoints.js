@@ -173,6 +173,28 @@ function scanPlainFiles(root) {
   return { files, truncated };
 }
 
+function countChangedLines(beforeBuf, afterBuf) {
+  const tally = new Map();
+  for (const l of beforeBuf.toString('utf8').split(/\r?\n/)) tally.set(l, (tally.get(l) || 0) + 1);
+  let added = 0;
+  for (const l of afterBuf.toString('utf8').split(/\r?\n/)) {
+    const n = tally.get(l) || 0;
+    if (n > 0) tally.set(l, n - 1);
+    else added++;
+  }
+  let removed = 0;
+  for (const n of tally.values()) removed += n;
+  return Math.max(added, removed);
+}
+
+const TRIVIAL_MAX_LINES = 10;
+
+function isTrivialChange(changes) {
+  if (!Array.isArray(changes) || changes.length !== 1) return false;
+  const c = changes[0];
+  return !!c && c.action === 'modified' && typeof c.lines === 'number' && c.lines <= TRIVIAL_MAX_LINES;
+}
+
 function writeAtomicJson(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
@@ -574,6 +596,14 @@ class CheckpointStore {
       }
 
       const blobsDir = path.join(cpDirPath, 'blobs');
+      for (const c of changes) {
+        if (c.action !== 'modified' || !c.blob) continue;
+        try {
+          const afterInfo = readFileBuffer(path.join(root, c.path));
+          if (!afterInfo.existed || afterInfo.skipped) continue;
+          c.lines = countChangedLines(fs.readFileSync(path.join(blobsDir, c.blob)), afterInfo.buf);
+        } catch {}
+      }
       try {
         for (const f of fs.readdirSync(blobsDir)) {
           if (!keepBlobs.has(f)) {
@@ -600,7 +630,7 @@ class CheckpointStore {
         ok: true,
         id: rec.id,
         changedCount: changes.length,
-        changes: changes.map((c) => ({ path: c.path, action: c.action })),
+        changes: changes.map((c) => ({ path: c.path, action: c.action, lines: typeof c.lines === 'number' ? c.lines : null })),
       };
     } finally {
       this.pending.delete(checkpointId);
@@ -786,4 +816,4 @@ class CheckpointStore {
   }
 }
 
-module.exports = { CheckpointStore };
+module.exports = { CheckpointStore, countChangedLines, isTrivialChange };

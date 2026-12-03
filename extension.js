@@ -26,7 +26,7 @@ const { HubView } = require('./hub-view');
 const { RulesStore, MemoryStore, SkillsStore, AgentsStore, normalize } = require('./knowledge');
 const { quickAI, validateRulePrompt, tagMemoryPrompt, draftSkillPrompt } = require('./ai-quick');
 const { buildRepoMap, clearRepoMapCache } = require('./repo-map');
-const { CheckpointStore } = require('./checkpoints');
+const { CheckpointStore, isTrivialChange } = require('./checkpoints');
 const { WorktreeManager } = require('./worktrees');
 const { ToolStore, McpStore } = require('./toolsmith');
 const { IdeBridge } = require('./ide-bridge');
@@ -6558,7 +6558,8 @@ class ApotheosysProvider {
         fin &&
         fin.ok &&
         fin.changedCount > 0 &&
-        automation.verifyEnabled
+        automation.verifyEnabled &&
+        !(isTrivialChange(fin.changes) && (this.output.appendLine('[verify] mudança trivial (1 arquivo, poucas linhas): verificação pulada'), true))
       ) {
         const vRes = await this.runDeterministicVerify(cwd);
         if (vRes.ran) {

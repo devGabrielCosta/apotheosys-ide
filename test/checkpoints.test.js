@@ -5,7 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const proc = require('../lib/proc');
-const { CheckpointStore } = require('../checkpoints');
+const { CheckpointStore, countChangedLines, isTrivialChange } = require('../checkpoints');
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -147,7 +147,7 @@ test('CheckpointStore com git preserva mais de 40 arquivos untracked pre-existen
     const fin = await store.finalize(cp.id, repoDir);
     assert.equal(fin.ok, true);
     assert.equal(fin.changedCount, 1);
-    assert.deepEqual(fin.changes, [{ path: 'app.js', action: 'modified' }]);
+    assert.deepEqual(fin.changes, [{ path: 'app.js', action: 'modified', lines: 1 }]);
 
     const undone = await store.undo(cp.id, repoDir);
     assert.equal(undone.ok, true);
@@ -217,5 +217,48 @@ test('CheckpointStore com git: rename com git mv e isolamento de prune entre wor
     fs.rmSync(storage, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     fs.rmSync(repoA, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     fs.rmSync(workB, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('countChangedLines conta linhas alteradas entre duas versoes', () => {
+  assert.equal(countChangedLines(Buffer.from('a\nb\nc\n'), Buffer.from('a\nb\nc\n')), 0);
+  assert.equal(countChangedLines(Buffer.from('a\nb\nc\n'), Buffer.from('a\nX\nc\n')), 1);
+  assert.equal(countChangedLines(Buffer.from('a\nb\n'), Buffer.from('a\nb\nc\nd\ne\n')), 3);
+  assert.equal(countChangedLines(Buffer.from('a\r\nb\r\n'), Buffer.from('a\nb\n')), 0);
+});
+
+test('isTrivialChange exige 1 arquivo modificado com ate 10 linhas', () => {
+  assert.equal(isTrivialChange([{ path: 'a.js', action: 'modified', lines: 10 }]), true);
+  assert.equal(isTrivialChange([{ path: 'a.js', action: 'modified', lines: 11 }]), false);
+  assert.equal(isTrivialChange([{ path: 'a.js', action: 'modified', lines: null }]), false);
+  assert.equal(isTrivialChange([{ path: 'a.js', action: 'created', lines: 1 }]), false);
+  assert.equal(isTrivialChange([{ path: 'a.js', action: 'deleted', lines: 1 }]), false);
+  assert.equal(
+    isTrivialChange([
+      { path: 'a.js', action: 'modified', lines: 1 },
+      { path: 'b.js', action: 'modified', lines: 1 },
+    ]),
+    false
+  );
+  assert.equal(isTrivialChange([]), false);
+});
+
+test('CheckpointStore.finalize informa linhas alteradas por arquivo modificado', async () => {
+  const storage = makeTempDir('apo-cp-store-');
+  const workDir = makeTempDir('apo-cp-plain-');
+  try {
+    const f = path.join(workDir, 'a.txt');
+    fs.writeFileSync(f, 'um\ndois\ntres\n');
+    const store = new CheckpointStore(storage);
+    const cp = await store.capture(workDir, { label: 'linhas' });
+    store.noteFile(cp.id, workDir, f);
+    fs.writeFileSync(f, 'um\nDOIS\ntres\nquatro\n');
+    const fin = await store.finalize(cp.id, workDir);
+    assert.equal(fin.changes.length, 1);
+    assert.equal(fin.changes[0].lines, 2);
+    assert.equal(isTrivialChange(fin.changes), true);
+  } finally {
+    fs.rmSync(storage, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

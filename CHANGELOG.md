@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.13.0
+
+**Menos custo fixo e menos espera, com base num benchmark contra o Claude Code puro**
+- O prompt do orquestrador ficou cerca de 35% menor (de ~17 mil para ~11 mil caracteres no caso típico). Seções repetidas foram juntadas, e as regras de IDE, navegador, segredos e Livro ficaram curtas. Isso é menos token gasto em toda sessão, até numa pergunta de uma linha.
+- Verificação proporcional: quando o turno muda só 1 arquivo, com até 10 linhas, o Apotheosys não roda mais a suíte nem o build no fim. A IA confere o trecho e os diagnósticos do arquivo. Testes e build ficam para mudanças maiores.
+- Leitura pesada vai para o Gemini com regras objetivas: arquivo de mais de ~800 linhas lido inteiro, 4 ou mais arquivos lidos só para entender algo, log ou saída de teste grande, busca no projeto todo e resumo de diff ou documentação usam `ask_gemini` no modo leve.
+- IA sem cota ou desligada some do prompt: com a cota do Gemini zerada, ele não aparece mais como opção de delegação, revisão ou design, e a IA não perde tempo chamando uma IA que vai responder "sem cota". Vale para Claude, Gemini e GPT, e a próxima sessão ou renovação já sai certa.
+
 ## 2.12.7
 
 **Cota acabou com agentes do Gemini rodando: para tudo em vez de travar**
