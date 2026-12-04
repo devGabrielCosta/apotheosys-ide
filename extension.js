@@ -8,7 +8,7 @@ const crypto = require('crypto');
 const { ClaudeEngine } = require('./engines/claude');
 const { GeminiEngine } = require('./engines/gemini');
 const { orchestratorPrompt } = require('./orchestrator/prompt');
-const { PROVIDERS, run, fetchClaudeUsage, fetchGeminiUsage, groupGptModels, unifiedChoice } = require('./providers');
+const { PROVIDERS, run, fetchClaudeUsage, fetchGeminiUsage, fetchGptUsage, groupGptModels, unifiedChoice, installSteps, NO_PERMISSION } = require('./providers');
 const { UnifiedEngine } = require('./engines/unified');
 const { modelLabel } = require('./engines/agy-subagents');
 const { Ledger, ledgerUpdatePrompt, applyLedgerUpdate, rehydrationPack } = require('./lib/ledger');
@@ -97,7 +97,7 @@ function splitCommand(cmd) {
   return parts;
 }
 
-const USAGE_FETCHERS = { claude: fetchClaudeUsage, gemini: fetchGeminiUsage };
+const USAGE_FETCHERS = { claude: fetchClaudeUsage, gemini: fetchGeminiUsage, gpt: fetchGptUsage };
 const ALLOWED_IMG_MIME = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const DRIVE_ROOTS_TTL_MS = 60000;
 let driveRootsCache = null;
@@ -2070,22 +2070,32 @@ class ApotheosysProvider {
   async install(id) {
     const p = PROVIDERS[id];
     if (!p) return;
-    if (!p.installCommand) return vscode.env.openExternal(vscode.Uri.parse(p.installUrl));
-    const [cmd, ...args] = p.installCommand.split(/\s+/);
-    const r = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: `Instalando ${p.name}`, cancellable: false },
-      async (progress) => {
-        progress.report({ message: 'pode levar alguns minutos…' });
-        return run(cmd, args, 10 * 60 * 1000);
+    // sem administrador: instalador do usuário (Claude) ou npm com pasta do usuário (Codex)
+    const steps = installSteps(id, process.platform, os.homedir());
+    if (!steps.length) return vscode.env.openExternal(vscode.Uri.parse(p.installUrl));
+    let r = null;
+    let step = null;
+    await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Instalando ${p.name}`, cancellable: false }, async (progress) => {
+      progress.report({ message: 'pode levar alguns minutos…' });
+      for (const s of steps) {
+        if (s.onlyIfNoPermission && !(r && NO_PERMISSION.test(`${r.err}\n${r.out}`))) break;
+        if (s.onlyIfNoPermission) progress.report({ message: 'sem permissão na pasta global; instalando na pasta do usuário…' });
+        step = s;
+        r = await run(s.cmd, s.args, 10 * 60 * 1000);
+        this.output.appendLine(`[instalar] ${s.manual}\n${(r.out || '').slice(-2000)}\n${(r.err || '').slice(-2000)}`);
+        if (r.code === 0 && !r.missing) break;
       }
-    );
-    this.output.appendLine(`[instalar] ${p.installCommand}\n${(r.out || '').slice(-2000)}\n${(r.err || '').slice(-2000)}`);
-    if (r.code !== 0 || r.missing) {
+    });
+    if (!r || r.code !== 0 || r.missing) {
+      const noPerm = r && NO_PERMISSION.test(`${r.err}\n${r.out}`);
+      const why = r && r.missing ? ` (não achei "${step.cmd}"${step.cmd === 'npm' ? ': instale o Node.js primeiro' : ''})` : noPerm ? ' (sem permissão: seu usuário não é administrador)' : '';
       const pick = await vscode.window.showErrorMessage(
-        `Não consegui instalar ${p.name}${r.missing ? ` (não achei "${cmd}": instale o Node.js primeiro)` : ''}.`,
+        `Não consegui instalar ${p.name}${why}. Rode no terminal: ${steps[steps.length - 1].manual}`,
+        'Copiar o comando',
         'Ver o log',
         'Abrir a página de instalação'
       );
+      if (pick === 'Copiar o comando') await vscode.env.clipboard.writeText(steps[steps.length - 1].manual.replace(/\s+\(no PowerShell\)$/, ''));
       if (pick === 'Ver o log') this.output.show(true);
       if (pick === 'Abrir a página de instalação') vscode.env.openExternal(vscode.Uri.parse(p.installUrl));
       return;
@@ -2114,7 +2124,7 @@ class ApotheosysProvider {
         .filter((x) => x.updated >= since && x.spend && x.spend.tokens > 0)
         .sort((a, b) => b.spend.tokens - a.spend.tokens)
         .slice(0, 8)
-        .map((x) => ({ id: x.id, title: x.title, when: timeAgo(new Date(x.updated).toISOString()), tokens: x.spend.tokens, turns: x.spend.turns, byEngine: x.spend.byEngine || {}, current: x.id === cur }));
+        .map((x) => ({ id: x.id, title: x.title, when: timeAgo(new Date(x.updated).toISOString()), tokens: x.spend.tokens, cacheRead: x.spend.cacheRead || 0, turns: x.spend.turns, byEngine: x.spend.byEngine || {}, current: x.id === cur }));
     } catch {
       return [];
     }
@@ -2147,7 +2157,7 @@ class ApotheosysProvider {
             }
             this.subUsage = { ...this.subUsage, [id]: u };
             this.context.globalState.update('subUsage', this.subUsage);
-          } else this.output.appendLine(`[uso] não consegui ler o /usage do ${PROVIDERS[id].name}`);
+          } else this.output.appendLine(`[uso] não consegui ler o /usage do ${PROVIDERS[id].name}${u.error ? `: ${u.error}` : ''}`);
         })
         .catch((e) => this.output.appendLine(`[uso] ${PROVIDERS[id].name}: ${e.message}`))
         .finally(() => {
@@ -2837,7 +2847,9 @@ class ApotheosysProvider {
     const current = this.context.extension.packageJSON.version;
     const latest = await updates.latestVersion({
       repo: c.get('updates.repo', 'matheusplm/apotheosys-ide'),
-      platform: isApotheosysIde() ? process.platform : 'vsix',
+      // conectado a WSL/SSH a extensão roda no servidor remoto: atualiza pelo .vsix (o instalador da
+      // IDE seria do sistema remoto e não atualizaria a extensão de lá)
+      platform: isApotheosysIde() && !vscode.env.remoteName ? process.platform : 'vsix',
       run: (exe, args, o) => proc.run(exe, args, o),
       fetchJson: async (url) => {
         const res = await fetch(url, { headers: { 'User-Agent': 'apotheosys', Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(15000) });
@@ -4343,7 +4355,19 @@ class ApotheosysProvider {
       },
       gpt: {
         file: 'codex-bridge.mjs',
-        env: { ...this.accountEnv('gpt'), CODEX_PATH: PROVIDERS.gpt.exe(c), APO_CWD: cwd, APO_ACCESS: bridgeAccess.level, APO_ADD_DIRS: addDirsEnv, APO_CONTEXT_FILE: this.bridgeContextFile(), APO_USAGE_FILE: this.bridgeUsageFile() },
+        env: {
+          ...this.accountEnv('gpt'),
+          CODEX_PATH: PROVIDERS.gpt.exe(c),
+          APO_CWD: cwd,
+          APO_ACCESS: bridgeAccess.level,
+          APO_ADD_DIRS: addDirsEnv,
+          APO_CONTEXT_FILE: this.bridgeContextFile(),
+          APO_USAGE_FILE: this.bridgeUsageFile(),
+          // orçamento de cada agente GPT (o dos agentes do Claude vai pelo hook do guarda); 0 desliga
+          APO_AGENT_STEPS: String(Math.max(0, Number(c.get('agents.budget.steps', 60)) || 0)),
+          APO_AGENT_CTX: String(Math.max(0, Number(c.get('agents.budget.contextTokens', 120000)) || 0)),
+          APO_AGENT_MIN: String(Math.max(0, Number(c.get('agents.budget.minutes', 25)) || 0)),
+        },
       },
     };
     const bridgeIdsFor = (leadKind) => Object.keys(bridges).filter((id) => id !== leadKind && helpers[id] && !(leadKind === 'claude' && id === 'claude'));

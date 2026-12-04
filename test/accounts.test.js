@@ -67,7 +67,7 @@ test('o ambiente da conta chega ao processo do Claude, do Codex e dos membros do
   assert.match(src('engines/unified.js'), /env: o\.env && o\.env\[id\]/);
   const ext = src('extension.js');
   assert.match(ext, /env: \{ \.\.\.this\.accountEnv\('claude'\), .*CLAUDE_PATH/);
-  assert.match(ext, /env: \{ \.\.\.this\.accountEnv\('gpt'\), CODEX_PATH/);
+  assert.match(ext, /env: \{\s*\.\.\.this\.accountEnv\('gpt'\),\s*CODEX_PATH/);
 });
 
 test('conectar e instalar são pela interface: nada abre terminal', () => {
@@ -104,4 +104,20 @@ test('Gemini com várias contas: o login de cada conta Google fica no cofre da I
   // o script do cofre do Windows lê o segredo pelo stdin, nunca pela linha de comando
   const ps = fs.readFileSync(path.join(root, 'lib', 'wincred.ps1'), 'utf8');
   has(ps, '[Console]::In.ReadToEnd()');
+});
+
+test('instalar sem administrador: Claude pelo instalador do usuário, Codex cai para ~/.local sem permissão', () => {
+  const { installSteps, NO_PERMISSION } = require('../providers');
+  const lin = installSteps('claude', 'linux', '/home/x');
+  assert.equal(lin[0].cmd, 'bash');
+  assert.match(lin[0].args.join(' '), /claude\.ai\/install\.sh/);
+  assert.match(installSteps('claude', 'win32', 'C:/Users/x')[0].args.join(' '), /install\.ps1/);
+  const gpt = installSteps('gpt', 'linux', '/home/x');
+  assert.equal(gpt.length, 2);
+  assert.ok(gpt[1].onlyIfNoPermission);
+  assert.ok(gpt[1].args.includes('--prefix'));
+  assert.equal(installSteps('gpt', 'win32', 'C:/Users/x').length, 1);
+  assert.deepEqual(installSteps('gemini', 'linux', '/home/x'), []);
+  assert.ok(NO_PERMISSION.test('npm ERR! code EACCES'));
+  assert.ok(!NO_PERMISSION.test('npm ERR! network timeout'));
 });

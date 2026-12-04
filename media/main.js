@@ -73,6 +73,9 @@
   let orchLabel = '';
   let effort = null;
   let engineKind = '';
+  // modo unificado: cota da IA que respondeu por último (o anel de uso mostra a dela)
+  let lastEngineQuota = '';
+  const QUOTA_LABEL = { claude: 'Claude', gpt: 'GPT', gemini: 'Gemini', agy3p: 'Antigravity' };
 
   const zeroUsage = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, thought: 0, costUsd: 0, hasCost: false, turns: 0, durationMs: 0, byModel: {} });
   const usage = { ctx: null, totals: zeroUsage(), last: null, limits: null, plans: {}, subs: {}, loading: [] };
@@ -1168,19 +1171,29 @@
     return list;
   }
 
-  function geminiGroup() {
+  function geminiGroup(key) {
     const g = usage.subs.gemini;
     if (!g || !Array.isArray(g.groups) || !g.groups.length) return null;
-    const fam = String(orchestrator || '').split(':').slice(1).join(':');
-    return (/^gemini/i.test(fam) ? g.groups.find((x) => /gemini/i.test(x.name)) : g.groups.find((x) => !/gemini/i.test(x.name))) || g.groups[0];
+    return (key === 'gemini' ? g.groups.find((x) => /gemini/i.test(x.name)) : g.groups.find((x) => !/gemini/i.test(x.name))) || g.groups[0];
+  }
+
+  // de qual cota é a resposta da vez: a do orquestrador ou, no modo unificado, a da IA que
+  // respondeu por último (antes o anel mostrava sempre a janela do Claude)
+  function activeQuotaKey() {
+    const key = orchestrator ? quotaOfValue(orchestrator) : '';
+    return key === 'unified' ? lastEngineQuota : key;
   }
 
   function currentFive() {
-    if (engineKind === 'gemini') {
-      const g = geminiGroup();
-      return g && Array.isArray(g.windows) ? g.windows.find((w) => w.key === 'five_hour') : null;
-    }
-    return limitWindows().find((w) => w.key === 'five_hour');
+    const key = activeQuotaKey();
+    let wins = [];
+    if (key === 'gemini' || key === 'agy3p') {
+      const g = geminiGroup(key);
+      wins = g && Array.isArray(g.windows) ? g.windows : [];
+    } else if (key === 'gpt') wins = (usage.subs.gpt && usage.subs.gpt.windows) || [];
+    else if (key === 'claude') wins = limitWindows();
+    const w = wins.find((x) => x.key === 'five_hour');
+    return w ? { ...w, quota: key } : null;
   }
 
   function renderUsage() {
@@ -1196,10 +1209,12 @@
     usageEl.hidden = false;
     let html = ring(five ? five.utilization : pct);
     if (usage.ctx) html += `<span title="Contexto da conversa">${Math.round(pct * 100)}%</span>`;
-    const curQ = orchestrator ? quotaFor(orchestrator) : null;
+    const activeKey = activeQuotaKey();
+    const curQ = activeKey ? quotas.find((q) => q.key === activeKey) || null : null;
     const out = !!(curQ && curQ.exhausted);
+    const fiveName = five ? QUOTA_LABEL[five.quota] || '' : '';
     if (out) html += `<span class="lim warn" title="${esc(curQ.name || 'Esta IA')} está sem cota${curQ.untilText ? ', volta ' + esc(curQ.untilText) : ''}">sem cota</span>`;
-    else if (five) html += `<span class="lim${five.utilization > 0.8 ? ' warn' : ''}" title="Janela de 5h da assinatura">5h ${Math.round(five.utilization * 100)}%</span>`;
+    else if (five) html += `<span class="lim${five.utilization > 0.8 ? ' warn' : ''}" title="Janela de 5h${fiveName ? ' do ' + esc(fiveName) : ' da assinatura'}">${fiveName ? esc(fiveName) + ' ' : ''}5h ${Math.round(five.utilization * 100)}%</span>`;
     if (!usage.ctx && !five && !out) html += '<span>Uso</span>';
     usageEl.innerHTML = html;
     usageEl.title = 'Uso: contexto, limites da assinatura e tokens. Clique para detalhes.';
@@ -1293,8 +1308,21 @@
       else h += '<div class="us-hint">Dentro de cada grupo os modelos dividem o mesmo limite. Tarefas curtas e modelos mais leves fazem o limite durar mais.</div>';
       h += '</div>';
     }
-    const gptAlert = quotaAlert(['gpt']);
-    if (gptAlert) h += '<div class="us-sec"><div class="us-row"><b>Assinatura do Codex</b></div>' + gptAlert + '</div>';
+    const gpt = usage.subs.gpt;
+    const gptOn = providers.some((p) => p.id === 'gpt' && p.status === 'connected');
+    if (gpt || gptOn || quotaAlert(['gpt'])) {
+      h += '<div class="us-sec">' + head(`Assinatura do ChatGPT${gpt && gpt.plan ? ' (' + esc(gpt.plan) + ')' : ''}`, 'gpt');
+      h += quotaAlert(['gpt']);
+      const gw = (gpt && gpt.windows) || [];
+      gw.forEach((w) => (h += winRow(w)));
+      ((gpt && gpt.buckets) || []).forEach((b) => {
+        h += `<div class="us-sub">${esc(b.name)}</div>`;
+        (b.windows || []).forEach((w) => (h += winRow(w)));
+      });
+      if (!gw.length) h += `<div class="us-hint">${usage.loading.includes('gpt') ? 'Lendo o uso da assinatura…' : 'Ainda sem dados de limite.'}</div>`;
+      else h += '<div class="us-hint">Limites da sua conta do ChatGPT no Codex. Somam tudo que usa essa conta: o Apotheosys, o Codex no terminal e o app.</div>';
+      h += '</div>';
+    }
     if (t.turns) {
       const inTotal = t.input + t.cacheRead + t.cacheWrite;
       const cell = (label, v, hint) => `<div class="us-cell" title="${esc(hint)}"><span>${esc(label)}</span><b>${fmt(v)}</b></div>`;
@@ -1327,11 +1355,13 @@
           .map(([k, v]) => `${ENGINE_LABEL[k] || k} ${fmt(v.tokens)}`)
           .join(' · ');
         const turns = Number(c.turns) || 0;
+        const cached = Math.min(Number(c.cacheRead) || 0, c.tokens);
+        const fresh = c.tokens - cached;
         h += `<div class="us-row" title="${esc(per)}"><span class="us-conv">${esc(c.title)}${c.current ? ' <i>(atual)</i>' : ''}</span><span>${fmt(c.tokens)}</span></div>`;
         h += bar(c.tokens / max).replace('ubar-fill', 'ubar-fill model');
-        h += `<div class="us-hint">${esc(c.when)} · ${turns} ${turns === 1 ? 'turno' : 'turnos'}${per ? ' · ' + esc(per) : ''}</div>`;
+        h += `<div class="us-hint">${esc(c.when)} · ${turns} ${turns === 1 ? 'turno' : 'turnos'}${cached ? ` · ${fmt(fresh)} novos, ${Math.round((cached / c.tokens) * 100)}% do cache` : ''}${per ? ' · ' + esc(per) : ''}</div>`;
       });
-      h += '<div class="us-hint">Tokens processados (entrada, cache e saída). Conversa longa reprocessa o histórico a cada pedido: compactar ou abrir uma nova ajuda a cota durar.</div></div>';
+      h += '<div class="us-hint">Tokens processados (entrada, cache e saída). O que vem do cache sai bem mais barato na cota: o que pesa é a parte "novos". Conversa longa reprocessa o histórico a cada pedido: compactar ou abrir uma nova ajuda a cota durar.</div></div>';
     }
     if (!usage.ctx && !lims.length && !t.turns && !spend.length) h += '<div class="us-hint">Mande a primeira mensagem para ver o uso.</div>';
     const insOpen = usagePop.querySelector('.us-ins[open]');
@@ -1520,6 +1550,7 @@
     const [k, ...r] = String(v || '').split(':');
     if (k === 'claude') return 'claude';
     if (k === 'gpt') return 'gpt';
+    if (k === 'unified') return 'unified';
     return /^gemini/i.test(r.join(':')) ? 'gemini' : 'agy3p';
   }
 
@@ -1697,6 +1728,8 @@
   });
 
   const ENGINE_LABEL = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity', gemini: 'Gemini', gpt: 'Codex' };
+  // membro do modo unificado -> cota que ele gasta
+  const ENGINE_QUOTA = { claude: 'claude', codex: 'gpt', gpt: 'gpt', agy: 'gemini', gemini: 'gemini', agyc: 'agy3p' };
   // modo unificado: o roteador avisa quem vai responder e por quê (engine_selected); o selo da IA
   // mostra esse motivo para a escolha não ficar invisível
   let pendingRoute = null;
@@ -1712,6 +1745,10 @@
   function markEngine(u) {
     if (!u.engine || !/^(agent_message_chunk|tool_call)$/.test(u.sessionUpdate)) return;
     ensureTurn();
+    if (ENGINE_QUOTA[u.engine] && lastEngineQuota !== ENGINE_QUOTA[u.engine]) {
+      lastEngineQuota = ENGINE_QUOTA[u.engine];
+      renderUsage();
+    }
     if (turn._engine === u.engine) return;
     turn._engine = u.engine;
     closeThought();

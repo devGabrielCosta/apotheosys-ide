@@ -58,7 +58,7 @@ const PROVIDERS = {
     logoutArgs: ['auth', 'logout'],
     async detect(exe, ctx) {
       const r = await run(exe, ['auth', 'status'], 20000, undefined, ctx && ctx.env);
-      if (r.missing) return { status: 'missing', detail: 'Claude Code não encontrado' };
+      if (r.missing) return { status: 'missing', detail: 'Falta instalar o Claude Code (programa de terminal do Claude)' };
       let info = null;
       try {
         info = JSON.parse(r.out.slice(r.out.indexOf('{')));
@@ -94,7 +94,7 @@ const PROVIDERS = {
       const env = ctx && ctx.env;
       let r = await run(exe, ['models'], 45000, undefined, env);
       if (!r.missing && !/\t/.test(r.out)) r = await run(exe, ['models'], 45000, undefined, env);
-      if (r.missing) return { status: 'missing', detail: 'Antigravity CLI (agy) não encontrado' };
+      if (r.missing) return { status: 'missing', detail: 'Falta instalar o Antigravity CLI (agy, programa de terminal do Gemini)' };
       const rows = [];
       r.out.split(/\r?\n/).forEach((line) => {
         const m = line.match(/^(\S+)\t(.+)$/);
@@ -120,7 +120,7 @@ const PROVIDERS = {
     logoutArgs: ['logout'],
     async detect(exe, ctx) {
       const r = await run(exe, ['login', 'status'], 20000, undefined, ctx && ctx.env);
-      if (r.missing) return { status: 'missing', detail: 'Codex CLI não encontrado' };
+      if (r.missing) return { status: 'missing', detail: 'Falta instalar o Codex CLI (programa de terminal da OpenAI)' };
       const text = `${r.out}\n${r.err}`;
       if (/not logged in/i.test(text) || !/logged in/i.test(text)) return { status: 'disconnected', detail: 'Não conectado' };
       const how = (text.match(/logged in (?:using|with) ([^\r\n]+)/i) || [])[1] || 'ChatGPT';
@@ -239,4 +239,120 @@ async function fetchGeminiUsage(exe, env) {
   return { groups, at: Date.now(), ok: groups.length > 0 };
 }
 
-module.exports = { PROVIDERS, run, groupAgyModels, groupGptModels, fetchClaudeUsage, fetchGeminiUsage, UNIFIED_CHOICE, unifiedChoice };
+// ---------- instalação pelo botão, sem precisar de administrador ----------
+// Claude: instalador oficial, que grava na pasta do usuário (~/.local/bin). Codex: npm -g; sem
+// permissão na pasta global do npm (Linux/WSL sem sudo), tenta de novo em ~/.local. Antigravity:
+// só pelo site. Cada passo traz o comando para a pessoa rodar na mão se tudo falhar.
+const NO_PERMISSION = /EACCES|EPERM|permission denied|access is denied|acesso negado|operation not permitted/i;
+const GPT_PACKAGES = ['@openai/codex', '@agentclientprotocol/codex-acp'];
+
+function installSteps(id, platform, home) {
+  const win = platform === 'win32';
+  if (id === 'claude') {
+    return win
+      ? [{ cmd: 'powershell', args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://claude.ai/install.ps1 | iex'], manual: 'irm https://claude.ai/install.ps1 | iex   (no PowerShell)' }]
+      : [{ cmd: 'bash', args: ['-c', 'curl -fsSL https://claude.ai/install.sh | bash'], manual: 'curl -fsSL https://claude.ai/install.sh | bash' }];
+  }
+  if (id === 'gpt') {
+    const steps = [{ cmd: 'npm', args: ['install', '-g', ...GPT_PACKAGES], manual: `npm install -g ${GPT_PACKAGES.join(' ')}` }];
+    if (!win) steps.push({ cmd: 'npm', args: ['install', '-g', '--prefix', path.join(home, '.local'), ...GPT_PACKAGES], manual: `npm install -g --prefix ~/.local ${GPT_PACKAGES.join(' ')}`, onlyIfNoPermission: true });
+    return steps;
+  }
+  return [];
+}
+
+// Conversa curta com o `codex app-server` (JSON-RPC, uma linha por mensagem): initialize e os
+// pedidos dados. Devolve { [id]: resposta } com o que chegou antes do tempo acabar.
+function codexAppServer(exe, requests, env, timeoutMs) {
+  return new Promise((resolve) => {
+    const got = {};
+    const want = new Set(requests.map((r) => r.id));
+    let buf = '';
+    let child;
+    let timer = null;
+    const finish = () => {
+      clearTimeout(timer);
+      proc.killTree(child);
+      resolve(got);
+    };
+    try {
+      child = proc.guardStreams(proc.spawnSafe(exe, ['app-server'], { env, group: true }));
+    } catch {
+      return resolve(got);
+    }
+    timer = setTimeout(finish, timeoutMs || 25000);
+    const send = (m) => {
+      try {
+        child.stdin.write(JSON.stringify(m) + '\n');
+      } catch {}
+    };
+    child.on('error', finish);
+    child.on('close', finish);
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (d) => {
+      buf += d;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        let m = null;
+        try {
+          m = JSON.parse(line);
+        } catch {}
+        if (!m || m.id == null || m.method) continue;
+        if (m.id === 1) {
+          send({ method: 'initialized' });
+          requests.forEach(send);
+        } else if (want.has(m.id)) {
+          got[m.id] = m;
+          want.delete(m.id);
+          if (!want.size) finish();
+        }
+      }
+    });
+    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'apotheosys', title: 'Apotheosys', version: '1' }, capabilities: null } });
+  });
+}
+
+function gptWindow(w, fallbackKey) {
+  if (!w || !Number.isFinite(Number(w.usedPercent))) return null;
+  const mins = Number(w.windowDurationMins) || 0;
+  const key = mins === 300 ? 'five_hour' : mins === 10080 ? 'seven_day' : mins ? `${mins}m` : fallbackKey;
+  let label = 'Janela';
+  if (key === 'five_hour') label = 'Janela de 5h';
+  else if (key === 'seven_day') label = 'Semana';
+  else if (mins >= 1440) label = `Janela de ${Math.round(mins / 1440)} dias`;
+  else if (mins) label = `Janela de ${Math.round(mins / 60)}h`;
+  const resetsAt = Number(w.resetsAt);
+  return { key, label, utilization: Math.max(0, Math.min(1, Number(w.usedPercent) / 100)), resetsAt: Number.isFinite(resetsAt) && resetsAt > 0 ? Math.floor(resetsAt) : null };
+}
+
+function gptSnapshotWindows(s) {
+  if (!s) return [];
+  return [gptWindow(s.primary, 'five_hour'), gptWindow(s.secondary, 'seven_day')].filter(Boolean);
+}
+
+// resposta de account/rateLimits/read -> leitura no formato das outras IAs
+function parseGptRateLimits(res) {
+  const r = res || {};
+  const by = r.rateLimitsByLimitId || {};
+  const main = by.codex || r.rateLimits || null;
+  const windows = gptSnapshotWindows(main);
+  // outros baldes (limite próprio de um modelo): só mostra, não trava o GPT inteiro
+  const buckets = Object.entries(by)
+    .filter(([, s]) => s && s !== main)
+    .map(([id, s]) => ({ name: s.limitName || s.normalModelSlug || id, windows: gptSnapshotWindows(s) }))
+    .filter((b) => b.windows.length);
+  const planRaw = (main && main.planType) || '';
+  const plan = planRaw ? String(planRaw).charAt(0).toUpperCase() + String(planRaw).slice(1) : '';
+  return { windows, buckets, plan, blocked: r.ordinaryUsageAllowed === false, at: Date.now(), ok: windows.length > 0 };
+}
+
+async function fetchGptUsage(exe, env) {
+  const got = await codexAppServer(exe, [{ id: 2, method: 'account/rateLimits/read', params: { excludeResetCreditDetails: true } }], env, 25000);
+  const m = got[2];
+  if (!m || !m.result) return { windows: [], at: Date.now(), ok: false, error: (m && m.error && m.error.message) || 'sem resposta do Codex' };
+  return parseGptRateLimits(m.result);
+}
+
+module.exports = { PROVIDERS, run, groupAgyModels, groupGptModels, fetchClaudeUsage, fetchGeminiUsage, fetchGptUsage, parseGptRateLimits, codexAppServer, installSteps, NO_PERMISSION, UNIFIED_CHOICE, unifiedChoice };

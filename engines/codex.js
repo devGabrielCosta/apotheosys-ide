@@ -1,4 +1,7 @@
 'use strict';
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const { spawnSafe, guardStreams, killTree } = require('../lib/proc');
 const { findOnPath } = require('./locate');
 
@@ -8,7 +11,9 @@ const AUTONOMY_MODE = { planejar: 'plan', perguntar: 'ask', auto: 'auto' };
 const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'];
 const SECRET_ENV = /TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE/i;
 const MCP_NAME = /^[A-Za-z0-9_-]{1,64}$/;
-const RESUME_GONE = /no (rollout|session|conversation|thread)[^\n]{0,40}found|(rollout|session|conversation|thread)[^\n]{0,60}(not found|does not exist)/i;
+// thread/resume failed ... list_turns is not supported yet: o Codex 0.17x às vezes não consegue
+// reabrir a thread; vale como sessão perdida (o executor recomeça uma vez com o histórico)
+const RESUME_GONE = /no (rollout|session|conversation|thread)[^\n]{0,40}found|(rollout|session|conversation|thread)[^\n]{0,60}(not found|does not exist)|thread\/resume failed|list_turns is not supported/i;
 
 function findCodex(configured) {
   return findOnPath('codex', configured);
@@ -164,6 +169,8 @@ function eventUpdates(ev) {
   return [];
 }
 
+const DEFAULT_MODEL_LABEL = 'GPT (padrão do Codex)';
+
 function usageOf(u, model, startedAt) {
   const x = u || {};
   const input = x.input_tokens || 0;
@@ -177,8 +184,93 @@ function usageOf(u, model, startedAt) {
     thought: x.reasoning_output_tokens || 0,
     costUsd: null,
     durationMs: Date.now() - startedAt,
-    byModel: { [model || 'codex']: { tokens: input + output } },
+    byModel: { [model || DEFAULT_MODEL_LABEL]: { tokens: input + output } },
   };
+}
+
+// ---------- arquivo de sessão do Codex (rollout) ----------
+// O `codex exec --json` não diz qual modelo respondeu (com "padrão do Codex" é o do config.toml) e o
+// usage do turno soma todos os pedidos ao modelo, não o contexto ocupado. O rollout da thread
+// (CODEX_HOME/sessions/AAAA/MM/DD/rollout-...-<thread>.jsonl) tem os dois: turn_context.model e
+// token_count.info (last_token_usage e model_context_window).
+const ROLLOUT_DAYS = 14;
+const ROLLOUT_TAIL = 1024 * 1024;
+
+function codexHome(env) {
+  return (env && env.CODEX_HOME) || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+}
+
+function findRollout(threadId, env, nowMs) {
+  if (!threadId || !/^[\w-]+$/.test(threadId)) return null;
+  const base = path.join(codexHome(env), 'sessions');
+  const pad = (n) => String(n).padStart(2, '0');
+  const now = nowMs || Date.now();
+  for (let back = 0; back < ROLLOUT_DAYS; back++) {
+    const d = new Date(now - back * 86400000);
+    const dir = path.join(base, String(d.getFullYear()), pad(d.getMonth() + 1), pad(d.getDate()));
+    let names;
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      continue;
+    }
+    const f = names.find((n) => n.endsWith(`${threadId}.jsonl`));
+    if (f) return path.join(dir, f);
+  }
+  return null;
+}
+
+function readTail(file, bytes) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const size = fs.fstatSync(fd).size;
+    const start = Math.max(0, size - bytes);
+    const buf = Buffer.alloc(size - start);
+    fs.readSync(fd, buf, 0, buf.length, start);
+    const lines = buf.toString('utf8').split('\n');
+    if (start > 0) lines.shift();
+    return lines;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// { model, effort, context, window, totals } do fim do rollout (campos sem leitura ficam null).
+// totals: soma da thread inteira (input, cached, output), para contar o gasto de um agente parado
+// no meio (sem turn.completed não há usage no --json)
+function rolloutInfo(file) {
+  const out = { model: null, effort: null, context: null, window: null, totals: null };
+  let lines;
+  try {
+    lines = readTail(file, ROLLOUT_TAIL);
+  } catch {
+    return out;
+  }
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let ev;
+    try {
+      ev = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const p = ev && ev.payload;
+    if (!p || typeof p !== 'object') continue;
+    if (!out.model && ev.type === 'turn_context' && p.model) {
+      out.model = String(p.model);
+      out.effort = p.effort || p.reasoning_effort || null;
+    } else if (out.context == null && ev.type === 'event_msg' && p.type === 'token_count' && p.info) {
+      const last = p.info.last_token_usage || {};
+      const total = Number(last.total_tokens) || (Number(last.input_tokens) || 0) + (Number(last.output_tokens) || 0);
+      if (total > 0) out.context = total;
+      if (Number(p.info.model_context_window) > 0) out.window = Number(p.info.model_context_window);
+      const t = p.info.total_token_usage;
+      if (t) out.totals = { input: Number(t.input_tokens) || 0, cached: Number(t.cached_input_tokens) || 0, output: Number(t.output_tokens) || 0 };
+    }
+    if (out.model && out.context != null) break;
+  }
+  return out;
 }
 
 class CodexEngine {
@@ -253,7 +345,15 @@ class CodexEngine {
       child.on('close', (code) => {
         if (turn.buf.trim()) this.onLine(turn, turn.buf.trim());
         turn.buf = '';
-        if (turn.cancelled) return finish(resolve, { stopReason: 'cancelled', usage: usageOf(turn.usage, this.opts.model, startedAt) });
+        const info = turn.usage || turn.cancelled ? this.turnInfo() : null;
+        const model = (info && info.model) || (this.opts.model && this.opts.model !== 'default' ? this.opts.model : null);
+        if (turn.usage) {
+          // contexto ocupado = último pedido ao modelo (o usage do turno soma todos os pedidos)
+          const u = turn.usage;
+          const used = info && info.context != null ? info.context : (u.input_tokens || 0) + (u.output_tokens || 0);
+          this.opts.onUpdate({ sessionUpdate: 'usage_update', used, size: (info && info.window) || this.opts.contextSize || 272000 });
+        }
+        if (turn.cancelled) return finish(resolve, { stopReason: 'cancelled', usage: usageOf(turn.usage, model, startedAt) });
         if (!turn.usage && resumedFrom && !turn.threadSeen && RESUME_GONE.test(`${turn.failure || ''}\n${turn.lastError || ''}\n${turn.stderr}`)) {
           // a thread do resume sumiu: sem isso toda mensagem seguinte falharia do mesmo jeito
           this.resumeFailed = true;
@@ -263,7 +363,7 @@ class CodexEngine {
         if (turn.usage) {
           this.firstNote = null;
           if (autonomy) this.lastSentAutonomy = autonomy;
-          return finish(resolve, { stopReason: 'end_turn', usage: usageOf(turn.usage, this.opts.model, startedAt) });
+          return finish(resolve, { stopReason: 'end_turn', usage: usageOf(turn.usage, model, startedAt) });
         }
         const why = turn.lastError || turn.stderr.trim().split(/\r?\n/).slice(-3).join(' ') || `código ${code}`;
         finish(reject, new Error(`Codex: ${why}`));
@@ -310,13 +410,25 @@ class CodexEngine {
       turn.threadSeen = true;
       this.sessionId = ev.thread_id;
     }
-    else if (ev.type === 'turn.completed') {
-      turn.usage = ev.usage || {};
-      const u = turn.usage;
-      this.opts.onUpdate({ sessionUpdate: 'usage_update', used: (u.input_tokens || 0) + (u.output_tokens || 0), size: this.opts.contextSize || 272000 });
-    } else if (ev.type === 'turn.failed') turn.failure = (ev.error && ev.error.message) || 'o turno falhou';
+    else if (ev.type === 'turn.completed') turn.usage = ev.usage || {};
+    else if (ev.type === 'turn.failed') turn.failure = (ev.error && ev.error.message) || 'o turno falhou';
     else if (ev.type === 'error') turn.lastError = ev.message || (ev.error && ev.error.message) || 'erro';
     eventUpdates(ev).forEach((u) => this.opts.onUpdate(u));
+  }
+
+  // modelo e contexto do turno que acabou, pelo rollout da thread (o caminho fica guardado)
+  turnInfo() {
+    const id = this.sessionId;
+    if (!id) return null;
+    try {
+      if (!this.rollout || this.rollout.id !== id || !fs.existsSync(this.rollout.file)) {
+        const file = findRollout(id, this.opts.env);
+        this.rollout = file ? { id, file } : null;
+      }
+      return this.rollout ? rolloutInfo(this.rollout.file) : null;
+    } catch {
+      return null;
+    }
   }
 
   cancel() {
@@ -346,4 +458,4 @@ class CodexEngine {
   }
 }
 
-module.exports = { CodexEngine, findCodex, buildCodexArgs, codexMcpArgs, sandboxFor, blocksToText, eventUpdates, toml };
+module.exports = { CodexEngine, findCodex, buildCodexArgs, codexMcpArgs, sandboxFor, blocksToText, eventUpdates, toml, findRollout, rolloutInfo };

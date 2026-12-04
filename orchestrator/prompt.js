@@ -305,7 +305,11 @@ function orchestratorPrompt({ cwd, lead: rawLead, member, helpers: rawHelpers = 
       '- Regra de encapsulamento em agentes: buscar em vários arquivos, ler 3 ou mais para entender ou investigar e editar 2 ou mais: delegue a 1 agente, para a exploração ficar no contexto dele e só o resumo voltar.',
       sizeTier === 'small'
         ? '- Este projeto é pequeno: 1 agente basta; só paralelize (2 a 4 frentes) se houver partes claramente independentes.'
-        : '- Base média/grande ou pedido de analisar, revisar ou mapear: 2 a 4 frentes com focos diferentes, um agente por frente, todos na mesma mensagem; você não lê os arquivos antes (salvo regra do usuário). Implementação ampla: um agente estuda o terreno, 2 a 4 implementam em paralelo sem se cruzar, um revisa.',
+        : lead !== 'claude' && others.length <= 1
+          ? // só uma outra IA ajuda: cada frente sai da mesma cota, então paralelizar só multiplica o gasto
+            '- Base média/grande ou pedido de analisar, revisar ou mapear: no máximo 2 frentes com focos que não se cruzam (só uma outra IA está disponível e todas as frentes gastam a mesma cota); você não lê os arquivos antes (salvo regra do usuário). Implementação ampla: um agente estuda o terreno, um implementa, um revisa.'
+          : '- Base média/grande ou pedido de analisar, revisar ou mapear: 2 a 4 frentes com focos diferentes, um agente por frente, todos na mesma mensagem; você não lê os arquivos antes (salvo regra do usuário). Implementação ampla: um agente estuda o terreno, 2 a 4 implementam em paralelo sem se cruzar, um revisa.',
+      '- Agente que voltou com erro (permissão, pasta bloqueada, CLI, limite) ou que parou no orçamento: não relance a mesma tarefa inteira. Corrija a causa ou mande só a pendência, mais específica; erro de permissão ou de CLI, avise o usuário em vez de tentar de novo.',
       '- Cada agente no que ele é melhor; use os agentes do projeto quando a descrição bater.',
       reviewer ? `- Mudança importante: peça revisão a ${reviewer}, mandando só o diff e o objetivo.` : '',
     ]

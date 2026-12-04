@@ -34,6 +34,7 @@ function addSpend(s, ev) {
     const eng = String(ev.engine || 'desconhecida');
     const be = sp.byEngine[eng] || (sp.byEngine[eng] = { tokens: 0, turns: 0 });
     be.tokens += tokens;
+    be.cacheRead = (be.cacheRead || 0) + n(u.cacheRead);
     be.turns += 1;
   }
   // agentes das pontes (ask_claude, ask_gpt, ask_gemini): entram no total, separados por IA
@@ -49,6 +50,7 @@ function addSpend(s, ev) {
       const key = `${eng} (agentes)`;
       const be = sp.byEngine[key] || (sp.byEngine[key] = { tokens: 0, turns: 0 });
       be.tokens += t;
+      be.cacheRead = (be.cacheRead || 0) + n(a.cacheRead);
       be.turns += 1;
     });
   }

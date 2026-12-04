@@ -313,7 +313,9 @@ function createRingBuffer(limit) {
   };
 }
 
-export function runChild(command, args, { cwd, env, input, timeoutMs, ctx, maxBytes } = {}) {
+// onStdout(chunk, stop): acompanha a saída enquanto roda; stop(motivo) encerra o processo e a
+// chamada volta com { budget: motivo } (orçamento do agente estourado)
+export function runChild(command, args, { cwd, env, input, timeoutMs, ctx, maxBytes, onStdout } = {}) {
   return new Promise((done) => {
     if (ctx && ctx.cancelled) return done({ code: -1, out: "", err: "", cancelled: true });
     const limit = maxBytes || 4 * 1024 * 1024;
@@ -345,7 +347,18 @@ export function runChild(command, args, { cwd, env, input, timeoutMs, ctx, maxBy
     }, timeoutMs);
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (d) => outBuf.push(d));
+    const stop = (reason) => {
+      proc.killTree(child);
+      finish({ code: -1, budget: String(reason || "orçamento") });
+    };
+    child.stdout.on("data", (d) => {
+      outBuf.push(d);
+      if (onStdout && !finished) {
+        try {
+          onStdout(d, stop);
+        } catch {}
+      }
+    });
     child.stderr.on("data", (d) => errBuf.push(d));
     child.on("error", (e) => finish({ code: -1, err: e.message, spawnError: true }));
     child.on("close", (code, signal) => finish({ code, signal }));

@@ -2,13 +2,15 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const os = require('os');
-const { buildCodexArgs, codexMcpArgs, eventUpdates, CodexEngine, blocksToText } = require('../engines/codex');
+const fs = require('fs');
+const path = require('path');
+const { buildCodexArgs, codexMcpArgs, eventUpdates, CodexEngine, blocksToText, findRollout, rolloutInfo } = require('../engines/codex');
 const { buildClaudeArgs } = require('../engines/claude');
 const { GeminiEngine } = require('../engines/gemini');
 const { createEngine, normalizeMcp, toClaudeMcpConfig, toAcpMcpServers, instanceOptions, toEvent, EngineRunner } = require('../engines/index');
 const { UnifiedEngine, classify, forcedEngine, encodeResume, decodeResume, modelsFromChoices, routingText } = require('../engines/unified');
 const { quotaOf, pickFallback, quotaStatus } = require('../limits');
-const { unifiedChoice } = require('../providers');
+const { unifiedChoice, parseGptRateLimits } = require('../providers');
 const { orchestratorPrompt } = require('../orchestrator/prompt');
 
 const DASH_RE = /[\u2013\u2014]/;
@@ -146,8 +148,56 @@ test('codex: guarda thread_id, uso e falha do turno sem rodar o CLI', () => {
   assert.equal(eng.sessionId, 'th-1');
   assert.equal(turn.usage.input_tokens, 10);
   assert.match(turn.failure, /usage limit/);
-  assert.equal(updates[0].sessionUpdate, 'usage_update');
+  // o contexto (usage_update) sai no fim do processo, lido do rollout; não no turn.completed
+  assert.equal(updates.length, 0);
   assert.equal(eng.kind, 'gpt');
+});
+
+test('codex: modelo e contexto do turno vêm do rollout da thread', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'apo-codex-'));
+  try {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const dir = path.join(home, 'sessions', String(d.getFullYear()), pad(d.getMonth() + 1), pad(d.getDate()));
+    fs.mkdirSync(dir, { recursive: true });
+    const lines = [
+      { type: 'session_meta', payload: { id: 'th-9' } },
+      { type: 'turn_context', payload: { model: 'gpt-6.2-astra', effort: 'high' } },
+      { type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 900, output_tokens: 100, total_tokens: 1000 }, model_context_window: 400000 } } },
+      { type: 'turn_context', payload: { model: 'gpt-6.2-sol', effort: 'low' } },
+      { type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 41000, output_tokens: 500, total_tokens: 41500 }, model_context_window: 272000 } } },
+    ];
+    fs.writeFileSync(path.join(dir, 'rollout-2026-12-04T10-00-00-th-9.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+    const file = findRollout('th-9', { CODEX_HOME: home });
+    assert.ok(file && file.endsWith('th-9.jsonl'));
+    assert.deepEqual(rolloutInfo(file), { model: 'gpt-6.2-sol', effort: 'low', context: 41500, window: 272000, totals: null });
+    assert.equal(findRollout('../x', { CODEX_HOME: home }), null);
+    const eng = new CodexEngine({ exe: 'codex', log: silent, onUpdate: silent, onExit: silent, env: { CODEX_HOME: home } });
+    eng.sessionId = 'th-9';
+    assert.equal(eng.turnInfo().model, 'gpt-6.2-sol');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('gpt: lê as janelas do account/rateLimits/read do Codex', () => {
+  const now = Math.floor(Date.now() / 1000);
+  const u = parseGptRateLimits({
+    ordinaryUsageAllowed: true,
+    rateLimits: { limitId: 'codex', primary: { usedPercent: 42, windowDurationMins: 300, resetsAt: now + 3600 }, secondary: { usedPercent: 9, windowDurationMins: 10080, resetsAt: now + 86400 }, planType: 'plus' },
+    rateLimitsByLimitId: {
+      codex: { limitId: 'codex', primary: { usedPercent: 42, windowDurationMins: 300, resetsAt: now + 3600 }, secondary: { usedPercent: 9, windowDurationMins: 10080, resetsAt: now + 86400 }, planType: 'plus' },
+      astra: { limitId: 'astra', limitName: 'GPT-6.2-Astra', primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: now + 600 }, secondary: null },
+    },
+  });
+  assert.equal(u.ok, true);
+  assert.equal(u.plan, 'Plus');
+  assert.deepEqual(u.windows.map((w) => [w.key, w.utilization]), [['five_hour', 0.42], ['seven_day', 0.09]]);
+  assert.equal(u.buckets[0].name, 'GPT-6.2-Astra');
+  // o balde de um modelo só (100%) não trava o GPT inteiro
+  assert.equal(quotaStatus('gpt', { subUsage: { gpt: u }, threshold: 0.99 }).exhausted, false);
+  assert.equal(quotaStatus('gpt', { subUsage: { gpt: { ...u, blocked: true } }, threshold: 0.99 }).exhausted, true);
+  assert.equal(parseGptRateLimits({}).ok, false);
 });
 
 test('claude: monta args de streaming com MCP em arquivo, resume e esforço', () => {

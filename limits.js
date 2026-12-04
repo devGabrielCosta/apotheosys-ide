@@ -74,7 +74,13 @@ function windowsFor(key, subUsage, live, nowMs) {
   }
   if (key === 'gpt') {
     const reading = usage.gpt;
-    return ((reading && reading.windows) || []).filter((w) => w.resetsAt || fresh(reading, now));
+    const wins = ((reading && reading.windows) || []).filter((w) => w.resetsAt || fresh(reading, now));
+    // o backend do ChatGPT disse que o uso normal está bloqueado: vale mais que as porcentagens
+    if (reading && reading.blocked && fresh(reading, now)) {
+      const resets = wins.map((w) => w.resetsAt).filter(Boolean);
+      return [...wins, { key: 'blocked', label: 'Uso bloqueado pela OpenAI', utilization: 1, resetsAt: resets.length ? Math.max(...resets) : null }];
+    }
+    return wins;
   }
   const reading = usage.gemini;
   const groups = (reading && reading.groups) || [];

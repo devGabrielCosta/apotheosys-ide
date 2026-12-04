@@ -55,9 +55,16 @@ function findAgy(configured) {
   return known.find(exists) || onPath('agy') || 'agy';
 }
 
+// além do PATH, as pastas do usuário onde o botão Instalar (sem administrador) grava o npm -g
 function findOnPath(name, configured) {
   if (configured) return configured;
-  return onPath(name) || name;
+  const found = onPath(name);
+  if (found) return found;
+  const home = os.homedir();
+  const user = WIN
+    ? [path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'npm', `${name}.cmd`)]
+    : [path.join(home, '.local', 'bin', name), path.join(home, '.npm-global', 'bin', name)];
+  return user.find(exists) || name;
 }
 
 module.exports = { findClaude, findAgy, findOnPath, onPath };

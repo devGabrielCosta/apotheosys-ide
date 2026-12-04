@@ -198,3 +198,39 @@ test('agy sem janela piscando: todo agy aberto pelo Apotheosys vai sem a atualiz
   // outros programas não ganham a variável
   assert.equal(seen[2].env.AGY_CLI_DISABLE_AUTO_UPDATE, process.env.AGY_CLI_DISABLE_AUTO_UPDATE);
 });
+
+test('agente GPT: orçamento de passos e de contexto para o Codex no meio', async () => {
+  const { budgetWatcher, budgetFromEnv } = await import('../mcp/lib/codex-budget.mjs');
+  assert.deepEqual(budgetFromEnv({}), { steps: 60, ctx: 120000, minutes: 25 });
+  assert.deepEqual(budgetFromEnv({ APO_AGENT_STEPS: '0', APO_AGENT_CTX: '50000', APO_AGENT_MIN: '5' }), { steps: 0, ctx: 50000, minutes: 5 });
+  const ev = (o) => JSON.stringify(o) + '\n';
+  const cmd = (i) => ev({ type: 'item.completed', item: { id: `c${i}`, type: 'command_execution', command: 'ls' } });
+  // passos: para no terceiro
+  let why = null;
+  const w = budgetWatcher({ steps: 3, ctx: 0 });
+  w.onData(ev({ type: 'thread.started', thread_id: 'th-1' }) + ev({ type: 'item.completed', item: { type: 'agent_message', text: 'olhando' } }) + cmd(1), (r) => (why = r));
+  w.onData(cmd(2).slice(0, 10), (r) => (why = r));
+  assert.equal(why, null);
+  w.onData(cmd(2).slice(10) + cmd(3), (r) => (why = r));
+  assert.equal(why, '3 passos');
+  assert.equal(w.threadId, 'th-1');
+  assert.equal(w.lastMessage, 'olhando');
+  // contexto: confere a cada 3 passos
+  why = null;
+  const seen = [];
+  const c = budgetWatcher({ steps: 0, ctx: 100000 }, (tid) => (seen.push(tid), 150000));
+  c.onData(ev({ type: 'thread.started', thread_id: 'th-2' }) + cmd(1) + cmd(2), (r) => (why = r));
+  assert.equal(why, null);
+  c.onData(cmd(3), (r) => (why = r));
+  assert.equal(why, 'contexto de 150k tokens');
+  assert.deepEqual(seen, ['th-2']);
+});
+
+test('orquestrador: com uma IA ajudante só, no máximo 2 frentes e sem relançar agente que falhou', () => {
+  const { orchestratorPrompt } = require('../orchestrator/prompt');
+  const p = orchestratorPrompt({ cwd: '/p', lead: 'gpt', helpers: { claude: true }, access: { level: 'auto' }, repoMap: { sizeTier: 'large' } });
+  assert.match(p, /no máximo 2 frentes/);
+  assert.match(p, /não relance a mesma tarefa inteira/);
+  const many = orchestratorPrompt({ cwd: '/p', lead: 'gpt', helpers: { claude: true, gemini: true }, access: { level: 'auto' }, repoMap: { sizeTier: 'large' } });
+  assert.match(many, /2 a 4 frentes/);
+});

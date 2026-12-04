@@ -2,6 +2,7 @@ import { readFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { budgetFromEnv, budgetWatcher, threadContext, threadTotals } from "./lib/codex-budget.mjs";
 import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, text, conversationContext, CONTEXT_PARAM, ESCALATE_TAIL, ESCALATE_PARAM, escalationRequest, escalatedPrompt, prefixed, commitContext, capReply, recordUsage, contextWanted } from "./lib/server.mjs";
 
 const CODEX = process.env.CODEX_PATH || "codex";
@@ -14,7 +15,16 @@ let limitUntil = 0;
 
 const REUSE_IDLE_MS = Math.max(0, Number(process.env.CODEX_REUSE_IDLE_S ?? 1800)) * 1000;
 const REUSE_MAX_TURNS = Math.max(1, Number(process.env.CODEX_REUSE_MAX_TURNS ?? 8));
+// sessão do agente que já passou deste contexto não é continuada: cada passo dela reenviaria o
+// histórico inteiro (um agente com 150k de histórico e 50 passos gasta ~7M de tokens)
+const REUSE_MAX_CTX = Math.max(10000, Number(process.env.CODEX_REUSE_MAX_CTX ?? 60000));
 const sessions = new Map();
+
+// orçamento de cada agente GPT (apotheosys.agents.budget.*): ver lib/codex-budget.mjs
+const BUDGET = budgetFromEnv(process.env);
+const WRAP_UP = (why) =>
+  `ORÇAMENTO ESGOTADO (${why}). Não use mais nenhuma ferramenta. Responda agora, só com o que já levantou, neste formato curto: ` +
+  "RESUMO (até 5 linhas) · ARQUIVOS alterados · PENDÊNCIAS (o que faltou, específico o bastante para outra chamada continuar).";
 
 function reusable(key, wantNew) {
   const c = sessions.get(key);
@@ -78,7 +88,8 @@ async function askGpt(a, ctx) {
   if (!a.prompt || typeof a.prompt !== "string") return text("Falta o 'prompt'.", true);
   const cwd = resolveCwd(a.cwd);
   const model = safeOption(a.model, "model");
-  const timeout = clampTimeout(a.timeout_seconds, DEFAULT_TIMEOUT_S);
+  const asked = clampTimeout(a.timeout_seconds, DEFAULT_TIMEOUT_S);
+  const timeout = BUDGET.minutes ? Math.min(asked, BUDGET.minutes * 60) : asked;
   const access = accessLevel();
   const editing = a.mode === "edit" && access !== "plan" && access !== "ask";
   const outFile = join(tmpdir(), `apotheosys-gpt-${randomUUID()}.txt`);
@@ -108,35 +119,63 @@ async function askGpt(a, ctx) {
   const at = LADDER.indexOf(effort || "medium");
   const nextEffort = a.escalar !== false && at >= 0 && at < LADDER.length - 1 ? LADDER[Math.max(at + 1, LADDER.indexOf("medium"))] : null;
   const tail =
-    "\n\nO pacote acima é o ponto de partida: leia e investigue o que mais precisar no projeto para fazer bem feito." +
+    "\n\nFique no escopo do pacote acima: leia só o que a tarefa precisa (busque o trecho em vez de abrir arquivo inteiro, não rode a suíte toda sem necessidade) e pare assim que o critério de pronto for atingido." +
     (nextEffort ? ESCALATE_TAIL : "") +
     "\n\nNo final, responda só neste formato curto: RESUMO (até 5 linhas) · ARQUIVOS alterados · PENDÊNCIAS.";
   const note = a.mode === "edit" && !editing ? "\n\n[O usuário não liberou edição agora: só leia e proponha.]" : "";
   ctx.progress(prev ? "GPT trabalhando (continuando a sessão)" : "GPT trabalhando");
+  const record = (u) => {
+    if (u) recordUsage({ engine: "gpt", model: model || "", input: Math.max(0, (u.input_tokens || 0) - (u.cached_input_tokens || 0)), cacheRead: u.cached_input_tokens, output: u.output_tokens });
+  };
   try {
-    const run = (resume) =>
-      runChild(CODEX, argsFor(resume), {
-        cwd,
-        input: conversationContext(key, { fresh: !resume, enabled: contextWanted(a) }) + a.prompt + note + tail,
-        timeoutMs: timeout * 1000,
-        ctx,
-      });
-    let r = await run(prev && prev.id);
+    const run = (resume, input, limits, timeoutMs) => {
+      const w = budgetWatcher(limits || BUDGET);
+      return runChild(CODEX, argsFor(resume), { cwd, input, timeoutMs: timeoutMs || timeout * 1000, ctx, onStdout: w.onData }).then((r) => ({ ...r, watch: w }));
+    };
+    const inputFor = (resume) => conversationContext(key, { fresh: !resume, enabled: contextWanted(a) }) + a.prompt + note + tail;
+    const before = prev ? threadTotals(prev.id) : null;
+    let r = await run(prev && prev.id, inputFor(prev && prev.id));
     let resumed = !!prev;
-    if (prev && !r.cancelled && !r.timedOut && !r.spawnError && r.code !== 0 && !LIMIT.test(r.err + r.out)) {
+    if (prev && !r.budget && !r.cancelled && !r.timedOut && !r.spawnError && r.code !== 0 && !LIMIT.test(r.err + r.out)) {
       sessions.delete(key);
       resumed = false;
-      r = await run(null);
+      r = await run(null, inputFor(null));
     }
     if (r.cancelled) return text("Cancelado.", true);
-    if (r.timedOut) return text(`Tempo esgotado (${timeout}s).`, true);
     if (r.spawnError) return text(`Falha ao iniciar o Codex (${CODEX}): ${r.err}`, true);
-    const events = parseEvents(r.out);
-    if (events.usage) {
-      const u = events.usage;
-      recordUsage({ engine: "gpt", model: model || "", input: Math.max(0, (u.input_tokens || 0) - (u.cached_input_tokens || 0)), cacheRead: u.cached_input_tokens, output: u.output_tokens });
+    if (r.budget || r.timedOut) {
+      // orçamento estourado: o processo parou sem turn.completed, então o gasto vem do rollout;
+      // depois um fechamento curto na mesma thread (sem ferramentas) entrega o que já foi feito
+      const why = r.budget || `${Math.round(timeout / 60)} min`;
+      const tid = r.watch.threadId;
+      sessions.delete(key);
+      const after = threadTotals(tid);
+      if (after) {
+        const b = resumed && before ? before : { input: 0, cached: 0, output: 0 };
+        record({ input_tokens: Math.max(0, after.input - b.input), cached_input_tokens: Math.max(0, after.cached - b.cached), output_tokens: Math.max(0, after.output - b.output) });
+      }
+      let partial = r.watch.lastMessage;
+      if (tid) {
+        ctx.progress(`GPT atingiu o orçamento (${why}); pedindo o resumo do que já fez`);
+        const wrap = await run(tid, WRAP_UP(why), { steps: 2, ctx: 0 }, 180000);
+        const we = parseEvents(wrap.out);
+        record(we.usage);
+        let msg = "";
+        try {
+          msg = readFileSync(outFile, "utf8").trim();
+        } catch {}
+        partial = msg || we.message || wrap.watch.lastMessage || partial;
+      }
+      return text(`[O agente GPT parou no orçamento (${why}). Não relance a mesma tarefa inteira: se faltou algo, mande só a pendência, mais específica.]\n\n${capReply(partial || "Ele não chegou a escrever um resumo.")}`, !partial);
     }
-    if (events.threadId) sessions.set(key, { id: events.threadId, at: Date.now(), turns: resumed && prev ? prev.turns + 1 : 1 });
+    const events = parseEvents(r.out);
+    record(events.usage);
+    if (events.threadId) {
+      // sessão grande não é continuada: a próxima chamada começa limpa (mais barato que reenviar tudo)
+      const c = threadContext(events.threadId);
+      if (c && c > REUSE_MAX_CTX) sessions.delete(key);
+      else sessions.set(key, { id: events.threadId, at: Date.now(), turns: resumed && prev ? prev.turns + 1 : 1 });
+    }
     let last = "";
     try {
       last = readFileSync(outFile, "utf8").trim();

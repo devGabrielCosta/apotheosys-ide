@@ -3,7 +3,7 @@
   "displayName": "Apotheosys",
   "description": "Central de IAs no VS Code: Claude, Gemini e GPT orquestrando agentes juntos, com regras, memória, skills e limites de uso.",
   "publisher": "matheus-local",
-  "version": "2.13.0",
+  "version": "2.14.0",
   "icon": "media/logo.png",
   "license": "MIT",
   "private": true,
@@ -574,19 +574,19 @@
           "type": "number",
           "default": 60,
           "minimum": 0,
-          "description": "Orçamento de cada agente do Claude, em passos (chamadas de ferramenta). Passou, ele fecha o que está no meio e devolve o que falta dividido em partes, e o orquestrador cria agentes novos para elas. 0 desliga."
+          "description": "Orçamento de cada agente do Claude e do GPT, em passos (chamadas de ferramenta). Passou, ele fecha o que está no meio e devolve o que falta dividido em partes, e o orquestrador cria agentes novos para elas. 0 desliga."
         },
         "apotheosys.agents.budget.contextTokens": {
           "type": "number",
           "default": 120000,
           "minimum": 0,
-          "description": "Orçamento de contexto de cada agente do Claude, em tokens. Acima disso cada passo relê muito texto e fica caro: o agente entrega e o resto vai para agentes novos. 0 desliga."
+          "description": "Orçamento de contexto de cada agente do Claude e do GPT, em tokens. Acima disso cada passo relê muito texto e fica caro: o agente entrega e o resto vai para agentes novos. 0 desliga."
         },
         "apotheosys.agents.budget.minutes": {
           "type": "number",
           "default": 25,
           "minimum": 0,
-          "description": "Tempo máximo de cada agente do Claude, em minutos, antes de entregar o que fez e o que falta. 0 desliga."
+          "description": "Tempo máximo de cada agente do Claude e do GPT, em minutos, antes de entregar o que fez e o que falta. 0 desliga."
         },
         "apotheosys.unified.claudeViaAntigravity": {
           "type": "boolean",
