@@ -10,42 +10,6 @@ const { CodexEngine, buildCodexArgs } = require('../engines/codex');
 const { modelsFromChoices } = require('../engines/unified');
 const { failureHint } = require('../lib/codex-policy');
 const { normalizeText } = require('../lib/workspace-paths');
-const { standaloneAnswer } = require('../lib/answer-context');
-const { answerPrompt } = require('../orchestrator/prompt');
-
-test('contexto pequeno só aceita contas autocontidas, nunca tarefa de código ou continuação', () => {
-  for (const text of ['@gpt Quanto é 1 + 1? Responda somente 2, sem ferramentas.', '2 * 3', 'What is 4 / 2?']) assert.equal(standaloneAnswer(text), true, text);
-  for (const text of ['Continue', '1 + 1 e edite app.js', 'Quanto é 1 + 1 no código anterior?', 'Explique o código', 'Corrija o bug', 'Traduza o arquivo', '1 + 1; apague tudo']) assert.equal(standaloneAnswer(text), false, text);
-});
-
-test('resposta isolada corta carga automática; tarefa seguinte restaura instruções, MCP e conversa', async t => {
-  const { dir, exe } = fixture(t);
-  const log = path.join(dir, 'calls.jsonl');
-  const short = answerPrompt({ access: { level: 'ask' }, kb: { rules: [{ text: 'Não publicar sem autorização.' }] } });
-  assert.match(short, /Não publicar sem autorização/);
-  const engine = new CodexEngine({ exe, cwd: dir, systemPrompt: 'INSTRUCOES_COMPLETAS_DE_CODIGO', answerPrompt: short,
-    mcpServers: [{ name: 'project', command: 'node', args: ['project.mjs'] }], env: { FAKE_CODEX_LOG: log },
-    log: () => {}, onUpdate: () => {}, onExit: () => {} });
-  t.after(() => engine.dispose());
-  await engine.prompt([{ type: 'text', text: 'NOTA_DA_IDE' }, { type: 'text', text: 'Quanto é 1 + 1?', apotheosysAnswerOnly: true }]);
-  assert.equal(engine.sessionId, null);
-  await engine.prompt([{ type: 'text', text: 'Agora implemente o módulo.' }]);
-  await engine.prompt([{ type: 'text', text: 'Continue os testes.' }]);
-  const [simple, code, resumed] = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
-  assert.ok(simple.args.includes('memories.use_memories=false'));
-  assert.ok(simple.args.includes('features.plugins=false'));
-  assert.ok(!simple.args.some(s => s.includes('mcp_servers.project')));
-  assert.doesNotMatch(simple.input, /INSTRUCOES_COMPLETAS_DE_CODIGO|NOTA_DA_IDE/);
-  assert.match(simple.input, /Não publicar sem autorização/);
-  assert.ok(!code.args.includes('resume'));
-  assert.ok(!code.args.includes('memories.use_memories=false'));
-  assert.ok(code.args.some(s => s.includes('mcp_servers.project')));
-  assert.match(code.input, /INSTRUCOES_COMPLETAS_DE_CODIGO/);
-  assert.match(code.input, /Conversa anterior/);
-  assert.match(code.input, /Quanto é 1 \+ 1/);
-  assert.ok(resumed.args.includes('resume'));
-  assert.doesNotMatch(resumed.input, /Conversa anterior|INSTRUCOES_COMPLETAS_DE_CODIGO/);
-});
 
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'apo-native-'));

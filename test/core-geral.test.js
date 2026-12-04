@@ -204,6 +204,28 @@ function makeProvider(engines) {
   return p;
 }
 
+test('chats independentes executam demandas simultâneas sem passar pela fila global', async () => {
+  let active = 0, maximum = 0, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const run = async () => { active++; maximum = Math.max(maximum, active); await gate; active--; return { stopReason: 'end_turn' }; };
+  const a = makeProvider({ 'claude:sonnet': makeEngine('claude', run) });
+  const b = makeProvider({ 'claude:sonnet': makeEngine('claude', run) });
+  try {
+    const first = a.prompt('Implemente a demanda em one-api e one-portal.');
+    const second = b.prompt('Implemente a outra demanda no c-care.');
+    await sleep(30);
+    assert.equal(maximum, 2);
+    assert.equal(a.busy, true);
+    assert.equal(b.busy, true);
+    release();
+    await Promise.all([first, second]);
+    assert.match(a.transcript[0].text, /one-api/);
+    assert.match(b.transcript[0].text, /c-care/);
+    assert.notEqual(a.session.id, b.session.id);
+    assert.equal(require('../package.json').contributes.configuration.properties['apotheosys.orchestrator.singlePerProject'].default, false);
+  } finally { release(); a.cleanup(); b.cleanup(); }
+});
+
 test('failover: prompt novo durante a troca de engine vai para a fila, sem rodar em paralelo', async () => {
   let active = 0;
   let maxActive = 0;

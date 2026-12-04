@@ -103,7 +103,6 @@ function instanceOptions(id, req, deps, handlers) {
     pathMappings: req.pathMappings,
     autonomy: req.autonomy || 'perguntar',
     systemPrompt: req.systemPrompt || '',
-    answerPrompt: req.answerPrompt,
     addDirs: req.addDirs || [],
     log: deps.log || (() => {}),
     resume: req.resume || null,

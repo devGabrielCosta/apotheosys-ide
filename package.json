@@ -789,8 +789,8 @@
         },
         "apotheosys.orchestrator.singlePerProject": {
           "type": "boolean",
-          "default": true,
-          "description": "Mantém um único orquestrador por projeto: cada aba ou janela aberta no mesmo projeto atua como um chat-agente que envia pedidos ao orquestrador único daquele projeto."
+          "default": false,
+          "description": "Opcional: coloca os chats da pasta aberta no VS Code em uma fila e executa um turno por vez. Desligado por padrão para permitir demandas simultâneas, inclusive em conjuntos de repositórios diferentes. Cada chat mantém sua própria sessão e histórico."
         }
       }
     },

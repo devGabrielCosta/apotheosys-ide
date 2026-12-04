@@ -6,7 +6,6 @@ const { spawnSafe, guardStreams, killTree } = require('../lib/proc');
 const { findOnPath } = require('./locate');
 const { policyArgs, failureHint } = require('../lib/codex-policy');
 const { normalizeText } = require('../lib/workspace-paths');
-const { standaloneAnswer, answerContextArgs } = require('../lib/answer-context');
 
 const MAX_BUF = 16 * 1024 * 1024;
 const SANDBOX = { plan: 'read-only', ask: 'read-only', edits: 'workspace-write', auto: 'workspace-write', full: 'full' };
@@ -94,11 +93,10 @@ function buildCodexArgs(o) {
     const v = safeValue(d, 'addDir');
     if (v) args.push('--add-dir', v);
   });
-  const mcp = codexMcpArgs(opts.answerOnly ? [] : opts.mcpServers);
+  const mcp = codexMcpArgs(opts.mcpServers);
   args.push(...mcp.args);
   const resume = safeValue(opts.resume, 'resume');
   if (resume) args.push('resume', resume);
-  if (opts.answerOnly) args.push(...answerContextArgs());
   (opts.images || []).forEach((p) => {
     const v = safeValue(p, 'image');
     if (v) args.push('-i', v);
@@ -300,24 +298,19 @@ class CodexEngine {
     this.opts.log(`[codex] ${this.exe} (modelo ${this.opts.model || 'padrão'}, autonomia ${this.opts.autonomy})\n`);
   }
 
-  argsFor(images, answerOnly) {
+  argsFor(images) {
     const o = this.opts;
-    return buildCodexArgs({ model: o.model, effort: o.effort, mode: o.mode, autonomy: o.autonomy, cwd: o.cwd, addDirs: o.addDirs, mcpServers: o.mcpServers, resume: this.sessionId, images, answerOnly });
+    return buildCodexArgs({ model: o.model, effort: o.effort, mode: o.mode, autonomy: o.autonomy, cwd: o.cwd, addDirs: o.addDirs, mcpServers: o.mcpServers, resume: this.sessionId, images });
   }
 
   prompt(blocks) {
     if (this.exited) return Promise.reject(new Error('O Codex não está rodando'));
     if (this.turn) return Promise.reject(new Error('Já tem uma resposta em andamento'));
-    const source = Array.isArray(blocks) ? blocks : [{ type: 'text', text: String(blocks || '') }];
-    const simple = source.find((b) => b && b.type === 'text' && b.apotheosysAnswerOnly && standaloneAnswer(b.text));
-    const answerOnly = !this.sessionId && !this.answerHistory && this.opts.answerPrompt !== undefined && !!simple && source.every((b) => b && b.type === 'text');
     const notes = [];
-    const firstNote = answerOnly ? this.opts.answerPrompt : this.firstNote;
-    if (firstNote) notes.push(`[Instruções do Apotheosys]\n${firstNote}`);
-    if (!answerOnly && this.answerHistory) notes.push(this.answerHistory);
+    if (this.firstNote) notes.push(`[Instruções do Apotheosys]\n${this.firstNote}`);
     const autonomy = this.opts.autonomy && this.opts.autonomy !== this.lastSentAutonomy ? this.opts.autonomy : null;
     if (autonomy) notes.push(`[autonomia: ${autonomy}]`);
-    const body = normalizeText([notes.join('\n\n'), blocksToText(answerOnly ? [simple] : blocks)].filter(Boolean).join('\n\n'), this.opts.pathMappings);
+    const body = normalizeText([notes.join('\n\n'), blocksToText(blocks)].filter(Boolean).join('\n\n'), this.opts.pathMappings);
     let built;
     let imageDir;
     const images = [];
@@ -335,8 +328,7 @@ class CodexEngine {
         images.push(file);
         fs.writeFileSync(file, Buffer.from(b.data, 'base64'), { mode: 0o600 });
       }
-      built = this.argsFor(images, answerOnly);
-      this.opts.log(`[codex] contexto ${answerOnly ? 'resposta isolada' : 'completo'}; entrada do Apotheosys: ${body.length} caracteres\n`);
+      built = this.argsFor(images);
     } catch (e) {
       cleanupImages();
       return Promise.reject(e);
@@ -344,7 +336,7 @@ class CodexEngine {
     const startedAt = Date.now();
     const resumedFrom = this.sessionId;
     return new Promise((resolve, reject) => {
-      const turn = { resolve, reject, buf: '', failure: null, lastError: null, stderr: '', usage: null, cancelled: false, settled: false, threadSeen: false, answerOnly, reply: '' };
+      const turn = { resolve, reject, buf: '', failure: null, lastError: null, stderr: '', usage: null, cancelled: false, settled: false, threadSeen: false };
       this.turn = turn;
       const finish = (fn, value) => {
         if (turn.settled) return;
@@ -372,7 +364,7 @@ class CodexEngine {
       child.on('close', (code) => {
         if (turn.buf.trim()) this.onLine(turn, turn.buf.trim());
         turn.buf = '';
-        const info = turn.usage || turn.cancelled ? this.turnInfo(turn.threadId) : null;
+        const info = turn.usage || turn.cancelled ? this.turnInfo() : null;
         const model = (info && info.model) || (this.opts.model && this.opts.model !== 'default' ? this.opts.model : null);
         if (turn.usage) {
           // contexto ocupado = último pedido ao modelo (o usage do turno soma todos os pedidos)
@@ -388,13 +380,7 @@ class CodexEngine {
         }
         if (turn.failure) return finish(reject, new Error(`Codex: ${turn.failure}\n${failureHint(turn.failure + turn.stderr)}`.trim()));
         if (turn.usage) {
-          if (answerOnly) {
-            // Never persist/resume this stripped session as a coding session.
-            this.answerHistory = `[Conversa anterior]\nUsuário: ${simple.text}\nApotheosys: ${turn.reply}`;
-          } else {
-            this.firstNote = null;
-            this.answerHistory = null;
-          }
+          this.firstNote = null;
           if (autonomy) this.lastSentAutonomy = autonomy;
           return finish(resolve, { stopReason: 'end_turn', usage: usageOf(turn.usage, model, startedAt) });
         }
@@ -441,21 +427,17 @@ class CodexEngine {
     if (!ev || typeof ev !== 'object') return;
     if (ev.type === 'thread.started' && ev.thread_id) {
       turn.threadSeen = true;
-      turn.threadId = ev.thread_id;
-      if (!turn.answerOnly) this.sessionId = ev.thread_id;
+      this.sessionId = ev.thread_id;
     }
     else if (ev.type === 'turn.completed') turn.usage = ev.usage || {};
     else if (ev.type === 'turn.failed') turn.failure = (ev.error && ev.error.message) || 'o turno falhou';
     else if (ev.type === 'error') turn.lastError = ev.message || (ev.error && ev.error.message) || 'erro';
-    eventUpdates(ev).forEach((u) => {
-      if (u.sessionUpdate === 'agent_message_chunk' && u.content) turn.reply += u.content.text || '';
-      this.opts.onUpdate(u);
-    });
+    eventUpdates(ev).forEach((u) => this.opts.onUpdate(u));
   }
 
   // modelo e contexto do turno que acabou, pelo rollout da thread (o caminho fica guardado)
-  turnInfo(threadId) {
-    const id = threadId || this.sessionId;
+  turnInfo() {
+    const id = this.sessionId;
     if (!id) return null;
     try {
       if (!this.rollout || this.rollout.id !== id || !fs.existsSync(this.rollout.file)) {

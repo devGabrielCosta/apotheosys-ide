@@ -6,7 +6,6 @@ import policy from "../lib/codex-policy.js";
 import paths from "../lib/workspace-paths.js";
 import routing from "../engines/unified.js";
 import codex from "../engines/codex.js";
-import answerContext from "../lib/answer-context.js";
 import { budgetFromEnv, budgetWatcher, threadContext, threadTotals } from "./lib/codex-budget.mjs";
 import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, text, conversationContext, CONTEXT_PARAM, ESCALATE_TAIL, ESCALATE_PARAM, escalationRequest, escalatedPrompt, prefixed, commitContext, capReply, recordUsage, contextWanted } from "./lib/server.mjs";
 
@@ -111,8 +110,7 @@ async function askGpt(a, ctx) {
   // Match reasoning to the task; never inherit an expensive global effort silently.
   const effort = safeOption(a.effort, "effort") || (selected && selected.effort) || (a.mode === "edit" ? "medium" : "low");
   if (effort && !EFFORTS.includes(effort)) return text(`Esforço inválido: ${effort}.`, true);
-  const answerOnly = a.mode !== "edit" && a.com_contexto === false && answerContext.standaloneAnswer(a.prompt);
-  const key = [cwd, sandbox, model || "", effort || "", answerOnly ? "answer" : "code"].join("|");
+  const key = [cwd, sandbox, model || "", effort || ""].join("|");
   const prev = reusable(key, a.nova_conversa === true);
   const argsFor = (resume) => {
     const args = ["exec", "--json", "--skip-git-repo-check", "-o", outFile];
@@ -121,7 +119,6 @@ async function askGpt(a, ctx) {
     if (effort) args.push("-c", `model_reasoning_effort="${effort}"`);
     validAddDirs().forEach((d) => args.push("--add-dir", d));
     if (resume) args.push("resume", resume);
-    if (answerOnly) args.push(...answerContext.answerContextArgs());
     args.push(...policy.policyArgs(editing ? access : "plan", sandbox));
     args.push("-");
     return args;
@@ -132,7 +129,7 @@ async function askGpt(a, ctx) {
   const LADDER = (supported && supported.efforts && supported.efforts.length ? supported.efforts : ["minimal", "low", "medium", "high", "xhigh"]).filter((e) => e !== "max" && e !== "ultra");
   const at = LADDER.indexOf(effort || "medium");
   const nextEffort = a.escalar !== false && at >= 0 && at < LADDER.length - 1 ? LADDER[Math.max(at + 1, LADDER.indexOf("medium"))] : null;
-  const tail = answerOnly ? "\n\nResponda diretamente, sem ferramentas ou agentes." :
+  const tail =
     "\n\nFique no escopo do pacote acima: leia só o que a tarefa precisa (busque o trecho em vez de abrir arquivo inteiro, não rode a suíte toda sem necessidade) e pare assim que o critério de pronto for atingido." +
     (nextEffort ? ESCALATE_TAIL : "") +
     "\n\nNo final, responda só neste formato curto: RESUMO (até 5 linhas) · ARQUIVOS alterados · PENDÊNCIAS.";

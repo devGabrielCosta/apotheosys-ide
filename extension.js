@@ -8,8 +8,7 @@ const crypto = require('crypto');
 const { ClaudeEngine } = require('./engines/claude');
 const { GeminiEngine } = require('./engines/gemini');
 const { CodexEngine } = require('./engines/codex');
-const { orchestratorPrompt, answerPrompt } = require('./orchestrator/prompt');
-const { standaloneAnswer } = require('./lib/answer-context');
+const { orchestratorPrompt } = require('./orchestrator/prompt');
 const { PROVIDERS, run, fetchClaudeUsage, fetchGeminiUsage, fetchGptUsage, groupGptModels, unifiedChoice, installSteps, NO_PERMISSION } = require('./providers');
 const { UnifiedEngine } = require('./engines/unified');
 const { modelLabel } = require('./engines/agy-subagents');
@@ -1464,7 +1463,7 @@ class ApotheosysProvider {
   }
 
   singlePerProjectEnabled() {
-    return hasProjectWorkspace() && !!this.projectOrchestrator && config().get('orchestrator.singlePerProject', true) !== false;
+    return hasProjectWorkspace() && !!this.projectOrchestrator && config().get('orchestrator.singlePerProject', false) === true;
   }
 
   postLocal(msg) {
@@ -4436,7 +4435,6 @@ class ApotheosysProvider {
       autonomy: this.autonomy,
       model,
       systemPrompt,
-      answerPrompt: c.get('tools.lean', true) !== false ? answerPrompt({ access: promptAccess, kb }) : undefined,
       addDirs: bridgeAccess.dirs,
       log: (s) => this.output.append(s),
       onUpdate: (u) => this.onUpdate(engine, u),
@@ -6500,9 +6498,6 @@ class ApotheosysProvider {
         }
         if (!engine) throw new Error('Nenhuma IA disponível agora.');
         const blocks = this.buildPrompt(text, attach, images);
-        if (!attach && !(images && images.length) && !this.transcript.length && !this.handoff && !this.steerNote && standaloneAnswer(text)) {
-          blocks[0].apotheosysAnswerOnly = true;
-        }
         const notes = [];
         if (this._activeChannelNote) {
           notes.push(this._activeChannelNote);
