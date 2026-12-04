@@ -1554,6 +1554,7 @@ class ApotheosysProvider {
     this.pendingKills.clear();
     this.saveSession();
     this.stop();
+    this.activeRequest = null;
     if (s.contextIsolation !== 1 && Array.isArray(s.events)) {
       const recovered = transcriptFromEvents(s.events);
       if (recovered.length) s.transcript = recovered;
@@ -2437,6 +2438,7 @@ class ApotheosysProvider {
     const kind = this.orchestrator.split(':')[0];
     this.post({
       type: 'session',
+      paused: !!(this.session && this.session.paused),
       configOptions: opts,
       orchestrators: choices,
       orchestrator: choices.length ? this.orchestrator : null,
@@ -3418,6 +3420,7 @@ class ApotheosysProvider {
   }
 
   engineIdleForCompact() {
+    if (this.session && this.session.paused) return false;
     const po = this.projectOrchestrator;
     return !(
       this.engineBusy() ||
@@ -3878,6 +3881,12 @@ class ApotheosysProvider {
         this.pendingVerifyFix = null;
         this.verifyCycle = 0;
         this.cancel();
+        break;
+      case 'pause':
+        this.pauseExecution();
+        break;
+      case 'resumePaused':
+        await this.resumePausedExecution();
         break;
       case 'permission':
         this.answerPermission(m.reqId, m.optionId);
@@ -5935,6 +5944,34 @@ class ApotheosysProvider {
     this.cancelLocalEngine();
   }
 
+  pauseExecution() {
+    if (!this.session || (!this.busy && !this.turnRunning) || this.session.paused) return;
+    const lastUser = [...(this.session.events || [])].reverse().find((e) => e.type === 'user');
+    const request = this.activeRequest || (lastUser && { text: lastUser.text });
+    if (!request || !request.text) return;
+    this.session.paused = { text: request.text, attach: !!request.attach, label: request.label || null, at: Date.now(), queue: this.queue.slice() };
+    this.queue = [];
+    this.clearIdleCompact();
+    this.clearPostTurnCompact();
+    this.saveSession();
+    this.post({ type: 'pauseState', paused: true });
+    this.cancel();
+    this.post({ type: 'note', text: 'Pausa solicitada. O turno será interrompido; o pedido e o progresso ficam salvos para Continuar, inclusive após recarregar a janela.' });
+  }
+
+  async resumePausedExecution() {
+    const paused = this.session && this.session.paused;
+    if (!paused || this.busy || this.turnRunning) return;
+    this.session.paused = null;
+    this.queue = [...(paused.queue || []), ...this.queue];
+    this.saveSession();
+    this.post({ type: 'pauseState', paused: false });
+    const text = 'Retome a execução pausada do pedido abaixo, usando o histórico e o Livro deste chat. ' +
+      'Confira o estado do que ficou em andamento antes de agir; preserve o que já foi concluído e não repita operações externas já realizadas.\n\nPedido original:\n' + paused.text;
+    this.post({ type: 'userBubble', text: 'Continuar execução pausada', label: 'Retomar' });
+    await this.prompt(text, false, paused.label, [], { resumePaused: true });
+  }
+
   buildPrompt(text, attach, images) {
     const blocks = [{ type: 'text', text }];
     (images || []).forEach((img) => {
@@ -5959,6 +5996,7 @@ class ApotheosysProvider {
   }
 
   drainNext(opts) {
+    if (this.session && this.session.paused) return;
     if (this.busy) return;
     const wasCancelled = !!(opts && opts.wasCancelled);
     const hadError = !!(opts && opts.hadError);
@@ -6328,6 +6366,11 @@ class ApotheosysProvider {
     }
     const isVerifyFix = !!(opts && opts.isVerifyFix);
     const fromOrchestrator = !!(opts && opts._fromOrchestrator);
+    if (this.session && this.session.paused && !this.busy && !this.turnRunning) {
+      this.queue = [...(this.session.paused.queue || []), ...this.queue];
+      this.session.paused = null;
+      this.post({ type: 'pauseState', paused: false });
+    }
 
     if (!fromOrchestrator && this.singlePerProjectEnabled()) {
       if (this.busy) {
@@ -6404,6 +6447,7 @@ class ApotheosysProvider {
     let cpId = null;
     const cwd = workspaceCwd();
     this.turnRunning = true;
+    this.activeRequest = { text, attach: !!attach, label: label || null };
     this.cancelPending = false;
     this.clearPostTurnCompact();
     try {
@@ -6692,7 +6736,15 @@ class ApotheosysProvider {
       throw e;
     } finally {
       this.turnRunning = false;
+      this.activeRequest = null;
       this.cancelPending = false;
+      if (this.session && this.session.paused && this.engine) {
+        // After the interrupted turn has settled, stop its MCP/process tree too.
+        // A paused chat must not leave paid background agents running invisibly.
+        this.saveSession();
+        this.stop();
+        this.pendingResume = { engines: { ...(this.session.engines || {}) } };
+      }
       if (!fromOrchestrator) {
         if (this.session && this.inflight) this.inflight.clear(this.session.id);
         this.saveSession();
@@ -7023,6 +7075,7 @@ ${isEditor ? '' : '<div id="tabstrip" class="tabstrip" role="tablist" aria-label
 <div id="composer">
   <div id="banner" role="status" hidden></div>
   <div id="working" aria-live="polite" hidden><span class="spin"></span><span class="w-label">Trabalhando</span><span class="dots"></span><button id="stopLink" type="button" class="linkbtn">parar (Esc)</button></div>
+  <button id="pauseExecution" type="button" class="linkbtn" hidden title="Interromper e salvar o progresso para retomar depois">Pausar execução</button>
   <div id="slash" hidden></div>
   <div id="accountsPop" class="accounts pop" hidden></div>
   <div id="picker" class="pop" hidden></div>

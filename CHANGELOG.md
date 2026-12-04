@@ -2,6 +2,8 @@
 
 ## 2.14.1
 
+- Cada chat oferece Pausar execução / Continuar execução. A pausa interrompe o turno, guarda pedido e fila local e conserva o progresso no histórico; a retomada fica disponível após reabrir/recarregar a conversa. Não congela processos no meio de um comando e não cancela outros chats.
+
 - A fila do projeto executa cada aba na sessão da própria conversa. Restauração de histórico antigo recupera pedidos e respostas pelos eventos visíveis e reconstrói um Livro separado, preservando os arquivos originais e evitando retomar threads compartilhadas. Pedidos remotos sem contexto isolado falham explicitamente em vez de usar a conversa de outra janela.
 - Chats executam de forma independente e simultânea por padrão. A fila única da pasta aberta passa a ser opcional (`orchestrator.singlePerProject`, desativada por padrão), sem bloquear demandas em conjuntos de repositórios diferentes.
 

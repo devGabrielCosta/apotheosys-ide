@@ -90,8 +90,27 @@ function harness() {
   for (const f of ['shared/utils.js', 'chat/markdown.js', 'chat/flow-graph.js', 'main.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'media', f), 'utf8'), ctx, { filename: f });
   const send = (data) => (listeners.message || []).forEach((fn) => fn({ data }));
   const texts = () => made.map((e) => String(e.__store.textContent || '') + String(e.__store.innerHTML || ''));
-  return { send, texts, made, byId, ctx };
+  return { send, texts, made, byId, ctx, posted };
 }
+
+test('pausa mostra interrupção pendente e permite continuar depois de reabrir a conversa', () => {
+  const h = harness();
+  h.send({ type: 'busy', busy: true });
+  h.byId.pauseExecution.dispatch('click');
+  assert.equal(h.posted.at(-1).type, 'pause');
+  h.send({ type: 'pauseState', paused: true });
+  assert.equal(h.byId.pauseExecution.disabled, true);
+  assert.equal(h.byId.pauseExecution.textContent, 'Pausando…');
+  h.send({ type: 'busy', busy: false });
+  assert.equal(h.byId.pauseExecution.textContent, 'Continuar execução');
+  assert.equal(h.byId.pauseExecution.disabled, false);
+  h.byId.pauseExecution.dispatch('click');
+  assert.equal(h.posted.at(-1).type, 'resumePaused');
+  const reopened = harness();
+  reopened.send({ type: 'session', paused: true });
+  assert.equal(reopened.byId.pauseExecution.hidden, false);
+  assert.equal(reopened.byId.pauseExecution.textContent, 'Continuar execução');
+});
 
 const user = { type: 'user', text: 'refatora o loader de fases' };
 test('painel soma agentes GPT por modelo em execução e replay sem duplicar recibos', () => {

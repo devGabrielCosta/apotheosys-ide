@@ -37,6 +37,15 @@
   const cfgBtn = $('cfgBtn');
   const acctsBtn = $('accts');
   const post = (m) => vscode.postMessage(m);
+  let executionPaused = false;
+  function renderPauseExecution() {
+    const button = $('pauseExecution');
+    if (!button) return;
+    button.hidden = !busy && !executionPaused;
+    button.disabled = executionPaused && busy;
+    button.textContent = executionPaused ? (busy ? 'Pausando…' : 'Continuar execução') : 'Pausar execução';
+    button.title = executionPaused ? 'Retomar o pedido com o progresso salvo deste chat' : 'Interromper o turno e salvar o pedido e o progresso para retomar depois';
+  }
 
   if (msgs) {
     msgs.setAttribute('aria-live', 'polite');
@@ -1890,6 +1899,7 @@
   function setBusy(b) {
     const was = busy;
     busy = !!b;
+    renderPauseExecution();
     if (busy && !was) busySince = turnStartedAt && Date.now() - turnStartedAt < 5000 ? turnStartedAt : Date.now();
     if (!busy) busySince = 0;
     syncSendBtn();
@@ -2283,6 +2293,7 @@
     else send();
   });
   $('stopLink').addEventListener('click', (e) => post({ type: e.currentTarget.dataset.mode === 'killAll' ? 'killAllSubagents' : 'cancel' }));
+  if ($('pauseExecution')) $('pauseExecution').addEventListener('click', () => post({ type: executionPaused ? 'resumePaused' : 'pause' }));
   ctxBtn.addEventListener('click', () => {
     attach = !attach;
     state = { ...state, attach };
@@ -3569,6 +3580,8 @@
         }
         break;
       case 'session':
+        executionPaused = !!m.paused;
+        renderPauseExecution();
         renderOptions(m.configOptions);
         subtitleEl.textContent = m.subtitle || '';
         subtitleEl.hidden = !m.subtitle;
@@ -3653,7 +3666,9 @@
         openPop(accountsPop, true);
         break;
       case 'reset':
+        executionPaused = false;
         reset(m.loading, m);
+        renderPauseExecution();
         break;
       case 'loaded':
         loading = false;
@@ -3669,6 +3684,10 @@
         break;
       case 'permissionsCancelled':
         permissionsCancelled();
+        break;
+      case 'pauseState':
+        executionPaused = !!m.paused;
+        renderPauseExecution();
         break;
       case 'busy':
         setBusy(m.busy);

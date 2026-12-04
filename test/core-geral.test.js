@@ -226,6 +226,39 @@ test('chats independentes executam demandas simultâneas sem passar pela fila gl
   } finally { release(); a.cleanup(); b.cleanup(); }
 });
 
+test('pausar preserva pedido, progresso e fila; continuar após reabrir retoma só esse chat', async () => {
+  let finish;
+  const engine = makeEngine('claude', () => new Promise(resolve => { finish = resolve; }));
+  const p = makeProvider({ 'claude:sonnet': engine });
+  const other = makeProvider({ 'claude:sonnet': makeEngine('claude', async () => ({ stopReason: 'end_turn' })) });
+  p.saveSession = () => { if (p.session) p.store.save({ ...p.session, transcript: p.transcript }); };
+  try {
+    const run = p.prompt('Corrija a integração dos laboratórios.');
+    await sleep(20);
+    p.turnText = 'Arquivo de configuração já conferido.';
+    p.queue = [{ text: 'depois revise o diff', attachments: [] }];
+    p.pauseExecution();
+    assert.equal(engine.cancelled, true);
+    assert.equal(other.engine.cancelled, false);
+    assert.equal(p.session.paused.text, 'Corrija a integração dos laboratórios.');
+    assert.equal(p.session.paused.queue.length, 1);
+    finish({ stopReason: 'cancelled' });
+    await run;
+    const saved = p.store.load(p.session.id);
+    assert.equal(saved.paused.text, 'Corrija a integração dos laboratórios.');
+    assert.ok(saved.transcript.some(e => e.text.includes('configuração já conferido')));
+    assert.equal(p.queue.length, 0);
+    other.session = saved;
+    other.transcript = saved.transcript;
+    other.drainNext = () => {};
+    await other.resumePausedExecution();
+    assert.equal(other.session.paused, null);
+    assert.equal(other.engine.calls.length, 1);
+    assert.match(other.engine.calls[0][0].text, /Pedido original:\nCorrija a integração dos laboratórios/);
+    assert.equal(other.queue[0].text, 'depois revise o diff');
+  } finally { if (finish) finish({ stopReason: 'cancelled' }); p.cleanup(); other.cleanup(); }
+});
+
 test('failover: prompt novo durante a troca de engine vai para a fila, sem rodar em paralelo', async () => {
   let active = 0;
   let maxActive = 0;
