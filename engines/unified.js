@@ -126,9 +126,9 @@ function modelsFromChoices(choices) {
   }
   const gpt = list.filter((c) => /^gpt:/.test(c.value) && c.value !== 'gpt:default');
   if (gpt.length) {
-    const fast = pick(gpt, /mini|nano/i) || gpt[0];
-    const build = pick(gpt, /codex/i) || gpt.find((c) => !/mini|nano/i.test(c.value)) || gpt[0];
-    const crit = gpt.find((c) => !/mini|nano|codex/i.test(c.value)) || build;
+    const fast = pick(gpt, /luna|mini|nano/i) || pick(gpt, /sol/i) || gpt[0];
+    const build = pick(gpt, /sol/i) || pick(gpt, /codex/i) || gpt.find((c) => !/luna|mini|nano|astra/i.test(c.value)) || fast;
+    const crit = pick(gpt, /astra/i) || gpt.find((c) => !/luna|mini|nano|codex/i.test(c.value)) || build;
     out.codex = {
       rapido: { model: fast.value.slice(4), effort: effortFrom(fast, 'low') || 'low' },
       construcao: { model: build.value.slice(4), effort: effortFrom(build, 'medium') || 'medium' },
@@ -440,6 +440,7 @@ class UnifiedEngine {
             context: this.contextFor(id, partial),
             freshContext: () => this.contextFor(id, partial, true),
             cwd: this.opts.cwd,
+            pathMappings: this.opts.pathMappings,
             model: step.model,
             effort: step.effort,
             systemPrompt: this.systemPromptFor(id),

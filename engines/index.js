@@ -100,6 +100,7 @@ function instanceOptions(id, req, deps, handlers) {
   const mcp = normalizeMcp(req.mcpServers);
   const common = {
     cwd: req.cwd,
+    pathMappings: req.pathMappings,
     autonomy: req.autonomy || 'perguntar',
     systemPrompt: req.systemPrompt || '',
     addDirs: req.addDirs || [],

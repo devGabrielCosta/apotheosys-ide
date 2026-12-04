@@ -4,11 +4,13 @@ const os = require('os');
 const path = require('path');
 const { spawnSafe, guardStreams, killTree } = require('../lib/proc');
 const { findOnPath } = require('./locate');
+const { policyArgs, failureHint } = require('../lib/codex-policy');
+const { normalizeText } = require('../lib/workspace-paths');
 
 const MAX_BUF = 16 * 1024 * 1024;
 const SANDBOX = { plan: 'read-only', ask: 'read-only', edits: 'workspace-write', auto: 'workspace-write', full: 'full' };
 const AUTONOMY_MODE = { planejar: 'plan', perguntar: 'ask', auto: 'auto' };
-const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'];
+const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const SECRET_ENV = /TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE/i;
 const MCP_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 // thread/resume failed ... list_turns is not supported yet: o Codex 0.17x às vezes não consegue
@@ -77,8 +79,7 @@ function buildCodexArgs(o) {
   const opts = o || {};
   const args = ['exec', '--json', '--skip-git-repo-check'];
   const sandbox = sandboxFor(opts.mode, opts.autonomy);
-  if (sandbox === 'full') args.push('--dangerously-bypass-approvals-and-sandbox');
-  else args.push('-s', sandbox);
+  if (sandbox !== 'full') args.push('-s', sandbox);
   const model = safeValue(opts.model, 'model');
   if (model && model !== 'default') args.push('-m', model);
   const effort = safeValue(opts.effort, 'effort');
@@ -94,12 +95,13 @@ function buildCodexArgs(o) {
   });
   const mcp = codexMcpArgs(opts.mcpServers);
   args.push(...mcp.args);
+  const resume = safeValue(opts.resume, 'resume');
+  if (resume) args.push('resume', resume);
   (opts.images || []).forEach((p) => {
     const v = safeValue(p, 'image');
     if (v) args.push('-i', v);
   });
-  const resume = safeValue(opts.resume, 'resume');
-  if (resume) args.push('resume', resume);
+  args.push(...policyArgs(opts.mode || AUTONOMY_MODE[opts.autonomy], sandbox));
   args.push('-');
   return { args, env: mcp.env, sandbox };
 }
@@ -296,9 +298,9 @@ class CodexEngine {
     this.opts.log(`[codex] ${this.exe} (modelo ${this.opts.model || 'padrão'}, autonomia ${this.opts.autonomy})\n`);
   }
 
-  argsFor() {
+  argsFor(images) {
     const o = this.opts;
-    return buildCodexArgs({ model: o.model, effort: o.effort, mode: o.mode, autonomy: o.autonomy, cwd: o.cwd, addDirs: o.addDirs, mcpServers: o.mcpServers, resume: this.sessionId });
+    return buildCodexArgs({ model: o.model, effort: o.effort, mode: o.mode, autonomy: o.autonomy, cwd: o.cwd, addDirs: o.addDirs, mcpServers: o.mcpServers, resume: this.sessionId, images });
   }
 
   prompt(blocks) {
@@ -308,11 +310,27 @@ class CodexEngine {
     if (this.firstNote) notes.push(`[Instruções do Apotheosys]\n${this.firstNote}`);
     const autonomy = this.opts.autonomy && this.opts.autonomy !== this.lastSentAutonomy ? this.opts.autonomy : null;
     if (autonomy) notes.push(`[autonomia: ${autonomy}]`);
-    const body = [notes.join('\n\n'), blocksToText(blocks)].filter(Boolean).join('\n\n');
+    const body = normalizeText([notes.join('\n\n'), blocksToText(blocks)].filter(Boolean).join('\n\n'), this.opts.pathMappings);
     let built;
+    let imageDir;
+    const images = [];
+    const cleanupImages = () => {
+      for (const file of images) { try { fs.unlinkSync(file); } catch {} }
+      if (imageDir) { try { fs.rmdirSync(imageDir); } catch {} }
+    };
     try {
-      built = this.argsFor();
+      for (const b of Array.isArray(blocks) ? blocks : []) {
+        if (b.type !== 'image' || !b.data) continue;
+        const ext = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' }[b.mimeType];
+        if (!ext) throw new Error(`Formato de imagem não suportado: ${b.mimeType}`);
+        if (!imageDir) imageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apo-codex-images-'));
+        const file = path.join(imageDir, `${images.length}.${ext}`);
+        images.push(file);
+        fs.writeFileSync(file, Buffer.from(b.data, 'base64'), { mode: 0o600 });
+      }
+      built = this.argsFor(images);
     } catch (e) {
+      cleanupImages();
       return Promise.reject(e);
     }
     const startedAt = Date.now();
@@ -325,6 +343,7 @@ class CodexEngine {
         turn.settled = true;
         if (this.turn === turn) this.turn = null;
         this.proc = null;
+        cleanupImages();
         fn(value);
       };
       let child;
@@ -359,14 +378,14 @@ class CodexEngine {
           this.resumeFailed = true;
           this.sessionId = null;
         }
-        if (turn.failure) return finish(reject, new Error(`Codex: ${turn.failure}`));
+        if (turn.failure) return finish(reject, new Error(`Codex: ${turn.failure}\n${failureHint(turn.failure + turn.stderr)}`.trim()));
         if (turn.usage) {
           this.firstNote = null;
           if (autonomy) this.lastSentAutonomy = autonomy;
           return finish(resolve, { stopReason: 'end_turn', usage: usageOf(turn.usage, model, startedAt) });
         }
         const why = turn.lastError || turn.stderr.trim().split(/\r?\n/).slice(-3).join(' ') || `código ${code}`;
-        finish(reject, new Error(`Codex: ${why}`));
+        finish(reject, new Error(`Codex: ${why}\n${failureHint(why + ' ' + code)}`.trim()));
       });
       try {
         child.stdin.end(body);
@@ -447,7 +466,10 @@ class CodexEngine {
     this.opts.model = model;
   }
 
-  async setConfig() {
+  async setConfig(configId, value) {
+    if (configId !== 'effort') return;
+    if (value != null && !EFFORTS.includes(value)) throw new Error(`Esforço inválido: ${value}.`);
+    this.opts.effort = value || null;
   }
 
   dispose() {

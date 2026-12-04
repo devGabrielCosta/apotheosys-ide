@@ -7,6 +7,7 @@ const cp = require('child_process');
 const crypto = require('crypto');
 const { ClaudeEngine } = require('./engines/claude');
 const { GeminiEngine } = require('./engines/gemini');
+const { CodexEngine } = require('./engines/codex');
 const { orchestratorPrompt } = require('./orchestrator/prompt');
 const { PROVIDERS, run, fetchClaudeUsage, fetchGeminiUsage, fetchGptUsage, groupGptModels, unifiedChoice, installSteps, NO_PERMISSION } = require('./providers');
 const { UnifiedEngine } = require('./engines/unified');
@@ -1882,6 +1883,7 @@ class ApotheosysProvider {
 
   detectCtx(p) {
     return {
+      native: p.id === 'gpt',
       acpExe: p.acpExe ? p.acpExe(config()) : null,
       cachedModels: p.id === 'gpt' ? this.context.globalState.get('gptModels', []) : null,
       // a conta da vez nesta janela (conta extra de Claude ou GPT)
@@ -4358,6 +4360,8 @@ class ApotheosysProvider {
         env: {
           ...this.accountEnv('gpt'),
           CODEX_PATH: PROVIDERS.gpt.exe(c),
+          APO_PATH_MAPPINGS: JSON.stringify(c.get('wsl.pathMappings', {})),
+          CODEX_MODELS: JSON.stringify((this.providers.gpt && this.providers.gpt.models) || []),
           APO_CWD: cwd,
           APO_ACCESS: bridgeAccess.level,
           APO_ADD_DIRS: addDirsEnv,
@@ -4403,6 +4407,7 @@ class ApotheosysProvider {
     const acpServers = toAcpList(kind);
     const common = {
       cwd,
+      pathMappings: c.get('wsl.pathMappings', {}),
       autonomy: this.autonomy,
       model,
       systemPrompt,
@@ -4484,13 +4489,13 @@ class ApotheosysProvider {
         resume: resumeFrom && resumeFrom.sessionId,
       });
     } else if (kind === 'gpt') {
-      engine = new GeminiEngine({
+      engine = new CodexEngine({
         ...common,
         kind: 'gpt',
-        exe: PROVIDERS.gpt.acpExe(c),
+        exe: PROVIDERS.gpt.exe(c),
         env: this.accountEnv('gpt'),
-        args: [],
-        mcpServers: acpServers,
+        effort: this.currentEffort(),
+        mcpServers: toPlainList('gpt'),
         mode: this.permissionModeFor('gpt'),
         resume: resumeFrom && resumeFrom.sessionId,
         onModels: (list) => this.onGptModels(list),
@@ -6773,6 +6778,7 @@ class ApotheosysProvider {
         } else if (configId === 'orchestrator') {
           try {
             await this.engine.setModel(this.engineModelId());
+            if (kind === 'gpt') await this.engine.setConfig('effort', this.currentEffort());
           } catch (e) {
             this.output.appendLine(`[orquestrador] troca a quente falhou, reabrindo a conversa: ${e.message}`);
             await this.restartKeepingChat();

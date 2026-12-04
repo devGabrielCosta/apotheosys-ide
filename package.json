@@ -3,7 +3,7 @@
   "displayName": "Apotheosys",
   "description": "Central de IAs no VS Code: Claude, Gemini e GPT orquestrando agentes juntos, com regras, memória, skills e limites de uso.",
   "publisher": "matheus-local",
-  "version": "2.14.0",
+  "version": "2.14.1",
   "icon": "media/logo.png",
   "license": "MIT",
   "private": true,
@@ -466,6 +466,12 @@
           "type": "string",
           "default": "",
           "description": "Caminho do Codex CLI (GPT). Vazio = 'codex' do PATH."
+        },
+        "apotheosys.wsl.pathMappings": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": { "type": "string" },
+          "description": "No VS Code conectado ao WSL, traduz caminhos Windows em prompts antigos para Linux. Exemplo: {\"X:\":\"/\"} se X: aponta para a raiz desta distribuição. Não amplia as pastas autorizadas."
         },
         "apotheosys.codexAcpPath": {
           "type": "string",

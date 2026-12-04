@@ -141,7 +141,7 @@ async function askGemini(exe, prompt, model) {
 async function askGpt(exe, prompt) {
   const file = path.join(os.tmpdir(), `apotheosys-quick-${crypto.randomUUID()}.txt`);
   try {
-    const r = await run(exe, ['exec', '--skip-git-repo-check', '--ephemeral', '-s', 'read-only', '-o', file, '-'], 150000, prompt);
+      const r = await run(exe, ['exec', '--skip-git-repo-check', '--ephemeral', '-s', 'read-only', '-c', 'approval_policy="never"', '-c', 'model_reasoning_effort="low"', '-o', file, '-'], 150000, prompt);
     let last = '';
     try {
       last = fs.readFileSync(file, 'utf8');

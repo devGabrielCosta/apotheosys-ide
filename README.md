@@ -73,9 +73,23 @@ Na página de [Releases](../../releases/latest):
 |---|---|---|
 | **Claude** | [Claude Code](https://claude.com/claude-code) (extensão ou CLI `claude`), logado | assinatura Claude (Pro ou Max) |
 | **Gemini** | [Antigravity](https://antigravity.google) CLI (`agy`), logado | conta Google (planos do Google AI dão mais cota) |
-| **GPT** | [Codex CLI](https://developers.openai.com/codex/cli): `npm install -g @openai/codex @agentclientprotocol/codex-acp` | conta do ChatGPT |
+| **GPT** | [Codex CLI](https://developers.openai.com/codex/cli): `npm install -g @openai/codex` | conta do ChatGPT |
 
 Basta uma para começar. Com duas ou mais, o modo unificado divide o trabalho e troca sozinho quando uma cota acaba.
+
+### VS Code conectado ao WSL
+
+Instale a extensão no destino **WSL** da janela remota e o Codex dentro da mesma distribuição (`npm install -g @openai/codex`). Confira `codex --version` e `codex login status` em um terminal WSL; o login do Windows e o do Linux podem ter estados diferentes. O GPT usa `codex exec --json`, sem precisar do adaptador `codex-acp`.
+
+Use caminhos Linux nos pedidos, por exemplo `/home/usuario/projeto`. Se uma unidade Windows aponta para a raiz dessa distribuição, é possível traduzir referências antigas configurando, nas configurações remotas:
+
+```json
+"apotheosys.wsl.pathMappings": { "X:": "/" }
+```
+
+Só configure essa tradução se esse for o mapeamento real da unidade. Ela não libera acesso a novas pastas. `apotheosys.access.folders` continua controlando as pastas extras. Uma janela local que abre a unidade de rede não equivale a uma janela conectada ao WSL.
+
+O catálogo e os esforços de raciocínio são consultados na conta ativa. No modo unificado e nas consultas GPT, Luna é preferido para tarefas simples, Sol para implementação e Astra para trabalho crítico, quando disponíveis. A escolha manual de modelo é respeitada. O modo automático usa revisão automática para pedidos de aprovação; leitura e edição limitadas mantêm o sandbox sem depender de confirmação humana no terminal não interativo. Uma rejeição de aprovação é reportada como tal.
 
 No painel **IAs** da Central, cada uma tem um botão de *Instalar* ou *Conectar*. Depois do login ela aparece sozinha. Se o programa estiver num lugar fora do padrão, aponte o caminho em `apotheosys.claudePath`, `apotheosys.path` (agy) ou `apotheosys.codexPath`.
 

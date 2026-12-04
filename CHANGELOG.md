@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.14.1
+
+**Codex nativo, modelos reais e execução no WSL**
+- GPT direto e modo unificado usam o Codex CLI nativo; codex-acp deixa de ser necessário.
+- Modelos e esforços vêm de `model/list` da conta ativa, incluindo Luna, Sol, Astra, max e ultra quando disponíveis.
+- Roteamento GPT escolhe Luna para leitura, Sol para construção e Astra para tarefas críticas, respeitando o catálogo disponível e a escolha manual.
+- Execuções não interativas aplicam política explícita inclusive ao retomar sessões: leitura/edição mantêm sandbox sem pedidos humanos; automático usa revisão automática; acesso total continua sendo escolha explícita.
+- Falhas de aprovação, interrupção de processo e autenticação têm mensagens distintas. Falhas genéricas não repetem automaticamente tarefas de agentes.
+- No WSL, instalação nativa tem prioridade sobre shims Windows herdados do PATH. Mapeamentos opcionais de unidades traduzem caminhos antigos sem ampliar acesso.
+- Imagens anexadas chegam ao GPT nativo e são removidas da pasta temporária ao terminar o turno.
+- Agentes contabilizam o modelo real e descartam arquivos de resposta antigos antes de uma nova execução.
+
 ## 2.14.0
 
 **Cota do GPT visível e agentes GPT com orçamento: bem menos token gasto à toa**

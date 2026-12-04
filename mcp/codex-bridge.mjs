@@ -2,13 +2,20 @@ import { readFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import policy from "../lib/codex-policy.js";
+import paths from "../lib/workspace-paths.js";
+import routing from "../engines/unified.js";
+import codex from "../engines/codex.js";
 import { budgetFromEnv, budgetWatcher, threadContext, threadTotals } from "./lib/codex-budget.mjs";
 import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, text, conversationContext, CONTEXT_PARAM, ESCALATE_TAIL, ESCALATE_PARAM, escalationRequest, escalatedPrompt, prefixed, commitContext, capReply, recordUsage, contextWanted } from "./lib/server.mjs";
 
 const CODEX = process.env.CODEX_PATH || "codex";
 const DEFAULT_TIMEOUT_S = clampTimeout(process.env.CODEX_TIMEOUT_S, 900);
 const LIMIT = /usage limit|rate.?limit|limit (reached|exceeded)|reached your|hit your (usage |rate )?limit|quota (exceeded|exhausted|reached)|exceeded (your |the )?(current )?quota|(usage|credits?) exhausted|resource_exhausted|(status|http|error|code)\W{0,3}429|429 too many|too many requests|out of (credits|usage)/i;
-const EFFORTS = ["minimal", "low", "medium", "high", "xhigh"];
+const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+let catalog = [];
+try { catalog = JSON.parse(process.env.CODEX_MODELS || "[]"); } catch {}
+const tierModels = routing.modelsFromChoices(catalog).codex;
 // depois de bater o limite, não tenta de novo até a hora de voltar (evita turnos perdidos)
 const LIMIT_LOCK_MS = 30 * 60 * 1000;
 let limitUntil = 0;
@@ -70,7 +77,7 @@ const TOOLS = [
         cwd: { type: "string", description: "Pasta do projeto (caminho absoluto)." },
         mode: { type: "string", enum: ["plan", "edit"], description: "plan (padrão) só lê; edit pode editar." },
         model: { type: "string", description: "Modelo opcional do Codex. Padrão: o configurado no Codex." },
-        effort: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh"], description: "Esforço de raciocínio opcional: low para tarefa simples, high para a difícil." },
+        effort: { type: "string", enum: EFFORTS, description: "Esforço de raciocínio opcional: low para tarefa simples, high para a difícil." },
         timeout_seconds: { type: "number", description: `Limite de tempo (máximo 3600). Padrão: ${DEFAULT_TIMEOUT_S}.` },
         nova_conversa: {
           type: "boolean",
@@ -86,8 +93,10 @@ const TOOLS = [
 
 async function askGpt(a, ctx) {
   if (!a.prompt || typeof a.prompt !== "string") return text("Falta o 'prompt'.", true);
-  const cwd = resolveCwd(a.cwd);
-  const model = safeOption(a.model, "model");
+  const cwd = resolveCwd(a.cwd ? paths.normalizeText(a.cwd) : undefined);
+  const intent = routing.classify(a.prompt).tier;
+  const selected = tierModels[intent === "rapido" && a.mode === "edit" ? "construcao" : intent];
+  const model = safeOption(a.model, "model") || (selected && selected.model) || null;
   const asked = clampTimeout(a.timeout_seconds, DEFAULT_TIMEOUT_S);
   const timeout = BUDGET.minutes ? Math.min(asked, BUDGET.minutes * 60) : asked;
   const access = accessLevel();
@@ -98,24 +107,26 @@ async function askGpt(a, ctx) {
     const mins = Math.ceil((limitUntil - Date.now()) / 60000);
     return text(`LIMITE: o GPT atingiu o limite de uso da conta há pouco (tento de novo em ~${mins} min). Delegue esta parte para outra IA conectada.`, true);
   }
-  // sem esforço pedido: leitura e análise (mode plan) vão no esforço baixo; o ESCALAR sobe se não der
-  const effort = safeOption(a.effort, "effort") || (a.mode === "edit" ? null : "low");
+  // Match reasoning to the task; never inherit an expensive global effort silently.
+  const effort = safeOption(a.effort, "effort") || (selected && selected.effort) || (a.mode === "edit" ? "medium" : "low");
   if (effort && !EFFORTS.includes(effort)) return text(`Esforço inválido: ${effort}.`, true);
   const key = [cwd, sandbox, model || "", effort || ""].join("|");
   const prev = reusable(key, a.nova_conversa === true);
   const argsFor = (resume) => {
     const args = ["exec", "--json", "--skip-git-repo-check", "-o", outFile];
-    if (sandbox === "full") args.push("--dangerously-bypass-approvals-and-sandbox");
-    else args.push("-s", sandbox);
+    if (sandbox !== "full") args.push("-s", sandbox);
     if (model) args.push("-m", model);
     if (effort) args.push("-c", `model_reasoning_effort="${effort}"`);
     validAddDirs().forEach((d) => args.push("--add-dir", d));
     if (resume) args.push("resume", resume);
+    args.push(...policy.policyArgs(editing ? access : "plan", sandbox));
     args.push("-");
     return args;
   };
   // escada de escalonamento por esforço (o modelo do Codex é o configurado nele)
-  const LADDER = ["minimal", "low", "medium", "high", "xhigh"];
+  const supported = catalog.find((m) => m.value === `gpt:${model}`);
+  // max/ultra remain available by explicit choice, never automatic escalation.
+  const LADDER = (supported && supported.efforts && supported.efforts.length ? supported.efforts : ["minimal", "low", "medium", "high", "xhigh"]).filter((e) => e !== "max" && e !== "ultra");
   const at = LADDER.indexOf(effort || "medium");
   const nextEffort = a.escalar !== false && at >= 0 && at < LADDER.length - 1 ? LADDER[Math.max(at + 1, LADDER.indexOf("medium"))] : null;
   const tail =
@@ -124,19 +135,22 @@ async function askGpt(a, ctx) {
     "\n\nNo final, responda só neste formato curto: RESUMO (até 5 linhas) · ARQUIVOS alterados · PENDÊNCIAS.";
   const note = a.mode === "edit" && !editing ? "\n\n[O usuário não liberou edição agora: só leia e proponha.]" : "";
   ctx.progress(prev ? "GPT trabalhando (continuando a sessão)" : "GPT trabalhando");
-  const record = (u) => {
-    if (u) recordUsage({ engine: "gpt", model: model || "", input: Math.max(0, (u.input_tokens || 0) - (u.cached_input_tokens || 0)), cacheRead: u.cached_input_tokens, output: u.output_tokens });
+  const record = (u, threadId) => {
+    const file = threadId && codex.findRollout(threadId);
+    const info = file && codex.rolloutInfo(file);
+    if (u) recordUsage({ engine: "gpt", model: (info && info.model) || model || "GPT (padrão do Codex)", input: Math.max(0, (u.input_tokens || 0) - (u.cached_input_tokens || 0)), cacheRead: u.cached_input_tokens, output: u.output_tokens });
   };
   try {
     const run = (resume, input, limits, timeoutMs) => {
+      try { unlinkSync(outFile); } catch {}
       const w = budgetWatcher(limits || BUDGET);
       return runChild(CODEX, argsFor(resume), { cwd, input, timeoutMs: timeoutMs || timeout * 1000, ctx, onStdout: w.onData }).then((r) => ({ ...r, watch: w }));
     };
-    const inputFor = (resume) => conversationContext(key, { fresh: !resume, enabled: contextWanted(a) }) + a.prompt + note + tail;
+    const inputFor = (resume) => paths.normalizeText(conversationContext(key, { fresh: !resume, enabled: contextWanted(a) }) + a.prompt + note + tail);
     const before = prev ? threadTotals(prev.id) : null;
     let r = await run(prev && prev.id, inputFor(prev && prev.id));
     let resumed = !!prev;
-    if (prev && !r.budget && !r.cancelled && !r.timedOut && !r.spawnError && r.code !== 0 && !LIMIT.test(r.err + r.out)) {
+    if (prev && !r.budget && !r.cancelled && !r.timedOut && !r.spawnError && r.code !== 0 && /no (rollout|session|conversation|thread)[^\n]{0,40}found|thread\/resume failed|list_turns is not supported/i.test(r.err + r.out)) {
       sessions.delete(key);
       resumed = false;
       r = await run(null, inputFor(null));
@@ -159,7 +173,7 @@ async function askGpt(a, ctx) {
         ctx.progress(`GPT atingiu o orçamento (${why}); pedindo o resumo do que já fez`);
         const wrap = await run(tid, WRAP_UP(why), { steps: 2, ctx: 0 }, 180000);
         const we = parseEvents(wrap.out);
-        record(we.usage);
+        record(we.usage, we.threadId || tid);
         let msg = "";
         try {
           msg = readFileSync(outFile, "utf8").trim();
@@ -169,8 +183,8 @@ async function askGpt(a, ctx) {
       return text(`[O agente GPT parou no orçamento (${why}). Não relance a mesma tarefa inteira: se faltou algo, mande só a pendência, mais específica.]\n\n${capReply(partial || "Ele não chegou a escrever um resumo.")}`, !partial);
     }
     const events = parseEvents(r.out);
-    record(events.usage);
-    if (events.threadId) {
+    record(events.usage, events.threadId);
+    if (r.code === 0 && events.usage && events.threadId) {
       // sessão grande não é continuada: a próxima chamada começa limpa (mais barato que reenviar tudo)
       const c = threadContext(events.threadId);
       if (c && c > REUSE_MAX_CTX) sessions.delete(key);
@@ -195,9 +209,7 @@ async function askGpt(a, ctx) {
     if (LIMIT.test(r.err + r.out + last)) limitUntil = Date.now() + LIMIT_LOCK_MS;
     const hint = LIMIT.test(r.err + r.out + last)
       ? "\n\nLIMITE: o GPT atingiu o limite de uso da conta. Delegue esta parte para outra IA conectada."
-      : /login|auth|sign in/i.test(r.err + r.out)
-        ? "\n\nO Codex parece não estar logado. Peça ao usuário para conectar o GPT no Apotheosys."
-        : "";
+      : policy.failureHint(r.err + r.out + " " + r.code);
     return text(`Codex saiu com código ${r.code}.\n${last || events.error || r.out.trim().slice(-2000)}\n${r.err.trim().slice(-2000)}${hint}`.trim(), true);
   } finally {
     try {
