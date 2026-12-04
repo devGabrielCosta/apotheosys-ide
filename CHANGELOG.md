@@ -2,6 +2,10 @@
 
 ## 2.14.1
 
+- A árvore acompanha agentes nativos do Codex no chat direto e via ask_gpt: pai/filhos, nome, modelo real quando informado, andamento, conclusão, erro e interrupção. O histórico preserva a árvore ao reabrir. A telemetria usa os eventos nativos e os registros dos filhos da própria thread; não mistura outras conversas nem soma telemetria aos recibos de tokens.
+- O prompt orienta o Codex a dividir tarefas substanciais em frentes independentes com escopos e arquivos separados, aguardar os agentes e consolidar. A escolha de outro modelo usa sessão sem herdar o histórico completo quando suportado. Tarefas pequenas continuam diretas.
+- Chamadas GPT simultâneas não retomam a mesma thread em uso.
+
 - Cada chat oferece Pausar execução / Continuar execução. A pausa interrompe o turno, guarda pedido e fila local e conserva o progresso no histórico; a retomada fica disponível após reabrir/recarregar a conversa. Não congela processos no meio de um comando e não cancela outros chats.
 
 - A fila do projeto executa cada aba na sessão da própria conversa. Restauração de histórico antigo recupera pedidos e respostas pelos eventos visíveis e reconstrói um Livro separado, preservando os arquivos originais e evitando retomar threads compartilhadas. Pedidos remotos sem contexto isolado falham explicitamente em vez de usar a conversa de outra janela.

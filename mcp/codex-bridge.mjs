@@ -1,4 +1,4 @@
-import { readFileSync, unlinkSync } from "node:fs";
+import { readFileSync, unlinkSync, appendFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -6,6 +6,7 @@ import policy from "../lib/codex-policy.js";
 import paths from "../lib/workspace-paths.js";
 import routing from "../engines/unified.js";
 import codex from "../engines/codex.js";
+import agentTelemetry from "../lib/codex-agents.js";
 import { budgetFromEnv, budgetWatcher, threadContext, threadTotals } from "./lib/codex-budget.mjs";
 import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, validAddDirs, text, conversationContext, CONTEXT_PARAM, ESCALATE_TAIL, ESCALATE_PARAM, escalationRequest, escalatedPrompt, prefixed, commitContext, capReply, recordUsage, contextWanted } from "./lib/server.mjs";
 
@@ -26,6 +27,7 @@ const REUSE_MAX_TURNS = Math.max(1, Number(process.env.CODEX_REUSE_MAX_TURNS ?? 
 // histórico inteiro (um agente com 150k de histórico e 50 passos gasta ~7M de tokens)
 const REUSE_MAX_CTX = Math.max(10000, Number(process.env.CODEX_REUSE_MAX_CTX ?? 60000));
 const sessions = new Map();
+const busySessions = new Set();
 
 // orçamento de cada agente GPT (apotheosys.agents.budget.*): ver lib/codex-budget.mjs
 const BUDGET = budgetFromEnv(process.env);
@@ -35,7 +37,7 @@ const WRAP_UP = (why) =>
 
 function reusable(key, wantNew) {
   const c = sessions.get(key);
-  if (wantNew || !c) return null;
+  if (wantNew || !c || busySessions.has(c.id)) return null;
   if (Date.now() - c.at > REUSE_IDLE_MS || c.turns >= REUSE_MAX_TURNS) {
     sessions.delete(key);
     return null;
@@ -112,6 +114,7 @@ async function askGpt(a, ctx) {
   if (effort && !EFFORTS.includes(effort)) return text(`Esforço inválido: ${effort}.`, true);
   const key = [cwd, sandbox, model || "", effort || ""].join("|");
   const prev = reusable(key, a.nova_conversa === true);
+  if (prev) busySessions.add(prev.id);
   const argsFor = (resume) => {
     const args = ["exec", "--json", "--skip-git-repo-check", "-o", outFile];
     if (sandbox !== "full") args.push("-s", sandbox);
@@ -130,6 +133,9 @@ async function askGpt(a, ctx) {
   const at = LADDER.indexOf(effort || "medium");
   const nextEffort = a.escalar !== false && at >= 0 && at < LADDER.length - 1 ? LADDER[Math.max(at + 1, LADDER.indexOf("medium"))] : null;
   const tail =
+    "\n\nSe este pacote contiver partes independentes e substanciais, divida com seus agentes GPT nativos (spawn_agent ou equivalente disponível), até 3 frentes com nomes, critérios de pronto e arquivos distintos. " +
+    "Aguarde todos e consolide os resultados; não crie agentes para uma parte pequena. Prefira Luna para leitura delimitada, Sol para código, e Astra somente quando necessário; respeite os modelos disponíveis e a escolha explícita do usuário. " +
+    "Quando a ferramenta exigir, use fork_turns=none para escolher outro modelo e mande só o pacote da parte. Agentes não devem relançar a tarefa inteira nem dividir recursivamente sem necessidade." +
     "\n\nFique no escopo do pacote acima: leia só o que a tarefa precisa (busque o trecho em vez de abrir arquivo inteiro, não rode a suíte toda sem necessidade) e pare assim que o critério de pronto for atingido." +
     (nextEffort ? ESCALATE_TAIL : "") +
     "\n\nNo final, responda só neste formato curto: RESUMO (até 5 linhas) · ARQUIVOS alterados · PENDÊNCIAS.";
@@ -144,7 +150,14 @@ async function askGpt(a, ctx) {
     const run = (resume, input, limits, timeoutMs) => {
       try { unlinkSync(outFile); } catch {}
       const w = budgetWatcher(limits || BUDGET);
-      return runChild(CODEX, argsFor(resume), { cwd, input, timeoutMs: timeoutMs || timeout * 1000, ctx, onStdout: w.onData }).then((r) => ({ ...r, watch: w }));
+      const file = process.env.APO_AGENT_EVENTS_FILE;
+      const tracker = file ? new agentTelemetry.CodexAgents({ env: process.env, requestPrompt: a._telemetryPrompt || a.prompt,
+        onUpdate: (update) => { try { appendFileSync(file, JSON.stringify(update) + "\n", { mode: 0o600 }); } catch {} },
+      }) : null;
+      if (tracker) tracker.start();
+      return runChild(CODEX, argsFor(resume), { cwd, input, timeoutMs: timeoutMs || timeout * 1000, ctx,
+        onStdout: (chunk, stop) => { if (tracker) tracker.onData(chunk); w.onData(chunk, stop); },
+      }).then((r) => ({ ...r, watch: w })).finally(() => { if (tracker) tracker.close(); });
     };
     const inputFor = (resume) => paths.normalizeText(conversationContext(key, { fresh: !resume, enabled: contextWanted(a) }) + a.prompt + note + tail);
     const before = prev ? threadTotals(prev.id) : null;
@@ -203,7 +216,7 @@ async function askGpt(a, ctx) {
       const from = effort || "medium";
       if (!nextEffort) return text(`[O GPT (esforço ${from}) pediu um modelo maior, mas este já é o esforço máximo. O que ele disse:]\n\n${esc}`);
       ctx.progress(`GPT pediu escalonamento: esforço ${from} -> ${nextEffort}`);
-      const up = await askGpt({ ...a, effort: nextEffort, nova_conversa: true, prompt: escalatedPrompt(a.prompt, `o GPT com esforço ${from}`, esc) }, ctx);
+      const up = await askGpt({ ...a, _telemetryPrompt: a._telemetryPrompt || a.prompt, effort: nextEffort, nova_conversa: true, prompt: escalatedPrompt(a.prompt, `o GPT com esforço ${from}`, esc) }, ctx);
       return prefixed(up, `[escalei o GPT de esforço ${from} para ${nextEffort}: ${esc.split(/\r?\n/)[0].slice(0, 200)}]\n\n`);
     }
     if (LIMIT.test(r.err + r.out + last)) limitUntil = Date.now() + LIMIT_LOCK_MS;
@@ -212,6 +225,7 @@ async function askGpt(a, ctx) {
       : policy.failureHint(r.err + r.out + " " + r.code);
     return text(`Codex saiu com código ${r.code}.\n${last || events.error || r.out.trim().slice(-2000)}\n${r.err.trim().slice(-2000)}${hint}`.trim(), true);
   } finally {
+    if (prev) busySessions.delete(prev.id);
     try {
       unlinkSync(outFile);
     } catch {}

@@ -19,7 +19,8 @@ if (args[0] === 'login') {
 } else {
   let input = '';
   process.stdin.on('data', d => input += d);
-  process.stdin.on('end', () => {
+  process.stdin.on('end', async () => {
+    if (process.env.FAKE_CODEX_DELAY) await new Promise(resolve => setTimeout(resolve, Number(process.env.FAKE_CODEX_DELAY)));
     const images = args.flatMap((arg, i) => arg === '-i' ? [args[i + 1]] : []);
     const record = { args, input, images, imageExists: images.map(f => fs.existsSync(f)) };
     if (process.env.FAKE_CODEX_LOG) fs.appendFileSync(process.env.FAKE_CODEX_LOG, JSON.stringify(record) + '\n');
@@ -32,6 +33,10 @@ if (args[0] === 'login') {
     const out = args.indexOf('-o');
     if (out >= 0) fs.writeFileSync(args[out + 1], message);
     send({ type: 'thread.started', thread_id: 'fake-thread-12345678' });
+    if (process.env.FAKE_CODEX_AGENTS) {
+      for (const id of ['child-alpha', 'child-beta']) send({ type: 'item.completed', item: { id: 'spawn-' + id, type: 'collab_tool_call', tool: 'spawn_agent', sender_thread_id: 'fake-thread-12345678', receiver_thread_ids: [id], prompt: 'Tarefa ' + id, agents_states: { [id]: { status: 'running' } }, status: 'completed' } });
+      send({ type: 'item.completed', item: { id: 'wait-agents', type: 'collab_tool_call', tool: 'wait', sender_thread_id: 'fake-thread-12345678', receiver_thread_ids: ['child-alpha', 'child-beta'], agents_states: { 'child-alpha': { status: 'completed', message: 'A pronto' }, 'child-beta': { status: 'errored', message: 'B falhou' } }, status: 'completed' } });
+    }
     send({ type: 'item.completed', item: { id: 'msg', type: 'agent_message', text: message } });
     send({ type: 'turn.completed', usage: { input_tokens: 100, cached_input_tokens: 50, output_tokens: 10 } });
   });

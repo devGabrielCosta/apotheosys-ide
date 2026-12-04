@@ -252,6 +252,13 @@ function orchestratorPrompt({ cwd, lead: rawLead, member, helpers: rawHelpers = 
   const cwdJson = JSON.stringify(cwd);
   const geminiCanEdit = !!(access && ['edits', 'auto', 'full'].includes(access.level));
   const routes = [];
+  if (lead === 'gpt') routes.push(
+    '- Agentes GPT nativos: para uma demanda com partes independentes, use spawn_agent (ou a ferramenta nativa equivalente disponível), dê um nome e um escopo preciso a cada parte e aguarde os resultados com wait/wait_agent. ' +
+    'Até 3 frentes ao mesmo tempo, com arquivos distintos para edição. Não abra agentes para uma conta, uma resposta curta ou uma alteração pequena. ' +
+    'Escolha o modelo disponível adequado a cada parte: Luna para investigação delimitada, Sol para implementação; Astra apenas quando a dificuldade justificar ou o usuário escolher. ' +
+    'Para escolher outro modelo, use uma sessão sem herdar toda a conversa (fork_turns="none", quando disponível) e envie só o pacote da parte. ' +
+    'Cada agente devolve arquivos, verificações e pendências; você consolida e verifica a integração. Respeite a Autonomia abaixo antes de criar agentes.'
+  );
   if (lead === 'claude') {
     routes.push(
       '- Agente Claude: ferramenta Task, com os agentes de .claude/agents quando a descrição bater. Modelo pelo parâmetro model (haiku para estudar e ler, sonnet para implementar, opus para o difícil); peça que responda ESCALAR se passar do alcance e relance no modelo seguinte.'

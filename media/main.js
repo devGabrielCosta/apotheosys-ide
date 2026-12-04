@@ -1799,6 +1799,24 @@
       case 'tool_call':
       case 'tool_call_update':
         return toolCall(u);
+      case 'codex_agents': {
+        ensureTurn();
+        for (const sub of u.list || []) {
+          let parentId = sub.parentId && sub.parentId !== u.rootId ? `codex:${sub.parentId}` : 'root';
+          if (parentId === 'root' && u.promptKey && turn._flow) {
+            const parent = [...turn._flow.nodes.values()].find(n => n.tool && n.tool.data.nativePromptKey === u.promptKey && !n.tool.data.nativeAgent);
+            if (parent) parentId = parent.id;
+          }
+          toolCall({ toolCallId: `codex:${sub.id}`, kind: 'gpt', name: 'Codex · subagente', title: sub.task || sub.name || 'Subagente GPT',
+            nativeAgent: true, nativeParentId: parentId, nativeName: sub.name || 'GPT',
+            status: sub.status === 'cancelled' ? 'completed' : sub.status, nativeStopped: sub.status === 'cancelled',
+            rawInput: { prompt: sub.task || '', model: sub.model || '' },
+            ...(sub.result ? { rawOutput: { output: sub.result } } : {}),
+            agentStats: { model: sub.model, activity: sub.activity, startedAt: sub.startedAt },
+          });
+        }
+        return;
+      }
       case 'plan':
         return plan(u);
       case 'available_commands_update':

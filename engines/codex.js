@@ -6,6 +6,7 @@ const { spawnSafe, guardStreams, killTree } = require('../lib/proc');
 const { findOnPath } = require('./locate');
 const { policyArgs, failureHint } = require('../lib/codex-policy');
 const { normalizeText } = require('../lib/workspace-paths');
+const { CodexAgents } = require('../lib/codex-agents');
 
 const MAX_BUF = 16 * 1024 * 1024;
 const SANDBOX = { plan: 'read-only', ask: 'read-only', edits: 'workspace-write', auto: 'workspace-write', full: 'full' };
@@ -335,6 +336,8 @@ class CodexEngine {
     }
     const startedAt = Date.now();
     const resumedFrom = this.sessionId;
+    const agents = new CodexAgents({ env: this.opts.env, onUpdate: (u) => this.opts.onUpdate(u) });
+    agents.start();
     return new Promise((resolve, reject) => {
       const turn = { resolve, reject, buf: '', failure: null, lastError: null, stderr: '', usage: null, cancelled: false, settled: false, threadSeen: false };
       this.turn = turn;
@@ -344,6 +347,7 @@ class CodexEngine {
         if (this.turn === turn) this.turn = null;
         this.proc = null;
         cleanupImages();
+        agents.close(turn.failure ? 'failed' : 'cancelled');
         fn(value);
       };
       let child;
@@ -355,7 +359,7 @@ class CodexEngine {
       this.proc = child;
       child.stdout.setEncoding('utf8');
       child.stderr.setEncoding('utf8');
-      child.stdout.on('data', (d) => this.onData(turn, d));
+      child.stdout.on('data', (d) => { agents.onData(d); this.onData(turn, d); });
       child.stderr.on('data', (d) => {
         turn.stderr = (turn.stderr + d).slice(-8000);
         this.opts.log(d);

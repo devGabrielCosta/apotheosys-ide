@@ -9,6 +9,7 @@ const { ClaudeEngine } = require('./engines/claude');
 const { GeminiEngine } = require('./engines/gemini');
 const { CodexEngine } = require('./engines/codex');
 const { orchestratorPrompt } = require('./orchestrator/prompt');
+const { JsonlTail, promptKey } = require('./lib/codex-agents');
 const { PROVIDERS, run, fetchClaudeUsage, fetchGeminiUsage, fetchGptUsage, groupGptModels, unifiedChoice, installSteps, NO_PERMISSION } = require('./providers');
 const { UnifiedEngine } = require('./engines/unified');
 const { modelLabel } = require('./engines/agy-subagents');
@@ -1218,6 +1219,7 @@ class ApotheosysProvider {
     const prev = this.agentLog.get(u.toolCallId);
     const done = (u.status === 'completed' && !u.asyncAgent) || u.status === 'failed';
     const entry = prev || { id: u.toolCallId, startedAt: Date.now(), role: '', task: '', status: 'running', steps: 0, activity: '', engine: '', session: (this.session && this.session.title) || '' };
+    if (u.nativePromptKey) entry.nativePromptKey = u.nativePromptKey;
     entry.role = ri.subagent_type || entry.role || u.kind || 'agente';
     entry.task = ri.description || u.title || entry.task;
     entry.engine = entry.engine || (/^(gemini|claude|gpt)$/.test(u.kind || '') ? u.kind : '');
@@ -4400,6 +4402,7 @@ class ApotheosysProvider {
           APO_ADD_DIRS: addDirsEnv,
           APO_CONTEXT_FILE: this.bridgeContextFile(),
           APO_USAGE_FILE: this.bridgeUsageFile(),
+          APO_AGENT_EVENTS_FILE: this.codexAgentEventsFile(),
           // orçamento de cada agente GPT (o dos agentes do Claude vai pelo hook do guarda); 0 desliga
           APO_AGENT_STEPS: String(Math.max(0, Number(c.get('agents.budget.steps', 60)) || 0)),
           APO_AGENT_CTX: String(Math.max(0, Number(c.get('agents.budget.contextTokens', 120000)) || 0)),
@@ -4648,6 +4651,21 @@ class ApotheosysProvider {
 
   onUpdate(engine, u) {
     if (engine !== this.engine || this.silentDepth > 0) return;
+    if (u.kind === 'gpt' && u.rawInput && u.rawInput.prompt) u.nativePromptKey = promptKey(u.rawInput.prompt);
+    if (u.sessionUpdate === 'codex_agents') {
+      for (const sub of u.list || []) {
+        this.recordAgent({ toolCallId: `codex:${sub.id}`, kind: 'gpt', status: sub.status === 'cancelled' ? 'completed' : sub.status,
+          title: sub.task || sub.name, rawInput: { subagent_type: sub.name, model: sub.model },
+          agentStats: { model: sub.model, activity: sub.activity },
+        });
+        const entry = this.agentLog.get(`codex:${sub.id}`);
+        if (entry) {
+          entry.nativeAgent = true;
+          entry.parentId = sub.parentId !== u.rootId ? `codex:${sub.parentId}` : ([...this.agentLog.values()].find(a => !a.nativeAgent && a.nativePromptKey === u.promptKey) || {}).id || null;
+          if (sub.status === 'cancelled') entry.status = 'stopped';
+        }
+      }
+    }
     // Resposta que uma IA começou sozinha enquanto o pedido do usuário roda (no modo unificado, outra
     // IA pode estar respondendo): guarda e mostra depois do pedido, como resposta separada, em vez
     // de misturar o texto das duas no chat e no histórico.
@@ -4779,6 +4797,9 @@ class ApotheosysProvider {
   }
 
   stop() {
+    this.flushCodexAgentEvents();
+    clearInterval(this._codexAgentEventsTimer);
+    this._codexAgentEventsTimer = null;
     this.startSeq++;
     this.clearSaveTimer();
     if (this.verifyAbort) {
@@ -6255,6 +6276,23 @@ class ApotheosysProvider {
     this._bridgeUsageFile = path.join(dir, `${crypto.randomUUID()}.jsonl`);
     this._bridgeUsageOffset = 0;
     return this._bridgeUsageFile;
+  }
+
+  codexAgentEventsFile() {
+    const file = this.bridgeUsageFile() + '.agents';
+    if (!this._codexAgentEventsTail) this._codexAgentEventsTail = new JsonlTail();
+    if (!this._codexAgentEventsTimer) {
+      this._codexAgentEventsTimer = setInterval(() => this.flushCodexAgentEvents(), 500);
+      if (this._codexAgentEventsTimer.unref) this._codexAgentEventsTimer.unref();
+    }
+    return file;
+  }
+
+  flushCodexAgentEvents() {
+    if (!this._bridgeUsageFile || !this._codexAgentEventsTail || !this.engine) return;
+    this._codexAgentEventsTail.read(this._bridgeUsageFile + '.agents', (u) => {
+      if (u.sessionUpdate === 'codex_agents' && Array.isArray(u.list)) this.onUpdate(this.engine, u);
+    });
   }
 
   // { claude: { tokens, input, output, cacheRead, cacheWrite, costUsd, calls }, ... } desde a última leitura

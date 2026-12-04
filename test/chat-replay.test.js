@@ -113,6 +113,18 @@ test('pausa mostra interrupção pendente e permite continuar depois de reabrir 
 });
 
 const user = { type: 'user', text: 'refatora o loader de fases' };
+test('chat e replay exibem subagentes Codex nativos com nomes e estados', () => {
+  const events = [user, { type: 'update', update: { sessionUpdate: 'tool_call', toolCallId: 'gpt-parent', kind: 'gpt', nativePromptKey: 'key-1', status: 'in_progress', title: 'Implementar' } },
+    { type: 'update', update: { sessionUpdate: 'codex_agents', rootId: 'root-thread', promptKey: 'key-1', list: [
+      { id: 'child-alpha', parentId: 'root-thread', name: 'API', model: 'gpt-6-luna', status: 'completed', result: 'API pronta' },
+      { id: 'child-beta', parentId: 'root-thread', name: 'Portal', model: 'gpt-6.2-sol', status: 'failed', result: 'Teste falhou' },
+    ] } }, { type: 'turnEnd', stopReason: 'end_turn' }];
+  const live = harness(); events.forEach(e => live.send(e));
+  assert.ok(live.texts().some(x => x.includes('GPT · API')));
+  assert.ok(live.texts().some(x => x.includes('GPT · Portal')));
+  const replay = harness(); replay.send({ type: 'replay', events });
+  assert.ok(replay.texts().some(x => x.includes('GPT · API')));
+});
 test('painel soma agentes GPT por modelo em execução e replay sem duplicar recibos', () => {
   const end = { type: 'turnEnd', usage: { input: 100, output: 10, costUsd: 1, byModel: { 'claude-opus': { tokens: 110, costUsd: 1 } } }, agents: {
     gpt: { tokens: 350, input: 100, output: 50, cacheRead: 200, costUsd: 0, costIncomplete: true, byModel: { 'gpt-6.2-astra': { tokens: 350 } } },

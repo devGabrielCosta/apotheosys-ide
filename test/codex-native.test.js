@@ -20,6 +20,52 @@ function fixture(t) {
   return { dir, exe };
 }
 
+test('engine GPT direto repassa os agentes nativos e preserva recibo único de uso', async t => {
+  const { dir, exe } = fixture(t), updates = [];
+  const engine = new CodexEngine({ exe, cwd: dir, env: { FAKE_CODEX_AGENTS: '1' }, log: () => {}, onUpdate: u => updates.push(u), onExit: () => {} });
+  t.after(() => engine.dispose());
+  const result = await engine.prompt([{ type: 'text', text: 'divida as duas tarefas' }]);
+  const native = updates.filter(u => u.sessionUpdate === 'codex_agents');
+  assert.ok(native.some(u => u.list[0].id === 'child-alpha' && u.list[0].status === 'completed'));
+  assert.ok(native.some(u => u.list[0].id === 'child-beta' && u.list[0].status === 'failed'));
+  assert.equal(result.usage.input + result.usage.cacheRead + result.usage.output, 110);
+});
+
+test('ponte transmite a árvore separada dos recibos e não retoma a mesma thread em paralelo', async t => {
+  const { dir, exe } = fixture(t);
+  const events = path.join(dir, 'agents.jsonl'), usage = path.join(dir, 'usage.jsonl'), log = path.join(dir, 'calls.jsonl');
+  const child = cp.spawn(process.execPath, [path.join(__dirname, '..', 'mcp', 'codex-bridge.mjs')], { env: { ...process.env, CODEX_PATH: exe,
+    APO_CWD: dir, APO_ACCESS: 'auto', APO_AGENT_EVENTS_FILE: events, APO_USAGE_FILE: usage,
+    FAKE_CODEX_AGENTS: '1', FAKE_CODEX_DELAY: '100', FAKE_CODEX_LOG: log,
+  } });
+  t.after(() => child.kill());
+  let buffer = '', seq = 0;
+  const pending = new Map();
+  child.stdout.on('data', data => {
+    buffer += data;
+    let i;
+    while ((i = buffer.indexOf('\n')) >= 0) {
+      const r = JSON.parse(buffer.slice(0, i)); buffer = buffer.slice(i + 1);
+      const done = pending.get(r.id); if (done) { pending.delete(r.id); done(r); }
+    }
+  });
+  const call = () => new Promise(resolve => {
+    const id = ++seq; pending.set(id, resolve);
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'ask_gpt', arguments: { prompt: 'Implemente as partes independentes.', mode: 'plan', com_contexto: false, escalar: false } } }) + '\n');
+  });
+  assert.equal((await call()).result.isError, false);
+  const replies = await Promise.all([call(), call()]);
+  assert.ok(replies.every(r => !r.result.isError));
+  const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(calls.filter(c => c.args.includes('resume')).length, 1);
+  const receipts = fs.readFileSync(usage, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(receipts.length, 3);
+  const telemetry = fs.readFileSync(events, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.ok(telemetry.some(u => u.list.some(s => s.id === 'child-alpha' && s.status === 'completed')));
+  assert.ok(telemetry.some(u => u.list.some(s => s.id === 'child-beta' && s.status === 'failed')));
+  assert.ok(telemetry.every(u => u.sessionUpdate === 'codex_agents' && u.promptKey));
+});
+
 test('catálogo nativo lista famílias e esforços da conta sem adaptador ACP', async t => {
   const { exe } = fixture(t);
   const p = await PROVIDERS.gpt.detect(exe, {});
