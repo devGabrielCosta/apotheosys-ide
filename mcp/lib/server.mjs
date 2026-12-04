@@ -5,6 +5,7 @@ import { join, resolve, sep } from "node:path";
 
 const require = createRequire(import.meta.url);
 const proc = require("../../lib/proc.js");
+const { credentialGuidance } = require("../../lib/credential-policy.js");
 
 const MAX_LINE = 4 * 1024 * 1024;
 const MAX_TIMEOUT_S = 3600;
@@ -95,7 +96,11 @@ export const CONTEXT_PARAM = {
   },
 };
 
-export function conversationContext(convKey, { fresh, enabled } = {}) {
+export function conversationContext(convKey, options = {}) {
+  return credentialGuidance(process.env.APO_CHAT_CREDENTIALS === "1") + baseConversationContext(convKey, options);
+}
+
+function baseConversationContext(convKey, { fresh, enabled } = {}) {
   const file = process.env.APO_CONTEXT_FILE;
   if (enabled === false || !file) return "";
   let data;

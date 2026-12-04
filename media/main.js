@@ -2572,6 +2572,8 @@
     }
     h += '</div><div class="set-sec"><div class="set-title">Internet</div>';
     h += toggleHtml('web', access.web, 'Buscar e ler páginas na web', 'Pesquisa e leitura de sites pelos agentes.');
+    h += '</div><div class="set-sec"><div class="set-title">Credenciais</div>';
+    h += toggleHtml('chatCredentials', access.chatCredentials, 'Permitir credenciais fornecidas no chat', 'Permite login no serviço e na demanda que você autorizar, sem exigir o cofre. O provedor de IA recebe esses dados e eles podem ficar no histórico.');
     return h + '</div>';
   }
 

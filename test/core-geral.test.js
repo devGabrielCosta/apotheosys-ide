@@ -67,6 +67,13 @@ const { WorktreeManager } = require('../worktrees');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
 
+test('sessão retomada recebe revogação quando a opção de credenciais é desligada', () => {
+  const p = Object.assign(Object.create(ApotheosysProvider.prototype), { session: { chatCredentialsEnabled: true } });
+  assert.match(p.credentialPolicyNote(), /permissão anterior.*revogada/);
+  assert.equal(p.session.chatCredentialsEnabled, false);
+  assert.equal(p.credentialPolicyNote(), null);
+});
+
 test('fila do projeto executa cada canal na própria sessão, inclusive depois de reabrir', async () => {
   const calls = [];
   const make = (id, history) => Object.assign(Object.create(ApotheosysProvider.prototype), {

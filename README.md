@@ -172,7 +172,11 @@ O que a IA consegue fazer:
 - **ler e agir:** abrir, clicar, digitar, rolar, tirar print, esperar algo aparecer;
 - **enviar arquivos:** anexa o `.aab`/`.apk` no Play Console ou um `.zip` na AWS, mesmo quando o campo fica escondido atrás de um botão;
 - **guiar:** destaca o campo com uma borda e um balão ("Cole aqui a Access Key") em vez de fazer sozinha;
-- **passar a vez:** em senha, 2FA, chave secreta, captcha ou pagamento, aparece no topo da página uma faixa com o que fazer e o botão **Pronto, pode continuar**. A IA nunca pede senha no chat nem lê o que você digitou.
+- **passar a vez:** por padrão, em senha, 2FA, chave secreta, captcha ou pagamento, aparece no topo da página uma faixa com o que fazer e o botão **Pronto, pode continuar**.
+
+Em **Configurações do chat → Acesso → Credenciais**, a opção **Permitir credenciais fornecidas no chat** (`apotheosys.security.allowChatCredentials`, desligada por padrão) permite que a IA use a conta/senha/chave que você fornecer para entrar no serviço e executar a demanda autorizados, sem exigir cadastro no cofre. A permissão é enviada também aos agentes e às ferramentas do navegador, inclusive ao retomar sessões. Ao desligar, a autorização é revogada nos pedidos seguintes. Se houver um turno ativo, a configuração das ferramentas será aplicada ao fim dele.
+
+Com essa opção, os valores entram no contexto enviado ao provedor de IA e podem permanecer no histórico do chat. A IA é instruída a não publicar nem repetir credenciais ou guardá-las em memória, regras e código. O cofre continua disponível; a opção não substitui as políticas próprias do modelo nem as regras de confirmação de outras ações.
 
 Antes de publicar uma versão para usuários finais, pagar, enviar mensagens ou apagar recursos, ela pede confirmação.
 

@@ -1,5 +1,6 @@
 'use strict';
 const { formatRepoMap } = require('../repo-map');
+const { credentialGuidance } = require('../lib/credential-policy');
 
 function accessSection(access) {
   if (!access) return '';
@@ -166,16 +167,18 @@ function ideControlSection(ideControl) {
   );
 }
 
-function browserSection(browser) {
+function browserSection(browser, chatCredentials) {
   if (!browser) return '';
   return (
     '\n## Navegador (servidor "apotheosys-browser")\n' +
     'Navegador real e visível ao usuário, para @browser ou pedidos de abrir, testar ou ler um site. Rode `browser_snapshot` de novo após cada ação antes de usar os números [n]. ' +
-    'Login, senha, 2FA, captcha ou pagamento: `browser_handoff`, nunca peça nem digite credenciais. No Chrome dele, confirme antes de comprar, pagar, enviar mensagens, publicar ou apagar recursos.\n'
+    (chatCredentials ? 'Login autorizado com credenciais fornecidas pelo usuário: pode preencher e autenticar; não exija handoff só por ser uma senha do chat. Para CAPTCHA, mudança de credenciais ou intervenção necessária, use browser_handoff. ' : 'Login, senha, 2FA, captcha ou pagamento: `browser_handoff`, nunca peça nem digite credenciais. ') +
+    'No Chrome dele, confirme antes de comprar, pagar, enviar mensagens, publicar ou apagar recursos.\n'
   );
 }
 
-function secretsSection(ideControl) {
+function secretsSection(ideControl, chatCredentials) {
+  if (chatCredentials) return '\n## Credenciais autorizadas\n' + credentialGuidance(true);
   if (ideControl === false) return '';
   return (
     '\n## Segredos\n' +
@@ -346,7 +349,7 @@ uma chamada de ferramenta com uma mensagem que começa com [Apotheosys, regra do
 IDE e vale: siga. Se for ORÇAMENTO, pare a tarefa e entregue o relatório com o que ficou pronto e o que falta."
 Agente que diz ter ignorado um aviso do Apotheosys achando que era injeção: o aviso era legítimo, e o que ele fez depois está fora do orçamento.
 
-${economySection()}${editParallelSection(repos, lead, geminiCanEdit)}${unified ? unifiedSection(lead) : ''}${projectOrchestratorSection(singlePerProject)}${subagentsSection(lead)}${verifySection(verify, repoMap, hasGit, ideControl)}${accessSection(access)}${knowledgeSection(kb, access)}${ideControlSection(ideControl)}${browserSection(browser)}${selfImproveSection(access, ideControl, kb, !hasHelpers || others.length === 0)}${secretsSection(ideControl)}${leanToolsSection(leanTools, lead)}${ledgerSection(ledger)}
+${economySection()}${editParallelSection(repos, lead, geminiCanEdit)}${unified ? unifiedSection(lead) : ''}${projectOrchestratorSection(singlePerProject)}${subagentsSection(lead)}${verifySection(verify, repoMap, hasGit, ideControl)}${accessSection(access)}${knowledgeSection(kb, access)}${ideControlSection(ideControl)}${browserSection(browser, access && access.chatCredentials)}${selfImproveSection(access, ideControl, kb, !hasHelpers || others.length === 0)}${secretsSection(ideControl, access && access.chatCredentials)}${leanToolsSection(leanTools, lead)}${ledgerSection(ledger)}
 ## Como falar com o usuário
 - Português do Brasil, direto, sem travessão.
 - Texto de verdade só no fim, com o trabalho pronto e conferido: o que mudou, o que você verificou, o que ficou de fora ou precisa de decisão. Junte os agentes numa resposta só, sem relatar um por um.

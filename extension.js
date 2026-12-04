@@ -9,6 +9,7 @@ const { ClaudeEngine } = require('./engines/claude');
 const { GeminiEngine } = require('./engines/gemini');
 const { CodexEngine } = require('./engines/codex');
 const { orchestratorPrompt } = require('./orchestrator/prompt');
+const { credentialGuidance } = require('./lib/credential-policy');
 const { JsonlTail, promptKey } = require('./lib/codex-agents');
 const { PROVIDERS, run, fetchClaudeUsage, fetchGeminiUsage, fetchGptUsage, groupGptModels, unifiedChoice, installSteps, NO_PERMISSION } = require('./providers');
 const { UnifiedEngine } = require('./engines/unified');
@@ -563,7 +564,7 @@ class ApotheosysProvider {
       }),
       vscode.workspace.onDidCloseTextDocument(() => this.postActiveFile()),
       vscode.workspace.onDidChangeConfiguration((e) => {
-        if (e.affectsConfiguration('apotheosys.access') && !this.applyingAccess) this.onAccessChanged().catch((err) => this.postError(err));
+        if ((e.affectsConfiguration('apotheosys.access') || e.affectsConfiguration('apotheosys.security.allowChatCredentials')) && !this.applyingAccess) this.onAccessChanged().catch((err) => this.postError(err));
         if (e.affectsConfiguration('apotheosys.limits') || e.affectsConfiguration('apotheosys.subagents')) {
           this.postSettings();
           this.postSession();
@@ -3961,6 +3962,7 @@ class ApotheosysProvider {
       dirs: wholeComputer ? driveRoots() : folders,
       admin: !!c.get('access.admin', false),
       web: c.get('access.web', true) !== false,
+      chatCredentials: c.get('security.allowChatCredentials', false) === true,
       isAdmin: !!this.isAdmin,
     };
   }
@@ -4210,6 +4212,7 @@ class ApotheosysProvider {
       folders: 'access.folders',
       admin: 'access.admin',
       web: 'access.web',
+      chatCredentials: 'security.allowChatCredentials',
       autoSwitch: 'limits.autoSwitch',
       threshold: 'limits.threshold',
       maxMinutes: 'subagents.maxMinutes',
@@ -4350,7 +4353,7 @@ class ApotheosysProvider {
       env: ideEnv,
     };
     const browserOn = c.get('browser.enabled', true) !== false;
-    const browserEnv = { APO_ACCESS: bridgeAccess.level, APO_BROWSER_PORT: String(Number(c.get('browser.port', 9333)) || 9333) };
+    const browserEnv = { APO_ACCESS: bridgeAccess.level, APO_BROWSER_PORT: String(Number(c.get('browser.port', 9333)) || 9333), APO_CHAT_CREDENTIALS: access.chatCredentials ? '1' : '0' };
     if (c.get('browser.chromePath')) browserEnv.APO_CHROME_PATH = String(c.get('browser.chromePath'));
     const browserTarget = c.get('browser.target', 'ide');
     if (c.get('browser.connectUrl')) browserEnv.APO_BROWSER_URL = String(c.get('browser.connectUrl'));
@@ -4419,6 +4422,7 @@ class ApotheosysProvider {
     // demanda): neles os servidores do Apotheosys mostram só as mais usadas + uma "outras" (APO_TOOLSET)
     const leanTools = c.get('tools.lean', true) !== false;
     const leadEnv = (leadKind) => ({
+      APO_CHAT_CREDENTIALS: access.chatCredentials ? '1' : '0',
       ...(leadKind === 'gemini' ? { APO_CALL_DEADLINE_S: String(AGY_CALL_DEADLINE_S) } : {}),
       ...(leanTools && (leadKind === 'gemini' || leadKind === 'gpt') ? { APO_TOOLSET: 'core' } : {}),
     });
@@ -4539,10 +4543,10 @@ class ApotheosysProvider {
     } else {
       const mcpServers = {};
       bridgeIds.forEach((id) => {
-        mcpServers[id] = { type: 'stdio', command: rt.command, args: [mcpPath(bridges[id].file)], env: { ...rt.env, ...bridges[id].env } };
+        mcpServers[id] = { type: 'stdio', command: rt.command, args: [mcpPath(bridges[id].file)], env: { ...rt.env, ...bridges[id].env, ...leadEnv('claude') } };
       });
-      mcpServers.apotheosys = { type: 'stdio', command: rt.command, args: [mcpPath(apoServer.file)], env: { ...rt.env, ...apoServer.env } };
-      mcpServers['apotheosys-ide'] = { type: 'stdio', command: rt.command, args: [mcpPath(ideServer.file)], env: { ...rt.env, ...ideServer.env } };
+      mcpServers.apotheosys = { type: 'stdio', command: rt.command, args: [mcpPath(apoServer.file)], env: { ...rt.env, ...apoServer.env, APO_CHAT_CREDENTIALS: access.chatCredentials ? '1' : '0' } };
+      mcpServers['apotheosys-ide'] = { type: 'stdio', command: rt.command, args: [mcpPath(ideServer.file)], env: { ...rt.env, ...ideServer.env, APO_CHAT_CREDENTIALS: access.chatCredentials ? '1' : '0' } };
       if (browserOn) mcpServers['apotheosys-browser'] = { type: 'stdio', command: rt.command, args: [mcpPath(browserServer.file)], env: { ...rt.env, ...browserServer.env } };
       customMcps.forEach((s) => {
         if (mcpServers[s.name]) return;
@@ -6016,6 +6020,15 @@ class ApotheosysProvider {
     return blocks;
   }
 
+  credentialPolicyNote() {
+    const enabled = config().get('security.allowChatCredentials', false) === true;
+    const previous = this.sentCredentialPolicy !== undefined ? this.sentCredentialPolicy : this.session && this.session.chatCredentialsEnabled;
+    if (enabled === previous || (!enabled && previous !== true)) return null;
+    this.sentCredentialPolicy = enabled;
+    if (this.session) this.session.chatCredentialsEnabled = enabled;
+    return enabled ? credentialGuidance(true) : '[Configuração do usuário alterada: credenciais pelo chat desativadas. Volte a usar o cofre ou o preenchimento manual para credenciais; a permissão anterior desta opção foi revogada.]';
+  }
+
   drainNext(opts) {
     if (this.session && this.session.paused) return;
     if (this.busy) return;
@@ -6601,6 +6614,8 @@ class ApotheosysProvider {
         if (xn) notes.push(xn);
         const mn = this.memoryNote(text, matchedMemories);
         if (mn) notes.push(mn);
+        const credentials = this.credentialPolicyNote();
+        if (credentials) notes.push(credentials);
         if (notes.length) blocks.unshift({ type: 'text', text: notes.join('\n\n') });
         if (engine.kind === 'gemini' || engine.kind === 'gpt' || engine.kind === 'unified') {
           blocks.forEach((b) => {
