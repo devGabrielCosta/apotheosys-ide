@@ -1,22 +1,8 @@
 # Changelog
 
-## 2.14.3
-
-**Uso dos agentes GPT no detalhamento por modelo**
-- O painel soma o consumo dos agentes das pontes ao do orquestrador e preserva o nome do modelo, inclusive ao reabrir a conversa e em turnos com erro que tiveram consumo de agentes.
-- Registros antigos sem nome do modelo aparecem identificados como modelo não registrado, sem atribuição inventada. O gasto por conversa continua contando cada recibo uma única vez.
-- Estimativa de custo ausente não é tratada como custo zero; o painel informa quando o valor em dólares é parcial.
-
-## 2.14.2
-
-**Codex sem abrir consoles do Windows**
-- O lançador reconhece a instalação oficial npm do Codex e executa diretamente seu binário nativo com janela oculta. O wrapper JavaScript abria um segundo processo sem ocultação, fazendo aparecer terminais durante agentes e consultas periódicas de cota/modelos.
-- A resolução respeita a arquitetura x64/ARM64, dependências nativas e instalações antigas com vendor embutido; preserva os metadados de instalação usados pelo Codex.
-- Wrappers personalizados, instalações incompletas e execução Linux/WSL conservam o caminho de execução existente.
-
 ## 2.14.1
 
-**Codex nativo, modelos reais e execução no WSL**
+**Codex nativo, modelos reais, consumo dos agentes e execução sem consoles no Windows/WSL**
 - GPT direto e modo unificado usam o Codex CLI nativo; codex-acp deixa de ser necessário.
 - Modelos e esforços vêm de `model/list` da conta ativa, incluindo Luna, Sol, Astra, max e ultra quando disponíveis.
 - Roteamento GPT escolhe Luna para leitura, Sol para construção e Astra para tarefas críticas, respeitando o catálogo disponível e a escolha manual.
@@ -25,6 +11,12 @@
 - No WSL, instalação nativa tem prioridade sobre shims Windows herdados do PATH. Mapeamentos opcionais de unidades traduzem caminhos antigos sem ampliar acesso.
 - Imagens anexadas chegam ao GPT nativo e são removidas da pasta temporária ao terminar o turno.
 - Agentes contabilizam o modelo real e descartam arquivos de resposta antigos antes de uma nova execução.
+- O lançador reconhece a instalação oficial npm do Codex e executa diretamente seu binário nativo com janela oculta. O wrapper JavaScript abria um segundo processo sem ocultação, fazendo aparecer terminais durante agentes e consultas periódicas de cota/modelos.
+- A resolução respeita a arquitetura x64/ARM64, dependências nativas e instalações antigas com vendor embutido; preserva os metadados de instalação usados pelo Codex.
+- Wrappers personalizados, instalações incompletas e execução Linux/WSL conservam o caminho de execução existente.
+- O painel soma o consumo dos agentes das pontes ao do orquestrador e preserva o nome do modelo, inclusive ao reabrir a conversa e em turnos com erro que tiveram consumo de agentes.
+- Registros antigos sem nome do modelo aparecem identificados como modelo não registrado, sem atribuição inventada. O gasto por conversa continua contando cada recibo uma única vez.
+- Estimativa de custo ausente não é tratada como custo zero; o painel informa quando o valor em dólares é parcial.
 
 ## 2.14.0
 
