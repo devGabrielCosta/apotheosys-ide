@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.14.2
+
+**Codex sem abrir consoles do Windows**
+- O lançador reconhece a instalação oficial npm do Codex e executa diretamente seu binário nativo com janela oculta. O wrapper JavaScript abria um segundo processo sem ocultação, fazendo aparecer terminais durante agentes e consultas periódicas de cota/modelos.
+- A resolução respeita a arquitetura x64/ARM64, dependências nativas e instalações antigas com vendor embutido; preserva os metadados de instalação usados pelo Codex.
+- Wrappers personalizados, instalações incompletas e execução Linux/WSL conservam o caminho de execução existente.
+
 ## 2.14.1
 
 **Codex nativo, modelos reais e execução no WSL**
