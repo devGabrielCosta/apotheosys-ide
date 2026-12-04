@@ -659,6 +659,28 @@ test('IA sem cota: uma notificação por bloqueio, dizendo quando volta e com qu
   }
 });
 
+test('uso das pontes conserva modelos e lê cada recibo somente uma vez', () => {
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'apo-bridge-models-'));
+  try {
+    const p = Object.create(ApotheosysProvider.prototype);
+    p._bridgeUsageFile = path.join(dir, 'usage.jsonl');
+    const records = [
+      { engine: 'gpt', model: 'gpt-6.2-astra', input: 100, cacheRead: 200, output: 10, costUsd: null },
+      { engine: 'gpt', model: 'gpt-6-luna', input: 20, output: 5, costUsd: null },
+    ];
+    fs.writeFileSync(p._bridgeUsageFile, JSON.stringify(records[0]) + '\n' + JSON.stringify(records[1]).slice(0, 10));
+    const first = p.takeBridgeUsage();
+    assert.equal(first.gpt.byModel['gpt-6.2-astra'].tokens, 310);
+    assert.equal(first.gpt.costIncomplete, true);
+    assert.equal(p.takeBridgeUsage(), null);
+    fs.appendFileSync(p._bridgeUsageFile, JSON.stringify(records[1]).slice(10) + '\n');
+    const next = p.takeBridgeUsage();
+    assert.equal(next.gpt.byModel['gpt-6-luna'].tokens, 25);
+    assert.equal(next.gpt.byModel['gpt-6.2-astra'], undefined);
+    assert.equal(p.takeBridgeUsage(), null);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('contexto das consultas: grava a conversa de quem pediu, com o pedido atual, e apaga ao fechar', () => {
   const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'apo-bctx-'));
   try {

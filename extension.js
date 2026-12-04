@@ -6215,7 +6215,7 @@ class ApotheosysProvider {
         return;
       }
       const k = String(r.engine || 'agente');
-      const a = out[k] || (out[k] = { tokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0, calls: 0 });
+      const a = out[k] || (out[k] = { tokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0, calls: 0, byModel: {}, costIncomplete: false });
       a.input += r.input || 0;
       a.output += r.output || 0;
       a.cacheRead += r.cacheRead || 0;
@@ -6223,6 +6223,11 @@ class ApotheosysProvider {
       a.costUsd += r.costUsd || 0;
       a.tokens += (r.input || 0) + (r.output || 0) + (r.cacheRead || 0) + (r.cacheWrite || 0);
       a.calls += 1;
+      const model = String(r.model || `${k.toUpperCase()} (modelo não registrado)`);
+      const m = a.byModel[model] || (a.byModel[model] = { tokens: 0, costUsd: 0 });
+      m.tokens += (r.input || 0) + (r.output || 0) + (r.cacheRead || 0) + (r.cacheWrite || 0);
+      if (r.costUsd == null) a.costIncomplete = true;
+      else m.costUsd += r.costUsd || 0;
     });
     return Object.keys(out).length ? out : null;
   }

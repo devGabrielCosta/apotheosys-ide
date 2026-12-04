@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.14.3
+
+**Uso dos agentes GPT no detalhamento por modelo**
+- O painel soma o consumo dos agentes das pontes ao do orquestrador e preserva o nome do modelo, inclusive ao reabrir a conversa e em turnos com erro que tiveram consumo de agentes.
+- Registros antigos sem nome do modelo aparecem identificados como modelo não registrado, sem atribuição inventada. O gasto por conversa continua contando cada recibo uma única vez.
+- Estimativa de custo ausente não é tratada como custo zero; o painel informa quando o valor em dólares é parcial.
+
 ## 2.14.2
 
 **Codex sem abrir consoles do Windows**

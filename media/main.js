@@ -1080,10 +1080,11 @@
         flowMgr.finishFlow(f, stopReason, m.usage && m.usage.durationMs);
       }
     }
-    if (m.usage) {
-      addUsage(m.usage);
+    const accounted = U.usageWithAgents ? U.usageWithAgents(m.usage, m.agents) : m.usage;
+    if (accounted) {
+      addUsage(accounted);
       if (turn) {
-        const u = m.usage;
+        const u = accounted;
         const inTotal = (u.input || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
         const parts = [m.model || orchLabel, fmtDur(u.durationMs), `${fmt(inTotal)} entrada`, `${fmt(u.output)} saída`];
         if (inTotal && u.cacheRead) parts.push(`${Math.round((u.cacheRead / inTotal) * 100)}% do cache`);
@@ -1126,6 +1127,7 @@
       t.costUsd += u.costUsd;
       t.hasCost = true;
     }
+    if (u.costIncomplete) t.costIncomplete = true;
     t.turns++;
     Object.entries(u.byModel || {}).forEach(([k, v]) => {
       const mm = t.byModel[k] || (t.byModel[k] = { tokens: 0, costUsd: 0 });
@@ -1336,6 +1338,7 @@
         '</div>';
       if (t.hasCost && t.costUsd) h += `<div class="us-row"><span>Custo equivalente na API</span><b>US$ ${t.costUsd.toFixed(4).replace('.', ',')}</b></div><div class="us-hint">Sua assinatura cobre. Serve de régua do peso de cada pedido.</div>`;
       const models = Object.entries(t.byModel).sort((a, b) => b[1].tokens - a[1].tokens);
+      if (t.costIncomplete) h += '<div class="us-hint">Custo parcial: alguns agentes não informaram estimativa em dólares.</div>';
       if (models.length) {
         const max = models[0][1].tokens || 1;
         h += '<div class="us-sub">Por modelo</div>';

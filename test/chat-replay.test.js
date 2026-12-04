@@ -94,6 +94,39 @@ function harness() {
 }
 
 const user = { type: 'user', text: 'refatora o loader de fases' };
+test('painel soma agentes GPT por modelo em execução e replay sem duplicar recibos', () => {
+  const end = { type: 'turnEnd', usage: { input: 100, output: 10, costUsd: 1, byModel: { 'claude-opus': { tokens: 110, costUsd: 1 } } }, agents: {
+    gpt: { tokens: 350, input: 100, output: 50, cacheRead: 200, costUsd: 0, costIncomplete: true, byModel: { 'gpt-6.2-astra': { tokens: 350 } } },
+  } };
+  const h = harness();
+  h.byId.usagePop.hidden = false;
+  h.send(end);
+  const html = h.byId.usagePop.__store.innerHTML;
+  assert.match(html, /gpt-6.2-astra/);
+  assert.match(html, /claude-opus/);
+  assert.match(html, /Custo parcial/);
+  const replay = harness();
+  replay.byId.usagePop.hidden = false;
+  replay.send({ type: 'replay', events: [user, end] });
+  assert.equal(replay.byId.usagePop.__store.innerHTML, html);
+  assert.equal(end.usage.input, 100);
+  const combined = h.ctx.ApoUtils.usageWithAgents(end.usage, end.agents);
+  assert.equal(combined.input, 200);
+  assert.equal(combined.output, 60);
+  assert.equal(combined.cacheRead, 200);
+  assert.equal(combined.costUsd, 1);
+  assert.equal(combined.byModel['gpt-6.2-astra'].tokens, 350);
+});
+
+test('painel apresenta agentes mesmo quando o turno falha e identifica modelo legado desconhecido', () => {
+  const h = harness();
+  h.byId.usagePop.hidden = false;
+  h.send({ type: 'turnEnd', stopReason: 'error', agents: { gpt: { tokens: 25, input: 20, output: 5 } } });
+  const html = h.byId.usagePop.__store.innerHTML;
+  assert.match(html, /GPT \(agentes; modelo não registrado\)/);
+  assert.doesNotMatch(html, /gpt-6\.2-astra/);
+});
+
 const tool = (status) => ({ type: 'update', update: { sessionUpdate: 'tool_call', toolCallId: 't1', kind: 'execute', title: 'flutter test', status } });
 
 test('chat: conversa reaberta com o último pedido pela metade mostra o motivo e não deixa nada "rodando"', () => {

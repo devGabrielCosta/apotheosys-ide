@@ -79,7 +79,7 @@ export function recordUsage(rec) {
     output: n(rec.output),
     cacheRead: n(rec.cacheRead),
     cacheWrite: n(rec.cacheWrite),
-    costUsd: n(rec.costUsd),
+    costUsd: rec.costUsd == null ? null : n(rec.costUsd),
   };
   if (!line.input && !line.output && !line.cacheRead && !line.cacheWrite) return;
   try {
