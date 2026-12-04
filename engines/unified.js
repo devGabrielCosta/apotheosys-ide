@@ -444,6 +444,7 @@ class UnifiedEngine {
             model: step.model,
             effort: step.effort,
             systemPrompt: this.systemPromptFor(id),
+            answerPrompt: this.opts.answerPrompt,
             mcpServers: typeof this.opts.mcpServers === 'function' ? this.opts.mcpServers(id) : this.opts.mcpServers,
             allowedTools: this.opts.allowedTools ? this.opts.allowedTools(id) : undefined,
             addDirs: this.opts.addDirs,

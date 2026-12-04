@@ -8,7 +8,8 @@ const crypto = require('crypto');
 const { ClaudeEngine } = require('./engines/claude');
 const { GeminiEngine } = require('./engines/gemini');
 const { CodexEngine } = require('./engines/codex');
-const { orchestratorPrompt } = require('./orchestrator/prompt');
+const { orchestratorPrompt, answerPrompt } = require('./orchestrator/prompt');
+const { standaloneAnswer } = require('./lib/answer-context');
 const { PROVIDERS, run, fetchClaudeUsage, fetchGeminiUsage, fetchGptUsage, groupGptModels, unifiedChoice, installSteps, NO_PERMISSION } = require('./providers');
 const { UnifiedEngine } = require('./engines/unified');
 const { modelLabel } = require('./engines/agy-subagents');
@@ -19,7 +20,7 @@ const { AccountStore, PROVIDERS: ACCOUNT_PROVIDERS, MACHINE: MACHINE_ACCOUNT, or
 const accountStore = new AccountStore(process.env.NODE_TEST_CONTEXT ? path.join(os.tmpdir(), `apo-accounts-test-${process.pid}`) : undefined);
 const { QUOTA_OF, ENGINE_NAME } = require('./engines/index');
 const { QUOTA_NAME, quotaOf, quotaStatus, isLimitError, pickFallback, untilText, windowsFor, MODEL_WINDOW } = require('./limits');
-const { SessionStore } = require('./sessions');
+const { SessionStore, transcriptFromEvents } = require('./sessions');
 const { RulesPanel } = require('./rules-panel');
 const { GitGraphPanel, GitContentProvider, GIT_CONTENT_SCHEME } = require('./git-graph-panel');
 const { ProjectOrchestrator } = require('./project-orchestrator');
@@ -627,8 +628,8 @@ class ApotheosysProvider {
       ? new ProjectOrchestrator({
           cwd: workspaceCwd(),
           executor: (req, sink, ctxNote) => this.executeProjectTurn(req, sink, ctxNote),
-          onCancelActive: () => this.cancelLocalEngine(),
-          onAnswerPermission: (reqId, optionId) => this.answerLocalPermission(reqId, optionId),
+          onCancelActive: () => (this._projectExecutor || this).cancelLocalEngine(),
+          onAnswerPermission: (reqId, optionId) => (this._projectExecutor || this).answerLocalPermission(reqId, optionId),
           getOrchestratorLabel: () => this.orchestratorName(),
           onStateChange: () => this.scheduleSideViews(),
         })
@@ -1506,6 +1507,7 @@ class ApotheosysProvider {
 
   newSessionRecord() {
     this.session = this.store.create({ cwd: workspaceCwd(), orchestrator: this.orchestrator, orchestratorName: this.orchestratorName() });
+    this.session.contextIsolation = 1;
     this.writeLedgerPointer();
   }
 
@@ -1553,6 +1555,29 @@ class ApotheosysProvider {
     this.pendingKills.clear();
     this.saveSession();
     this.stop();
+    if (s.contextIsolation !== 1 && Array.isArray(s.events)) {
+      const recovered = transcriptFromEvents(s.events);
+      if (recovered.length) s.transcript = recovered;
+      // Legacy native threads and ledgers may contain turns from other tabs.
+      // Keep the original files; rebuild a separate ledger from visible events.
+      s.engines = {};
+      s.contextIsolation = 1;
+      s.ledgerId = `${s.id}-isolated`;
+      const led = new Ledger(this.ledgerDir(), s.ledgerId);
+      if (!led.entries().length) {
+        let user = '';
+        for (const entry of s.transcript || []) {
+          if (entry.role === 'user') {
+            if (user) led.append({ user, answer: '' });
+            user = entry.text;
+          } else if (user) {
+            led.append({ user, answer: entry.text });
+            user = '';
+          }
+        }
+        if (user) led.append({ user, answer: '' });
+      }
+    }
     this.session = s;
     this.writeLedgerPointer();
     this.transcript = s.transcript || [];
@@ -4411,6 +4436,7 @@ class ApotheosysProvider {
       autonomy: this.autonomy,
       model,
       systemPrompt,
+      answerPrompt: c.get('tools.lean', true) !== false ? answerPrompt({ access: promptAccess, kb }) : undefined,
       addDirs: bridgeAccess.dirs,
       log: (s) => this.output.append(s),
       onUpdate: (u) => this.onUpdate(engine, u),
@@ -5986,10 +6012,23 @@ class ApotheosysProvider {
   }
 
   async executeProjectTurn(req, sink, contextNote) {
+    if (req.isRemote) throw new Error('A outra janela não transmitiu o histórico isolado deste chat. Continue pela janela que hospeda o projeto; nenhuma sessão de outro chat foi usada.');
     const isSelf = req.channelId === this.channelId;
     const requester = isSelf ? this : [this, ...this.tabs].find((x) => x.channelId === req.channelId) || null;
-    this._activeSink = isSelf ? null : sink;
-    this._bgSink = isSelf ? null : sink;
+    // A project queue coordinates execution, not conversation state. Routing all
+    // channels through this.engine silently replaced a reopened child's history
+    // with the principal chat's session (including its ledger and bridge files).
+    if (!requester) throw new Error('O contexto deste chat não está nesta janela. Abra a conversa salva nesta janela antes de continuar; nenhuma sessão de outro chat foi usada.');
+    if (requester !== this) {
+      this._projectExecutor = requester;
+      try {
+        return await requester.executeProjectTurn(req, sink, contextNote);
+      } finally {
+        this._projectExecutor = null;
+      }
+    }
+    this._activeSink = null;
+    this._bgSink = null;
     this._activeRequester = requester;
     this._activeChannelId = req.channelId;
     this._activeChannelNote = contextNote || '';
@@ -6039,7 +6078,7 @@ class ApotheosysProvider {
   ledger() {
     if (config().get('livro.enabled', true) === false || !this.session || !this.session.id) return null;
     try {
-      return new Ledger(this.ledgerDir(), this.session.id);
+      return new Ledger(this.ledgerDir(), this.session.ledgerId || this.session.id);
     } catch {
       return null;
     }
@@ -6077,6 +6116,7 @@ class ApotheosysProvider {
   removeLedgerOf(sessionId) {
     try {
       new Ledger(this.ledgerDir(), sessionId).remove();
+      new Ledger(this.ledgerDir(), `${sessionId}-isolated`).remove();
     } catch (e) {
       this.output.appendLine(`[livro] não apaguei o Livro de ${sessionId}: ${e.message}`);
     }
@@ -6102,7 +6142,7 @@ class ApotheosysProvider {
   writeLedgerPointer() {
     if (!this._ledgerPtr) return;
     try {
-      const id = this.session && this.session.id;
+      const id = this.session && (this.session.ledgerId || this.session.id);
       fs.writeFileSync(this._ledgerPtr, JSON.stringify(id ? { dir: this.ledgerDir(), id } : {}));
     } catch {}
   }
@@ -6460,6 +6500,9 @@ class ApotheosysProvider {
         }
         if (!engine) throw new Error('Nenhuma IA disponível agora.');
         const blocks = this.buildPrompt(text, attach, images);
+        if (!attach && !(images && images.length) && !this.transcript.length && !this.handoff && !this.steerNote && standaloneAnswer(text)) {
+          blocks[0].apotheosysAnswerOnly = true;
+        }
         const notes = [];
         if (this._activeChannelNote) {
           notes.push(this._activeChannelNote);

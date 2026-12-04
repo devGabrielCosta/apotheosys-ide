@@ -2,6 +2,9 @@
 
 ## 2.14.1
 
+- A fila do projeto executa cada aba na sessão da própria conversa. Restauração de histórico antigo recupera pedidos e respostas pelos eventos visíveis e reconstrói um Livro separado, preservando os arquivos originais e evitando retomar threads compartilhadas. Pedidos remotos sem contexto isolado falham explicitamente em vez de usar a conversa de outra janela.
+- Contas aritméticas isoladas no início do chat usam instruções curtas e dispensam memória global, plugins e MCPs do Apotheosys. Regras de acesso e do usuário continuam presentes. A próxima tarefa de código abre a sessão completa e recebe a troca anterior; contexto e modelos de código permanecem inalterados. Desligar `tools.lean` conserva o contexto completo.
+
 **Codex nativo, modelos reais, consumo dos agentes e execução sem consoles no Windows/WSL**
 - GPT direto e modo unificado usam o Codex CLI nativo; codex-acp deixa de ser necessário.
 - Modelos e esforços vêm de `model/list` da conta ativa, incluindo Luna, Sol, Astra, max e ultra quando disponíveis.

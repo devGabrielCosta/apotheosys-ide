@@ -354,4 +354,10 @@ Chega no início da mensagem como [autonomia: X] e vale até mudar.
 `.trim();
 }
 
-module.exports = { orchestratorPrompt };
+function answerPrompt({ access, kb }) {
+  return 'Você é o Apotheosys. Responda à pergunta isolada em português, de forma direta. ' +
+    'Não use ferramentas, agentes ou arquivos para esta conta.\n' +
+    accessSection(access) + knowledgeSection(kb ? { rules: kb.rules } : null, access);
+}
+
+module.exports = { orchestratorPrompt, answerPrompt };

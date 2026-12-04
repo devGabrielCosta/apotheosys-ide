@@ -67,6 +67,46 @@ const { WorktreeManager } = require('../worktrees');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
 
+test('fila do projeto executa cada canal na própria sessão, inclusive depois de reabrir', async () => {
+  const calls = [];
+  const make = (id, history) => Object.assign(Object.create(ApotheosysProvider.prototype), {
+    channelId: id, tabs: new Set(), transcript: history,
+    prompt: async function (text) { calls.push({ id: this.channelId, history: this.transcript, text }); this.turnText = this.transcript[0]; },
+    applyEnginePending: async () => {},
+  });
+  const principal = make('chat-1', ['teste 1 + 1']);
+  const task = make('chat-2', ['implementar pipeline Dagu']);
+  principal.tabs.add(task);
+  assert.equal((await principal.executeProjectTurn({ channelId: 'chat-2', text: 'Continua...' }, {}, '')).text, 'implementar pipeline Dagu');
+  await principal.executeProjectTurn({ channelId: 'chat-1', text: 'quanto foi?' }, {}, '');
+  assert.deepEqual(calls.map(c => c.history), [['implementar pipeline Dagu'], ['teste 1 + 1']]);
+  assert.equal(principal._projectExecutor, null);
+  await assert.rejects(principal.executeProjectTurn({ channelId: 'desconhecido', text: 'continue' }, {}, ''), /contexto deste chat/);
+  await assert.rejects(principal.executeProjectTurn({ channelId: 'chat-1', isRemote: true }, {}, ''), /histórico isolado/);
+  assert.equal(calls.length, 2);
+});
+
+test('restauração antiga abandona thread compartilhada e recupera Livro sem apagar o original', async () => {
+  const { Ledger } = require('../lib/ledger');
+  const dir = tmp('apo-restore-isolated-');
+  try {
+    const old = { id: 'sess-dagu', engines: { unified: 'sessao-do-teste' }, transcript: [{ role: 'user', text: '1 + 1' }],
+      events: [{ type: 'user', text: 'Implemente o pipeline Dagu.' }, { type: 'update', update: { sessionUpdate: 'agent_message_chunk', content: { text: 'Inspeção feita.' } } }, { type: 'turnEnd' }] };
+    new Ledger(path.join(dir, 'livro'), old.id).append({ user: '1 + 1', answer: '2' });
+    const p = Object.assign(Object.create(ApotheosysProvider.prototype), {
+      storageDir: dir, store: { load: () => old }, busy: false, parent: null,
+      subWarned: new Set(), pendingKills: new Map(),
+      clearSaveTimer() {}, saveSession() {}, stop() {}, writeLedgerPointer() {}, setTitle() {}, post() {}, postSession() {}, postRecent() {}, postContextStats() {},
+      postWorktrees: async () => {}, orchestratorChoices: () => [],
+    });
+    assert.equal(p.restoreSession(old.id), true);
+    assert.deepEqual(p.pendingResume.engines, {});
+    assert.equal(p.transcript[0].text, 'Implemente o pipeline Dagu.');
+    assert.equal(new Ledger(path.join(dir, 'livro'), old.id).entries()[0].user, '1 + 1');
+    assert.equal(new Ledger(path.join(dir, 'livro'), old.ledgerId).entries()[0].user, 'Implemente o pipeline Dagu.');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 // ---------- provider montado à mão, só com o que o fluxo de prompt usa ----------
 function makeEngine(kind, behavior) {
   const e = {
