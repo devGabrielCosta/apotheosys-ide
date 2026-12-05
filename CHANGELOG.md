@@ -2,6 +2,10 @@
 
 ## 2.14.1
 
+- Aba **Modelos** nas configurações do chat: permite restringir modelos e níveis de raciocínio por provedor (Claude, GPT/Codex e Gemini/outros via Antigravity) a partir do catálogo registrado, com atualização da lista, salvar em lote e descartar o rascunho. Por exemplo: Luna somente xhigh/max, Sol low/medium e Astra bloqueado. Provedores sem descoberta dinâmica usam o catálogo conhecido pela extensão, sem inventar esforços não anunciados.
+- A lista permitida vale para seleção manual, orquestrador automático, fallback, escalonamento, pontes e tarefas internas. Modelos novos ficam bloqueados quando o provedor está restrito; nenhum modelo ou esforço permitido resulta em bloqueio claro, sem usar o padrão oculto do CLI. A configuração `models.policy` é de máquina, desligada por padrão, e mudanças salvas aguardam o fim do turno ativo.
+- Com restrições em um provedor, a delegação usa as pontes validadas do Apotheosys, inclusive para a própria IA. Lançadores nativos de subagentes desse provedor são desabilitados nas execuções controladas para evitar escolhas fora da lista. Não é um bloqueio global de outros aplicativos/CLIs iniciados fora do Apotheosys.
+
 - Opção `security.allowChatCredentials`, desligada por padrão, permite usar credenciais fornecidas pelo usuário no chat para autenticação na demanda e no destino autorizados, sem exigir o cofre. Disponível em Acesso → Credenciais; propaga a permissão ao navegador e às pontes e atualiza a orientação de sessões retomadas. Desligar revoga a permissão nos pedidos seguintes. Credenciais literais em variáveis de ambiente de secure_exec são mascaradas na saída, sem cadastro persistente no cofre.
 
 - A árvore acompanha agentes nativos do Codex no chat direto e via ask_gpt: pai/filhos, nome, modelo real quando informado, andamento, conclusão, erro e interrupção. O histórico preserva a árvore ao reabrir. A telemetria usa os eventos nativos e os registros dos filhos da própria thread; não mistura outras conversas nem soma telemetria aos recibos de tokens.

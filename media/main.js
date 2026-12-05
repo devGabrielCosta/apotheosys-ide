@@ -78,6 +78,11 @@
   const ICON_FILE = '<svg viewBox="0 0 16 16" class="ic" aria-hidden="true"><path d="M4 1.5h5L12.5 5v9.5h-8.5z M9 1.5V5h3.5" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/></svg>';
 
   let orchestrators = [];
+  let modelCatalog = [];
+  let modelPolicy = {};
+  let modelPolicyDraft = null;
+  let modelPolicyActions = [];
+  let modelPolicySaving = false;
   let orchestrator = null;
   let orchLabel = '';
   let effort = null;
@@ -2493,6 +2498,7 @@
   let memTag = null;
   const TABS = [
     ['acesso', 'Acesso'],
+    ['modelos', 'Modelos'],
     ['regras', 'Regras'],
     ['memoria', 'Memória'],
     ['skills', 'Skills'],
@@ -2841,6 +2847,36 @@
     return h + '</div>';
   }
 
+  function modelsTab() {
+    let h = '<div class="set-sec"><div class="set-title">Modelos e esforços permitidos</div><div class="set-hint">Escolha os modelos e níveis de raciocínio que o Apotheosys pode usar no chat, nos agentes, nas tarefas internas e nas trocas automáticas. Marque e salve; os limites entram em vigor após o turno ativo.</div><button type="button" class="seg-btn" data-refresh-models="true">Atualizar catálogo</button> <button type="button" class="seg-btn on" data-model-save="true"' + (!modelPolicyActions.length || modelPolicySaving ? ' disabled' : '') + '>' + (modelPolicySaving ? 'Salvando…' : 'Salvar limites') + '</button>' + (modelPolicyActions.length ? '<div class="set-hint">Há alterações não salvas.</div><button type="button" class="seg-btn" data-model-discard="true">Descartar alterações</button>' : '') + '<div class="set-hint">A lista vem do catálogo registrado na conexão. Provedores sem descoberta dinâmica usam os modelos conhecidos pela extensão.</div></div>';
+    if (!modelCatalog.length) return h + '<div class="set-sec">Conecte uma IA para carregar os modelos.</div>';
+    for (const p of modelCatalog) {
+      const policy = (modelPolicyDraft || modelPolicy)[p.id] || {};
+      const limited = policy.enabled === true;
+      h += `<div class="set-sec"><div class="set-title">${esc(p.name)}</div><div class="set-row"><div class="set-text"><div class="set-label">Limitar modelos do ${esc(p.name)}</div><div class="set-hint">${limited ? 'Somente as combinações marcadas podem ser usadas. Modelos novos começam bloqueados.' : 'Sem restrições adicionais. Ative para escolher uma lista de modelos e esforços permitidos.'}</div></div><button type="button" role="switch" aria-checked="${limited}" aria-label="Limitar modelos do ${esc(p.name)}" class="switch${limited ? ' on' : ''}" data-model-provider="${esc(p.id)}" data-model-limit="${!limited}"><span></span></button></div>`;
+      if (!(p.models || []).length) h += '<div class="set-hint">Catálogo indisponível nesta conexão. Atualize o catálogo ou conecte o provedor.</div>';
+      for (const c of p.models || []) {
+        const rule = policy.models && policy.models[c.value];
+        const enabled = !limited || !!(rule && rule.enabled);
+        const unknown = c.value.endsWith(':default');
+        const levels = c.efforts || [];
+        h += `<div class="model-policy-row"><div class="set-row"><div class="set-text"><div class="set-label">${esc(c.name)}</div><div class="set-hint">${esc(c.value)}${unknown ? ' · descubra o modelo real antes de permitir' : ''}</div></div><button type="button" role="switch" aria-checked="${enabled && !unknown}" aria-label="Permitir ${esc(c.name)}" class="switch${enabled && !unknown ? ' on' : ''}" data-model-provider="${esc(p.id)}" data-model-value="${esc(c.value)}" data-model-allowed="${!enabled}"${!limited || unknown ? ' disabled' : ''}><span></span></button></div>`;
+        if (levels.length) {
+          h += '<div class="seg model-policy-efforts" role="group" aria-label="Esforços permitidos de ' + esc(c.name) + '">';
+          for (const lv of levels) {
+            const allowed = !limited || !!(rule && (rule.efforts || []).includes(lv));
+            h += `<button type="button" aria-pressed="${allowed}" class="seg-btn${allowed ? ' on' : ''}" data-model-provider="${esc(p.id)}" data-model-value="${esc(c.value)}" data-model-effort="${esc(lv)}" data-model-allowed="${!allowed}"${!limited || !enabled ? ' disabled' : ''}>${esc(lv)}</button>`;
+          }
+          h += '</div>';
+          if (limited && enabled && !(rule && (rule.efforts || []).some(e => levels.includes(e)))) h += '<div class="set-hint">Nenhum esforço permitido: este modelo está bloqueado até você marcar um nível.</div>';
+        } else if (!unknown) h += '<div class="set-hint">Este catálogo não oferece seleção de esforço para o modelo.</div>';
+        h += '</div>';
+      }
+      h += '</div>';
+    }
+    return h;
+  }
+
   function renderSettings() {
     accessChip.hidden = !(access && access.level === 'full');
     if (settingsEl.hidden) return;
@@ -2873,7 +2909,7 @@
       '<div class="set-tabs" role="tablist">' +
       TABS.map(([id, name]) => `<button type="button" role="tab" aria-selected="${setTab === id ? 'true' : 'false'}" class="set-tab${setTab === id ? ' on' : ''}" data-tab="${esc(id)}">${esc(name)}</button>`).join('') +
       '</div>';
-    const body = { acesso: accessTab, regras: rulesTab, memoria: memoryTab, skills: skillsTab, ferramentas: toolsTab, limites: limitsTab }[setTab] || accessTab;
+    const body = { acesso: accessTab, modelos: modelsTab, regras: rulesTab, memoria: memoryTab, skills: skillsTab, ferramentas: toolsTab, limites: limitsTab }[setTab] || accessTab;
     h += body();
     const scrollTop = settingsEl.scrollTop;
     settingsEl.innerHTML = h;
@@ -2930,6 +2966,41 @@
     const t = e.target.closest('button');
     if (!t || t.disabled) return;
     const d = t.dataset;
+    if (d.refreshModels) return post({ type: 'refreshModelCatalog' });
+    if (d.modelSave) {
+      if (modelPolicySaving || !modelPolicyActions.length) return;
+      modelPolicySaving = true;
+      renderSettings();
+      return post({ type: 'setModelPolicy', actions: modelPolicyActions.slice() });
+    }
+    if (d.modelDiscard) {
+      if (modelPolicySaving) return;
+      modelPolicyDraft = null;
+      modelPolicyActions = [];
+      return renderSettings();
+    }
+    if (d.modelProvider) {
+      if (modelPolicySaving) return;
+      const action = { provider: d.modelProvider };
+      if (d.modelLimit !== undefined) action.enabled = d.modelLimit === 'true';
+      else { action.model = d.modelValue; action.allowed = d.modelAllowed === 'true'; if (d.modelEffort) action.effort = d.modelEffort; }
+      modelPolicyDraft = modelPolicyDraft || JSON.parse(JSON.stringify(modelPolicy));
+      const provider = modelCatalog.find(p => p.id === action.provider);
+      if (!provider) return;
+      const saved = modelPolicyDraft[action.provider] || {};
+      if (!action.model) {
+        modelPolicyDraft[action.provider] = { enabled: action.enabled, models: saved.models || Object.fromEntries((provider.models || []).filter(c => !c.value.endsWith(':default')).map(c => [c.value, { enabled: true, efforts: c.efforts || [] }])) };
+      } else {
+        const c = (provider.models || []).find(c => c.value === action.model);
+        if (!c || !saved.enabled) return;
+        const rule = saved.models[action.model] || { enabled: false, efforts: c.efforts || [] };
+        if (action.effort) rule.efforts = action.allowed ? [...new Set([...(rule.efforts || []), action.effort])] : (rule.efforts || []).filter(e => e !== action.effort);
+        else rule.enabled = action.allowed;
+        saved.models[action.model] = rule;
+      }
+      modelPolicyActions.push(action);
+      return renderSettings();
+    }
     if (d.act === 'close') {
       closeSettings(true);
       return;
@@ -3608,6 +3679,8 @@
         document.body.dataset.engine = m.engine || '';
         engineKind = m.engine || '';
         orchestrators = m.orchestrators || [];
+        modelCatalog = m.modelCatalog || modelCatalog;
+        modelPolicy = m.modelPolicy || modelPolicy;
         orchestrator = m.orchestrator;
         orchLabel = m.orchestratorName || '';
         effort = m.effort;
@@ -3619,6 +3692,17 @@
         renderModelBtn();
         if (!picker.hidden) renderPicker();
         if (!usagePop.hidden) renderUsagePop();
+        break;
+      case 'modelPolicySaved':
+        modelPolicy = m.policy || {};
+        modelPolicyDraft = null;
+        modelPolicyActions = [];
+        modelPolicySaving = false;
+        renderSettings();
+        break;
+      case 'modelPolicySaveError':
+        modelPolicySaving = false;
+        renderSettings();
         break;
       case 'note':
         add(el('div', 'note', esc(m.text)));

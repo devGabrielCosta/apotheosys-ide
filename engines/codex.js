@@ -1,4 +1,5 @@
 'use strict';
+const modelPolicy = require('../lib/model-policy');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -57,7 +58,7 @@ function codexMcpArgs(servers) {
     const inline = {};
     const forward = [];
     Object.entries(env).forEach(([k, v]) => {
-      if (SECRET_ENV.test(k)) {
+      if (SECRET_ENV.test(k) || /^(APO_MODEL_POLICY|APO_MODEL_CATALOG|CODEX_MODELS)$/.test(k)) {
         forward.push(k);
         passEnv[k] = String(v);
       } else inline[k] = String(v);
@@ -77,8 +78,12 @@ function sandboxFor(mode, autonomy) {
 }
 
 function buildCodexArgs(o) {
-  const opts = o || {};
+  const opts = { ...(o || {}) };
   const args = ['exec', '--json', '--skip-git-repo-check'];
+  if (modelPolicy.restricted(opts.modelPolicy, 'gpt')) {
+    Object.assign(opts, modelPolicy.resolve('gpt', opts.model, opts.effort, opts.modelCatalog, opts.modelPolicy, { explicitModel: true, explicitEffort: true }));
+    args.push('-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false');
+  }
   const sandbox = sandboxFor(opts.mode, opts.autonomy);
   if (sandbox !== 'full') args.push('-s', sandbox);
   const model = safeValue(opts.model, 'model');
@@ -301,7 +306,7 @@ class CodexEngine {
 
   argsFor(images) {
     const o = this.opts;
-    return buildCodexArgs({ model: o.model, effort: o.effort, mode: o.mode, autonomy: o.autonomy, cwd: o.cwd, addDirs: o.addDirs, mcpServers: o.mcpServers, resume: this.sessionId, images });
+    return buildCodexArgs({ model: o.model, effort: o.effort, modelPolicy: o.modelPolicy, modelCatalog: o.modelCatalog, mode: o.mode, autonomy: o.autonomy, cwd: o.cwd, addDirs: o.addDirs, mcpServers: o.mcpServers, resume: this.sessionId, images });
   }
 
   prompt(blocks) {

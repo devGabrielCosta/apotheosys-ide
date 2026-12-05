@@ -1,6 +1,7 @@
 'use strict';
 const path = require('path');
 const proc = require('./lib/proc');
+const modelPolicy = require('./lib/model-policy');
 const { findClaude } = require('./engines/claude');
 const { findAgy } = require('./engines/gemini');
 const { findOnPath, onPath } = require('./engines/locate');
@@ -18,17 +19,17 @@ const CLAUDE_MODELS = [
   { id: 'haiku', name: 'Haiku 5.5', description: 'O mais rápido, para respostas rápidas' },
 ];
 
-const EFFORT_SUFFIX = /-(low|medium|high|xhigh)$/;
-const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
+const EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh|max|ultra)$/;
+const EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
 function groupAgyModels(rows) {
   const fams = new Map();
   rows.forEach(({ id, name }) => {
     const m = id.match(EFFORT_SUFFIX);
     const fam = m ? id.slice(0, -m[0].length) : id;
-    const famName = name.replace(/\s*\((Low|Medium|High|XHigh)\)\s*$/i, '').trim();
+    const famName = name.replace(/\s*\((Minimal|Low|Medium|High|XHigh|Max|Ultra)\)\s*$/i, '').trim();
     if (!fams.has(fam)) fams.set(fam, { fam, name: famName, efforts: [] });
-    if (m) fams.get(fam).efforts.push(m[1]);
+    if (m && !fams.get(fam).efforts.includes(m[1])) fams.get(fam).efforts.push(m[1]);
   });
   return [...fams.values()].map((f) => {
     const own = /^gemini/i.test(f.fam);
@@ -149,7 +150,7 @@ function groupGptModels(list) {
     if (!fams.has(fam)) fams.set(fam, { fam, name, efforts: [], ids: {} });
     const f = fams.get(fam);
     const lv = e ? e[1].toLowerCase() : 'default';
-    if (e) f.efforts.push(lv);
+    if (e && !f.efforts.includes(lv)) f.efforts.push(lv);
     for (const effort of m.supportedReasoningEfforts || []) {
       const level = effort.reasoningEffort;
       if (level && !f.efforts.includes(level)) f.efforts.push(level);
@@ -188,7 +189,9 @@ function unifiedChoice(connectedIds) {
 }
 
 async function fetchClaudeUsage(exe, env) {
-  const r = await run(exe, ['-p', '/usage', '--output-format', 'json', '--no-session-persistence'], 40000, undefined, env);
+  const limits = modelPolicy.fromEnv(env || {});
+  const selection = modelPolicy.restricted(limits.policy, 'claude') ? modelPolicy.resolve('claude', 'haiku', 'low', limits.catalog, limits.policy) : null;
+  const r = await run(exe, ['-p', '/usage', '--output-format', 'json', '--no-session-persistence', ...(selection ? ['--model', selection.model, ...(selection.effort ? ['--effort', selection.effort] : []), '--tools', ''] : [])], 40000, undefined, selection ? { ...env, CLAUDE_CODE_EFFORT_LEVEL: selection.effort || '' } : env);
   let text = '';
   try {
     text = JSON.parse(r.out.slice(r.out.indexOf('{'))).result || '';

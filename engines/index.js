@@ -1,4 +1,5 @@
 'use strict';
+const modelPolicy = require('../lib/model-policy');
 const { isLimitError } = require('../limits');
 
 // agyc: Claude pelo Antigravity (agy com os modelos Claude, cota separada "Claude e GPT")
@@ -9,7 +10,7 @@ const PROVIDER_OF = { claude: 'claude', codex: 'gpt', agy: 'gemini', agyc: 'gemi
 const ENGINE_NAME = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity', agyc: 'Claude (via Antigravity)', unified: 'Apotheosys' };
 const DEFAULT_MODEL = { claude: 'sonnet', codex: null, agy: null, agyc: null };
 const CLAUDE_TOOLS = ['Task', 'Bash', 'PowerShell', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'TodoWrite', 'NotebookEdit'];
-const AGY_EFFORT = /-(low|medium|high|xhigh)$/;
+const AGY_EFFORT = /-(minimal|low|medium|high|xhigh|max|ultra)$/;
 
 function engineIdOf(id) {
   return ALIAS[String(id || '').trim().toLowerCase()] || null;
@@ -101,6 +102,8 @@ function instanceOptions(id, req, deps, handlers) {
   const common = {
     cwd: req.cwd,
     pathMappings: req.pathMappings,
+    modelPolicy: req.modelPolicy,
+    modelCatalog: req.modelCatalog,
     autonomy: req.autonomy || 'perguntar',
     systemPrompt: req.systemPrompt || '',
     addDirs: req.addDirs || [],
@@ -155,7 +158,7 @@ function runKey(id, req) {
   const live = LIVE_MODEL.has(id);
   const model = live ? null : req.model || null;
   const effort = live ? null : req.effort || null;
-  return JSON.stringify([req.cwd || '', model, effort, mcp, String(req.systemPrompt || '').length, (req.addDirs || []).join('|'), !!req.web, (req.allowedTools || []).join(',')]);
+  return JSON.stringify([req.cwd || '', model, effort, mcp, String(req.systemPrompt || '').length, (req.addDirs || []).join('|'), !!req.web, (req.allowedTools || []).join(','), req.modelPolicy || {}, modelPolicy.restricted(req.modelPolicy, id) ? req.effort : null]);
 }
 
 function looksLikeLimitReply(text, usage) {
@@ -249,6 +252,7 @@ class EngineRunner {
   async run(req) {
     const r = req || {};
     const id = this.id;
+    if (modelPolicy.restricted(r.modelPolicy, id)) modelPolicy.resolve(id, r.model, r.effort, r.modelCatalog, r.modelPolicy, { explicitModel: true, explicitEffort: true });
     const emit = (ev) => {
       if (r.onEvent) r.onEvent(ev);
     };

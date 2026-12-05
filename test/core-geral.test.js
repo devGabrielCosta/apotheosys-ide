@@ -67,6 +67,24 @@ const { WorktreeManager } = require('../worktrees');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
 
+test('limites de modelos aguardam o turno ativo sem interromper outros trabalhos', async () => {
+  const messages=[];
+  const p=Object.assign(Object.create(ApotheosysProvider.prototype),{engine:{},postSession(){},postMentions(){},engineBusy:()=>true,post:m=>messages.push(m),restartKeepingChat(){throw Error('não deve reiniciar no meio do turno');}});
+  await p.onModelPolicyChanged();
+  assert.equal(p.pendingAccessRestart,true);
+  assert.match(messages[0].text,/após o turno ativo/);
+});
+
+test('sessão retomada recebe atualização e remoção dos limites de modelos uma única vez', () => {
+  let policy={gpt:{enabled:true,models:{'gpt:luna':{enabled:true,efforts:['low']}}}};
+  const p=Object.assign(Object.create(ApotheosysProvider.prototype),{session:{},modelPolicy:()=>policy,modelCatalog:()=>[{value:'gpt:luna',efforts:['low']}]});
+  assert.match(p.modelPolicyNote(),/Limites de modelos/);
+  assert.equal(p.modelPolicyNote(),null);
+  policy={};
+  assert.match(p.modelPolicyNote(),/limites adicionais.*removidos/);
+  assert.equal(p.modelPolicyNote(),null);
+});
+
 test('sessão retomada recebe revogação quando a opção de credenciais é desligada', () => {
   const p = Object.assign(Object.create(ApotheosysProvider.prototype), { session: { chatCredentialsEnabled: true } });
   assert.match(p.credentialPolicyNote(), /permissão anterior.*revogada/);

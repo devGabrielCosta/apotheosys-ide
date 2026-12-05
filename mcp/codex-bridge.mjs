@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import policy from "../lib/codex-policy.js";
+import modelPolicy from "../lib/model-policy.js";
 import paths from "../lib/workspace-paths.js";
 import routing from "../engines/unified.js";
 import codex from "../engines/codex.js";
@@ -14,8 +15,10 @@ const CODEX = process.env.CODEX_PATH || "codex";
 const DEFAULT_TIMEOUT_S = clampTimeout(process.env.CODEX_TIMEOUT_S, 900);
 const LIMIT = /usage limit|rate.?limit|limit (reached|exceeded)|reached your|hit your (usage |rate )?limit|quota (exceeded|exhausted|reached)|exceeded (your |the )?(current )?quota|(usage|credits?) exhausted|resource_exhausted|(status|http|error|code)\W{0,3}429|429 too many|too many requests|out of (credits|usage)/i;
 const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const { policy: modelLimits, catalog: modelCatalog } = modelPolicy.fromEnv();
 let catalog = [];
 try { catalog = JSON.parse(process.env.CODEX_MODELS || "[]"); } catch {}
+catalog = modelPolicy.filterChoices(catalog, modelLimits, 'gpt');
 const tierModels = routing.modelsFromChoices(catalog).codex;
 // depois de bater o limite, não tenta de novo até a hora de voltar (evita turnos perdidos)
 const LIMIT_LOCK_MS = 30 * 60 * 1000;
@@ -98,7 +101,7 @@ async function askGpt(a, ctx) {
   const cwd = resolveCwd(a.cwd ? paths.normalizeText(a.cwd) : undefined);
   const intent = routing.classify(a.prompt).tier;
   const selected = tierModels[intent === "rapido" && a.mode === "edit" ? "construcao" : intent];
-  const model = safeOption(a.model, "model") || (selected && selected.model) || null;
+  let model = safeOption(a.model, "model") || (selected && selected.model) || null;
   const asked = clampTimeout(a.timeout_seconds, DEFAULT_TIMEOUT_S);
   const timeout = BUDGET.minutes ? Math.min(asked, BUDGET.minutes * 60) : asked;
   const access = accessLevel();
@@ -110,13 +113,16 @@ async function askGpt(a, ctx) {
     return text(`LIMITE: o GPT atingiu o limite de uso da conta há pouco (tento de novo em ~${mins} min). Delegue esta parte para outra IA conectada.`, true);
   }
   // Match reasoning to the task; never inherit an expensive global effort silently.
-  const effort = safeOption(a.effort, "effort") || (selected && selected.effort) || (a.mode === "edit" ? "medium" : "low");
+  let effort = safeOption(a.effort, "effort") || (selected && selected.effort) || (a.mode === "edit" ? "medium" : "low");
   if (effort && !EFFORTS.includes(effort)) return text(`Esforço inválido: ${effort}.`, true);
+  try { ({ model, effort } = modelPolicy.resolve('gpt', model, effort, modelCatalog, modelLimits, { explicitModel: !!a.model, explicitEffort: !!a.effort })); }
+  catch (e) { return text(e.message, true); }
   const key = [cwd, sandbox, model || "", effort || ""].join("|");
   const prev = reusable(key, a.nova_conversa === true);
   if (prev) busySessions.add(prev.id);
   const argsFor = (resume) => {
     const args = ["exec", "--json", "--skip-git-repo-check", "-o", outFile];
+    if (modelPolicy.restricted(modelLimits, 'gpt')) args.push('-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false');
     if (sandbox !== "full") args.push("-s", sandbox);
     if (model) args.push("-m", model);
     if (effort) args.push("-c", `model_reasoning_effort="${effort}"`);
@@ -127,15 +133,15 @@ async function askGpt(a, ctx) {
     return args;
   };
   // escada de escalonamento por esforço (o modelo do Codex é o configurado nele)
-  const supported = catalog.find((m) => m.value === `gpt:${model}`);
+  const supported = catalog.find((m) => m.value === `gpt:${model}` || Object.values(m.ids || {}).includes(model));
   // max/ultra remain available by explicit choice, never automatic escalation.
   const LADDER = (supported && supported.efforts && supported.efforts.length ? supported.efforts : ["minimal", "low", "medium", "high", "xhigh"]).filter((e) => e !== "max" && e !== "ultra");
   const at = LADDER.indexOf(effort || "medium");
   const nextEffort = a.escalar !== false && at >= 0 && at < LADDER.length - 1 ? LADDER[Math.max(at + 1, LADDER.indexOf("medium"))] : null;
-  const tail =
+  const tail = (modelPolicy.restricted(modelLimits, 'gpt') ? modelPolicy.guidance(modelLimits, modelCatalog) :
     "\n\nSe este pacote contiver partes independentes e substanciais, divida com seus agentes GPT nativos (spawn_agent ou equivalente disponível), até 3 frentes com nomes, critérios de pronto e arquivos distintos. " +
     "Aguarde todos e consolide os resultados; não crie agentes para uma parte pequena. Prefira Luna para leitura delimitada, Sol para código, e Astra somente quando necessário; respeite os modelos disponíveis e a escolha explícita do usuário. " +
-    "Quando a ferramenta exigir, use fork_turns=none para escolher outro modelo e mande só o pacote da parte. Agentes não devem relançar a tarefa inteira nem dividir recursivamente sem necessidade." +
+    "Quando a ferramenta exigir, use fork_turns=none para escolher outro modelo e mande só o pacote da parte. Agentes não devem relançar a tarefa inteira nem dividir recursivamente sem necessidade.") +
     "\n\nFique no escopo do pacote acima: leia só o que a tarefa precisa (busque o trecho em vez de abrir arquivo inteiro, não rode a suíte toda sem necessidade) e pare assim que o critério de pronto for atingido." +
     (nextEffort ? ESCALATE_TAIL : "") +
     "\n\nNo final, responda só neste formato curto: RESUMO (até 5 linhas) · ARQUIVOS alterados · PENDÊNCIAS.";

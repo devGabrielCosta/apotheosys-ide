@@ -211,6 +211,16 @@ As IAs nunca recebem o valor de uma chave:
   - gasto por IA;
   - as conversas mais caras e os arquivos mais relidos.
 
+### Modelos e esforços permitidos
+
+Em **Configurações do chat → Modelos**, ative os limites do provedor, marque os modelos e os esforços que quer permitir e clique em **Salvar limites**. Você pode, por exemplo, permitir Luna somente em `xhigh`/`max`, Sol em `low`/`medium` e desligar Astra. **Descartar alterações** abandona apenas o rascunho da tela. Cada provedor tem uma lista independente; Claude/GPT oferecidos pelo Antigravity ficam no catálogo dessa conexão.
+
+**Atualizar catálogo** consulta novamente a conexão. A tela mostra somente os modelos e níveis registrados; Claude e provedores sem descoberta dinâmica usam a lista conhecida pela extensão. Se o catálogo não informar esforço, a tela explica isso em vez de oferecer níveis inventados. Quando os limites estão ativos, modelos novos começam bloqueados e um modelo sem nenhum esforço marcado fica indisponível.
+
+A configuração `apotheosys.models.policy` é da máquina e vem sem restrições adicionais. Ela vale para o seletor manual, o roteamento automático, fallback, escalonamento, pontes e tarefas internas de memória/resumo. Pedidos explícitos fora da lista são recusados antes de iniciar o agente; se não sobrar combinação permitida, o provedor fica indisponível. Alterações salvas durante uma execução entram após o turno ativo, sem interrompê-lo.
+
+Com limites ativos, o Apotheosys oferece a ponte da própria IA e usa suas chamadas validadas para dividir o trabalho. Os lançadores nativos de subagentes desse provedor são desabilitados nas execuções controladas para evitar uma escolha interna fora da lista. A restrição se aplica ao fluxo do Apotheosys; não é uma política global para outros aplicativos, ferramentas externas ou CLIs iniciados fora dele.
+
 ### Atalhos
 
 | Atalho | O que faz |

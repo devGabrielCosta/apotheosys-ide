@@ -113,6 +113,28 @@ test('pausa mostra interrupção pendente e permite continuar depois de reabrir 
 });
 
 const user = { type: 'user', text: 'refatora o loader de fases' };
+
+test('configurações mostram modelos e só esforços do catálogo, com controles acessíveis e ações por provedor', () => {
+  const h = harness();
+  h.send({type:'session',modelCatalog:[{id:'gpt',name:'GPT',models:[{value:'gpt:luna',name:'Luna',efforts:['low','xhigh']}]}],modelPolicy:{gpt:{enabled:true,models:{'gpt:luna':{enabled:true,efforts:['xhigh']}}}}});
+  h.send({type:'showSettings',tab:'modelos'});
+  const settings=h.byId.settings;
+  assert.match(settings.innerHTML,/Modelos e esforços permitidos/);
+  assert.match(settings.innerHTML,/data-model-effort="xhigh"/);
+  assert.doesNotMatch(settings.innerHTML,/data-model-effort="ultra"/);
+  assert.match(settings.innerHTML,/aria-pressed="false"[^>]+data-model-effort="low"/);
+  const button={disabled:false,dataset:{modelProvider:'gpt',modelValue:'gpt:luna',modelEffort:'low',modelAllowed:'true'}};
+  settings.dispatch('click',{target:{closest:()=>button}});
+  assert.notEqual(h.posted.at(-1) && h.posted.at(-1).type,'setModelPolicy');
+  assert.match(settings.innerHTML,/Há alterações não salvas/);
+  settings.dispatch('click',{target:{closest:()=>({disabled:false,dataset:{modelSave:'true'}})}});
+  assert.equal(h.posted.at(-1).type,'setModelPolicy');
+  assert.equal(h.posted.at(-1).actions[0].provider,'gpt');
+  assert.equal(h.posted.at(-1).actions[0].effort,'low');
+  assert.equal(h.posted.at(-1).actions[0].allowed,true);
+  h.send({type:'modelPolicySaved',policy:{}});
+  assert.doesNotMatch(settings.innerHTML,/Há alterações não salvas/);
+});
 test('chat e replay exibem subagentes Codex nativos com nomes e estados', () => {
   const events = [user, { type: 'update', update: { sessionUpdate: 'tool_call', toolCallId: 'gpt-parent', kind: 'gpt', nativePromptKey: 'key-1', status: 'in_progress', title: 'Implementar' } },
     { type: 'update', update: { sessionUpdate: 'codex_agents', rootId: 'root-thread', promptKey: 'key-1', list: [

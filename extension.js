@@ -10,6 +10,7 @@ const { GeminiEngine } = require('./engines/gemini');
 const { CodexEngine } = require('./engines/codex');
 const { orchestratorPrompt } = require('./orchestrator/prompt');
 const { credentialGuidance } = require('./lib/credential-policy');
+const modelPolicy = require('./lib/model-policy');
 const { JsonlTail, promptKey } = require('./lib/codex-agents');
 const { PROVIDERS, run, fetchClaudeUsage, fetchGeminiUsage, fetchGptUsage, groupGptModels, unifiedChoice, installSteps, NO_PERMISSION } = require('./providers');
 const { UnifiedEngine } = require('./engines/unified');
@@ -564,6 +565,7 @@ class ApotheosysProvider {
       }),
       vscode.workspace.onDidCloseTextDocument(() => this.postActiveFile()),
       vscode.workspace.onDidChangeConfiguration((e) => {
+        if (e.affectsConfiguration('apotheosys.models.policy')) this.onModelPolicyChanged().catch((err) => this.postError(err));
         if ((e.affectsConfiguration('apotheosys.access') || e.affectsConfiguration('apotheosys.security.allowChatCredentials')) && !this.applyingAccess) this.onAccessChanged().catch((err) => this.postError(err));
         if (e.affectsConfiguration('apotheosys.limits') || e.affectsConfiguration('apotheosys.subagents')) {
           this.postSettings();
@@ -1809,12 +1811,47 @@ class ApotheosysProvider {
     if (config().get('unified.claudeViaAntigravity', true) === false) return false;
     if (this.disabledProviders().has('gemini')) return false;
     const g = this.providers.gemini;
-    return !!(g && g.status === 'connected' && (g.models || []).some((m) => /^gemini:claude/i.test(m.value)));
+    return !!(g && g.status === 'connected' && this.allowedModels('gemini').some((m) => /^gemini:claude/i.test(m.value)));
   }
 
   unifiedMembers() {
     const dis = this.disabledProviders();
-    return ['claude', 'gpt', 'gemini'].filter((id) => !dis.has(id) && this.providers[id] && (this.providers[id].status === 'connected' || this.providers[id].loggedIn));
+    return ['claude', 'gpt', 'gemini'].filter((id) => !dis.has(id) && this.allowedModels(id).length && this.providers[id] && (this.providers[id].status === 'connected' || this.providers[id].loggedIn));
+  }
+
+  modelPolicy() { return config().get('models.policy', {}) || {}; }
+
+  modelCatalog() { return Object.values(this.providers || {}).flatMap(p => p.models || []); }
+
+  modelPolicyEnv() { return { APO_MODEL_POLICY: JSON.stringify(this.modelPolicy()), APO_MODEL_CATALOG: JSON.stringify(this.modelCatalog()) }; }
+
+  allowedModels(id) { return modelPolicy.filterChoices((this.providers[id] && this.providers[id].models) || [], this.modelPolicy(), id); }
+
+  async setModelPolicy(action) {
+    const root = this.parent || this;
+    const save = async () => {
+      const actions = Array.isArray(action) ? action : [action];
+      if (!actions.length || actions.length > 1000) throw new Error('Quantidade inválida de alterações de modelos.');
+      const next = actions.reduce((policy, item) => modelPolicy.patch(policy, this.modelCatalog(), item), this.modelPolicy());
+      await config().update('models.policy', next, vscode.ConfigurationTarget.Global);
+      this.post({ type: 'modelPolicySaved', policy: next });
+      this.postSession();
+    };
+    root._modelPolicyUpdate = (root._modelPolicyUpdate || Promise.resolve()).catch(() => {}).then(save);
+    try { await root._modelPolicyUpdate; }
+    catch (e) { this.post({ type: 'modelPolicySaveError' }); throw e; }
+  }
+
+  async onModelPolicyChanged() {
+    this.postSession();
+    this.postMentions();
+    if (!this.engine) return;
+    if (this.engineBusy()) {
+      this.pendingAccessRestart = true;
+      this.post({ type: 'note', text: 'Limites de modelos salvos. Serão aplicados após o turno ativo, sem interromper o trabalho.' });
+      return;
+    }
+    await this.restartKeepingChat();
   }
 
   orchestratorChoices() {
@@ -1822,7 +1859,7 @@ class ApotheosysProvider {
     const u = unifiedChoice(this.unifiedMembers());
     if (u) list.push(u);
     Object.keys(PROVIDERS).forEach((id) => {
-      if (this.connected(id)) list.push(...(this.providers[id].models || []));
+      if (this.connected(id)) list.push(...this.allowedModels(id));
     });
     return list;
   }
@@ -1857,7 +1894,8 @@ class ApotheosysProvider {
   resolveOrchestrator() {
     const choices = this.orchestratorChoices();
     if (choices.some((c) => c.value === this.orchestrator)) return true;
-    const fallback = choices.find((c) => c.value === DEFAULT_ORCHESTRATOR) || choices[0];
+    const previousProvider = this.orchestrator.split(':')[0];
+    const fallback = choices.find(c => c.value.startsWith(previousProvider + ':')) || choices.find((c) => c.value === DEFAULT_ORCHESTRATOR) || choices[0];
     if (!fallback) return false;
     this.orchestrator = fallback.value;
     return true;
@@ -2178,7 +2216,7 @@ class ApotheosysProvider {
       }
       const maxAge = Number.isFinite(maxAgeMs) ? maxAgeMs : force ? 5 * 60000 : 60000;
       if (last && Date.now() - last.at < maxAge) return;
-      this.usageFetch[id] = USAGE_FETCHERS[id](PROVIDERS[id].exe(config()), acct ? this.acctStore().env(id, acct) : undefined)
+      this.usageFetch[id] = USAGE_FETCHERS[id](PROVIDERS[id].exe(config()), { ...(acct ? this.acctStore().env(id, acct) : {}), ...this.modelPolicyEnv() })
         .then((u) => {
           if (u.ok) {
             if (acct) {
@@ -2333,7 +2371,7 @@ class ApotheosysProvider {
         });
         const exe = PROVIDERS[provider].exe(config());
         for (const id of stale) {
-          const u = await USAGE_FETCHERS.claude(exe, this.acctStore().env('claude', id)).catch(() => null);
+          const u = await USAGE_FETCHERS.claude(exe, { ...this.acctStore().env('claude', id), ...this.modelPolicyEnv() }).catch(() => null);
           if (u && u.ok) {
             this.rememberAccountUsage('claude', id, u);
             changed = true;
@@ -2444,10 +2482,12 @@ class ApotheosysProvider {
       paused: !!(this.session && this.session.paused),
       configOptions: opts,
       orchestrators: choices,
+      modelPolicy: this.modelPolicy(),
+      modelCatalog: Object.entries(this.providers).map(([id, p]) => ({ id, name: PROVIDERS[id] ? PROVIDERS[id].name : id, status: p.status, models: p.models || [] })),
       orchestrator: choices.length ? this.orchestrator : null,
       orchestratorName: this.orchestratorName(),
       effort: this.currentEffort(),
-      subtitle: choices.length ? '' : 'Conecte uma IA para começar',
+      subtitle: choices.length ? '' : Object.keys(this.providers).some(id => this.connected(id)) ? 'Nenhum modelo permitido. Ajuste Configurações → Modelos.' : 'Conecte uma IA para começar',
       engine: kind,
       plans: {
         claude: (this.providers.claude && this.providers.claude.plan) || '',
@@ -3897,6 +3937,13 @@ class ApotheosysProvider {
       case 'setConfig':
         await this.setConfig(m.configId, m.value);
         break;
+      case 'setModelPolicy':
+        await this.setModelPolicy(m.actions || m.action || {});
+        break;
+      case 'refreshModelCatalog':
+        await this.refreshProviders();
+        this.postSession();
+        break;
       case 'newChat':
         await this.newChat();
         break;
@@ -4297,6 +4344,10 @@ class ApotheosysProvider {
     };
     const repoMap = hasProj ? buildRepoMap(cwd) : null;
     this.lastRepoMap = repoMap;
+    const limitsPolicy = this.modelPolicy();
+    const fullCatalog = this.modelCatalog();
+    const policyNote = modelPolicy.guidance(limitsPolicy, fullCatalog);
+    const policyEnv = { APO_MODEL_POLICY: JSON.stringify(limitsPolicy), APO_MODEL_CATALOG: JSON.stringify(fullCatalog) };
     const systemPrompt = orchestratorPrompt({
       cwd,
       lead: kind,
@@ -4313,7 +4364,7 @@ class ApotheosysProvider {
       leanTools: c.get('tools.lean', true) !== false,
       ledger: c.get('livro.enabled', true) !== false,
     });
-    this.lastSystemPromptLen = systemPrompt.length;
+    this.lastSystemPromptLen = systemPrompt.length + policyNote.length;
     const addDirsEnv = bridgeAccess.dirs.join('|');
     const apoServerEnv = {
       APO_CWD: cwd,
@@ -4399,7 +4450,7 @@ class ApotheosysProvider {
           ...this.accountEnv('gpt'),
           CODEX_PATH: PROVIDERS.gpt.exe(c),
           APO_PATH_MAPPINGS: JSON.stringify(c.get('wsl.pathMappings', {})),
-          CODEX_MODELS: JSON.stringify((this.providers.gpt && this.providers.gpt.models) || []),
+          CODEX_MODELS: JSON.stringify(this.allowedModels('gpt')),
           APO_CWD: cwd,
           APO_ACCESS: bridgeAccess.level,
           APO_ADD_DIRS: addDirsEnv,
@@ -4413,7 +4464,7 @@ class ApotheosysProvider {
         },
       },
     };
-    const bridgeIdsFor = (leadKind) => Object.keys(bridges).filter((id) => id !== leadKind && helpers[id] && !(leadKind === 'claude' && id === 'claude'));
+    const bridgeIdsFor = (leadKind) => Object.keys(bridges).filter((id) => helpers[id] && (id !== leadKind || modelPolicy.restricted(limitsPolicy, id)));
     const bridgeIds = bridgeIdsFor(kind);
     const mcpPath = (f) => path.join(this.context.extensionPath, 'mcp', f);
     const rt = nodeRuntime();
@@ -4422,6 +4473,7 @@ class ApotheosysProvider {
     // demanda): neles os servidores do Apotheosys mostram só as mais usadas + uma "outras" (APO_TOOLSET)
     const leanTools = c.get('tools.lean', true) !== false;
     const leadEnv = (leadKind) => ({
+      ...policyEnv,
       APO_CHAT_CREDENTIALS: access.chatCredentials ? '1' : '0',
       ...(leadKind === 'gemini' ? { APO_CALL_DEADLINE_S: String(AGY_CALL_DEADLINE_S) } : {}),
       ...(leanTools && (leadKind === 'gemini' || leadKind === 'gpt') ? { APO_TOOLSET: 'core' } : {}),
@@ -4450,7 +4502,9 @@ class ApotheosysProvider {
       pathMappings: c.get('wsl.pathMappings', {}),
       autonomy: this.autonomy,
       model,
-      systemPrompt,
+      systemPrompt: systemPrompt + policyNote,
+      modelPolicy: limitsPolicy,
+      modelCatalog: fullCatalog,
       addDirs: bridgeAccess.dirs,
       log: (s) => this.output.append(s),
       onUpdate: (u) => this.onUpdate(engine, u),
@@ -4485,7 +4539,7 @@ class ApotheosysProvider {
             singlePerProject: this.singlePerProjectEnabled(),
             leanTools: c.get('tools.lean', true) !== false,
       ledger: c.get('livro.enabled', true) !== false,
-          })),
+          }) + policyNote),
         resume: resumeFrom && resumeFrom.sessionId,
         history: this.transcript,
         mcpServers: (id) => toPlainList(leadOf[id] || id),
@@ -4513,7 +4567,7 @@ class ApotheosysProvider {
         web: access.web,
         exe: { claude: c.get('claudePath'), codex: PROVIDERS.gpt.exe(c), agy: c.get('path'), agyc: c.get('path') },
         // conta da vez de cada IA nesta janela (lida de novo quando o membro reinicia)
-        env: { claude: () => ({ ...nodeRuntime().env, ...this.accountEnv('claude') }), codex: () => this.accountEnv('gpt'), agy: () => this.accountEnv('gemini'), agyc: () => this.accountEnv('gemini') },
+        env: { claude: () => ({ ...nodeRuntime().env, ...this.accountEnv('claude'), ...policyEnv }), codex: () => ({ ...this.accountEnv('gpt'), ...policyEnv }), agy: () => ({ ...this.accountEnv('gemini'), ...policyEnv }), agyc: () => ({ ...this.accountEnv('gemini'), ...policyEnv }) },
         guardSettings: guardSettingsFile(this.storageDir, this.guardLedgerPtr()),
         onModels: (id, list) => (id === 'codex' ? this.onGptModels(list) : null),
       });
@@ -4524,7 +4578,7 @@ class ApotheosysProvider {
         ...common,
         exe: c.get('path'),
         mcpServers: acpServers,
-        env: this.accountEnv('gemini'),
+        env: { ...this.accountEnv('gemini'), ...policyEnv },
         mode: this.permissionModeFor('gemini'),
         resume: resumeFrom && resumeFrom.sessionId,
       });
@@ -4533,7 +4587,7 @@ class ApotheosysProvider {
         ...common,
         kind: 'gpt',
         exe: PROVIDERS.gpt.exe(c),
-        env: this.accountEnv('gpt'),
+        env: { ...this.accountEnv('gpt'), ...policyEnv },
         effort: this.currentEffort(),
         mcpServers: toPlainList('gpt'),
         mode: this.permissionModeFor('gpt'),
@@ -4567,7 +4621,7 @@ class ApotheosysProvider {
         baseTotals: resumeFrom && resumeFrom.totals,
         exe: c.get('claudePath'),
         // ELECTRON_RUN_AS_NODE: o hook do guarda roda com o Node da própria IDE
-        env: { ...nodeRuntime().env, ...this.accountEnv('claude') },
+        env: { ...nodeRuntime().env, ...this.accountEnv('claude'), ...policyEnv },
         guardSettings: guardSettingsFile(this.storageDir, this.guardLedgerPtr()),
         mcpConfig: { mcpServers },
         allowedTools: [...bridgeIds.map((id) => `mcp__${id}__ask_${id}`), ...apoTools, ...ideTools, ...browserTools],
@@ -4971,6 +5025,8 @@ class ApotheosysProvider {
       // o flash do Gemini primeiro: é o mais barato para resumir e validar; quem estiver sem cota vai para o fim
       const order = ['gemini', 'claude', 'gpt'].sort((a, b) => Number(this.quota(a).exhausted) - Number(this.quota(b).exhausted));
       return {
+        modelPolicy: this.modelPolicy(),
+        modelCatalog: this.modelCatalog(),
         claudeExe: this.connected('claude') ? PROVIDERS.claude.exe(c) : null,
         agyExe: this.connected('gemini') ? PROVIDERS.gemini.exe(c) : null,
         gptExe: this.connected('gpt') ? PROVIDERS.gpt.exe(c) : null,
@@ -5474,6 +5530,7 @@ class ApotheosysProvider {
   }
 
   helperAvailable(id) {
+    if (!this.allowedModels(id).length) return false;
     if (this.disabledProviders().has(id) || this.quota(id).exhausted) return false;
     if (this.connected(id)) return true;
     return id === 'gpt' && !!(this.providers.gpt && this.providers.gpt.loggedIn);
@@ -6018,6 +6075,16 @@ class ApotheosysProvider {
       blocks.push({ type: 'resource', resource: { uri: doc.uri.toString(), mimeType: 'text/plain', text: doc.getText() } });
     }
     return blocks;
+  }
+
+  modelPolicyNote() {
+    const guidance = modelPolicy.guidance(this.modelPolicy(), this.modelCatalog());
+    const revision = guidance ? crypto.createHash('sha256').update(guidance).digest('hex') : '';
+    const previous = this.sentModelPolicyRevision !== undefined ? this.sentModelPolicyRevision : this.session && this.session.modelPolicyRevision;
+    if (previous === revision || (previous === undefined && !revision)) return null;
+    this.sentModelPolicyRevision = revision;
+    if (this.session) this.session.modelPolicyRevision = revision;
+    return guidance || '[Configuração atualizada: os limites adicionais de modelos anteriores foram removidos. Use o catálogo e as escolhas atuais do Apotheosys.]';
   }
 
   credentialPolicyNote() {
@@ -6615,6 +6682,8 @@ class ApotheosysProvider {
         const mn = this.memoryNote(text, matchedMemories);
         if (mn) notes.push(mn);
         const credentials = this.credentialPolicyNote();
+        const modelLimits = this.modelPolicyNote();
+        if (modelLimits) notes.push(modelLimits);
         if (credentials) notes.push(credentials);
         if (notes.length) blocks.unshift({ type: 'text', text: notes.join('\n\n') });
         if (engine.kind === 'gemini' || engine.kind === 'gpt' || engine.kind === 'unified') {
@@ -6906,6 +6975,8 @@ class ApotheosysProvider {
       return;
     }
     if (configId === 'orchestrator' || configId === 'effort') {
+      if (configId === 'orchestrator' && !this.orchestratorChoices().some(c => c.value === value)) throw new Error('Modelo bloqueado ou fora do catálogo atual.');
+      if (configId === 'effort' && !((this.currentChoice() && this.currentChoice().efforts) || []).includes(value)) throw new Error('Esforço bloqueado ou fora do catálogo atual.');
       const prevKind = this.orchestrator.split(':')[0];
       const prevName = this.orchestratorName();
       if (configId === 'orchestrator') {
