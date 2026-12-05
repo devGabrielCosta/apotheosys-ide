@@ -68,3 +68,10 @@ test('execução usa credencial sintética em env e mascara a saída sem gravar 
   assert.doesNotMatch(result.stdout, new RegExp(password));
   assert.match(result.stdout, /ENV_TEST_PASSWORD/);
 });
+
+test('execução preserva orçamento numérico e mascara senha curta fornecida em env', async () => {
+  const vault={resolveEnv:async()=>({}),allSecrets:async()=>[]};
+  const result=await runSecure({command:process.execPath,args:['-e','console.log(process.env.MAX_TOKENS,process.env.TEST_PASSWORD)'],env:{MAX_TOKENS:'100',TEST_PASSWORD:'abcd'}},vault);
+  assert.equal(result.exitCode,0);assert.match(result.stdout,/100/);assert.doesNotMatch(result.stdout,/abcd/);
+  assert.match(result.stdout,/ENV_TEST_PASSWORD/);assert.doesNotMatch(result.stdout,/ENV_MAX_TOKENS/);
+});

@@ -352,7 +352,7 @@ class CodexEngine {
         if (this.turn === turn) this.turn = null;
         this.proc = null;
         cleanupImages();
-        agents.close(turn.failure ? 'failed' : 'cancelled');
+        agents.close(!turn.cancelled && fn === reject ? 'failed' : 'cancelled');
         fn(value);
       };
       let child;

@@ -35,6 +35,8 @@ if (args[0] === 'login') {
     send({ type: 'thread.started', thread_id: 'fake-thread-12345678' });
     if (process.env.FAKE_CODEX_AGENTS) {
       for (const id of ['child-alpha', 'child-beta']) send({ type: 'item.completed', item: { id: 'spawn-' + id, type: 'collab_tool_call', tool: 'spawn_agent', sender_thread_id: 'fake-thread-12345678', receiver_thread_ids: [id], prompt: 'Tarefa ' + id, agents_states: { [id]: { status: 'running' } }, status: 'completed' } });
+      if (process.env.FAKE_CODEX_EXIT) { process.exitCode = 7; return; }
+      if (process.env.FAKE_CODEX_PENDING) await new Promise(resolve => setTimeout(resolve, 10000));
       send({ type: 'item.completed', item: { id: 'wait-agents', type: 'collab_tool_call', tool: 'wait', sender_thread_id: 'fake-thread-12345678', receiver_thread_ids: ['child-alpha', 'child-beta'], agents_states: { 'child-alpha': { status: 'completed', message: 'A pronto' }, 'child-beta': { status: 'errored', message: 'B falhou' } }, status: 'completed' } });
     }
     send({ type: 'item.completed', item: { id: 'msg', type: 'agent_message', text: message } });

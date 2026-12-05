@@ -277,7 +277,8 @@ class UnifiedEngine {
     const custom = this.opts.models && this.opts.models[id] && this.opts.models[id][tier];
     const base = (DEFAULT_MODELS[id] && DEFAULT_MODELS[id][tier]) || {};
     const chosen = { ...base, ...((fromChoices && fromChoices[tier]) || {}), ...(custom || {}) };
-    return modelPolicy.resolve(id, chosen.model, chosen.effort, this.opts.modelCatalog, this.opts.modelPolicy);
+    const family = id === 'agyc' ? /^gemini:claude/i : id === 'agy' ? /^gemini:gemini/i : null;
+    return modelPolicy.resolve(id, chosen.model, chosen.effort, this.opts.modelCatalog, this.opts.modelPolicy, { family });
   }
 
   plan(text) {

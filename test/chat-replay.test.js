@@ -171,6 +171,15 @@ test('painel soma agentes GPT por modelo em execução e replay sem duplicar rec
   assert.equal(combined.byModel['gpt-6.2-astra'].tokens, 350);
 });
 
+test('rodapé deixa explícito que agentes estão incluídos no total e cache usa entrada consolidada', () => {
+  const h=harness();h.send(user);
+  h.send({type:'update',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Feito'}}});
+  h.send({type:'turnEnd',usage:{input:10000,output:100},agents:{gpt:{tokens:50000,input:10000,cacheRead:39000,output:1000}}});
+  const text=h.texts().join('\n');
+  assert.match(text,/59k entrada/);assert.match(text,/66% do cache/);
+  assert.match(text,/inclui agentes: 50k tokens/);
+});
+
 test('painel apresenta agentes mesmo quando o turno falha e identifica modelo legado desconhecido', () => {
   const h = harness();
   h.byId.usagePop.hidden = false;

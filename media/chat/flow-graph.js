@@ -377,12 +377,13 @@
         const f = (curTurn && curTurn._flow) || createFlow();
         const last = f.rows[f.rows.length - 1];
         const parallel = last && last.agents && last.nodes.some((n) => n.status === 'running');
-        const node = makeNode(f, id, { status: 'running', eng: d.kind === 'agent' ? 'claude' : d.kind, tool: t, parentId: d.nativeParentId || null });
-        const parentRow = d.nativeParentId ? f.rows.findIndex(r => r.nodes.some(n => n.id === d.nativeParentId)) : -1;
+        const parentId = d.nativeParentId && f.nodes.has(d.nativeParentId) ? d.nativeParentId : null;
+        const node = makeNode(f, id, { status: 'running', eng: d.kind === 'agent' ? 'claude' : d.kind, tool: t, parentId });
+        const parentRow = parentId ? f.rows.findIndex(r => r.nodes.some(n => n.id === parentId)) : -1;
         if (parentRow >= 0 && f.rows[parentRow + 1] && f.rows[parentRow + 1].agents) {
           const row = f.rows[parentRow + 1];
           row.el.appendChild(node.el); row.nodes.push(node); scheduleDraw(f);
-        } else if (parallel && !d.nativeParentId) {
+        } else if (parallel && !parentId) {
           last.el.appendChild(node.el);
           last.nodes.push(node);
           scheduleDraw(f);
@@ -589,14 +590,15 @@
       const edgeSpecs = [];
       const want = new Set();
       for (let r = 1; r < f.rows.length; r++) {
-        const prev = f.rows[r - 1].nodes;
         const curr = f.rows[r].nodes;
+        const prev = [...new Set([...f.rows[r - 1].nodes, ...curr.map(n => f.nodes.get(n.parentId)).filter(Boolean)])];
         for (let i = 0; i < prev.length; i++) {
           const a = prev[i];
           const ra = rects.get(a.id);
           if (!ra) continue;
           for (let j = 0; j < curr.length; j++) {
             const b = curr[j];
+            if (!b.parentId && !f.rows[r - 1].nodes.includes(a)) continue;
             if (b.parentId && b.parentId !== a.id) continue;
             const rb = rects.get(b.id);
             if (!rb) continue;

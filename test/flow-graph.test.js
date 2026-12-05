@@ -84,6 +84,16 @@ test('árvore Codex coloca irmãos no mesmo nível e conserva pai, modelo e esta
   assert.equal(f.nodes.get('codex:alpha').model, 'gpt-6-luna');
 });
 
+test('árvore reconhece root como orquestrador e agrupa agentes com pai desconhecido', () => {
+  const {mgr,f}=loadFlow();assert.ok(f.nodes.has('root'));
+  for(const [id,parent] of [['a','root'],['b','root'],['c','missing'],['d','missing']]) {
+    mgr.agentNode({data:{kind:'gpt',nativeAgent:true,nativeParentId:parent,status:'in_progress'},node:fakeEl()},id);
+  }
+  assert.equal(f.nodes.get('a').parentId,'root');assert.equal(f.nodes.get('b').parentId,'root');
+  assert.equal(f.nodes.get('c').parentId,null);assert.equal(f.nodes.get('d').parentId,null);
+  assert.ok(f.rows.some(row=>['a','b','c','d'].every(id=>row.nodes.some(n=>n.id===id))));
+});
+
 test('desenho: agente em segundo plano do Claude segue rodando depois do fim da resposta até avisar que terminou', () => {
   const { mgr, f } = loadFlow();
   const t = { data: {}, node: fakeEl() };

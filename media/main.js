@@ -1106,7 +1106,7 @@
         // o que os agentes das pontes (ask_*) gastaram neste turno
         if (m.agents && typeof m.agents === 'object') {
           const ag = Object.values(m.agents).reduce((t, a) => t + (Number(a && a.tokens) || 0), 0);
-          if (ag) parts.push(`agentes: ${fmt(ag)}`);
+          if (ag) parts.push(`inclui agentes: ${fmt(ag)} tokens`);
         }
         const footer = ensureTurnFooter(turn);
         const meta = el('div', 'turn-meta', esc(parts.filter(Boolean).join(' · ')));

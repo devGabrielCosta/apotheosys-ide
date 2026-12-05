@@ -284,6 +284,18 @@ test('pausar preserva pedido, progresso e fila; continuar após reabrir retoma s
   } finally { if (finish) finish({ stopReason: 'cancelled' }); p.cleanup(); other.cleanup(); }
 });
 
+test('continuar pausa repassa a escolha de anexar editor ao prompt', async () => {
+  const p=makeProvider({});
+  try {
+    p.saveSession=()=>{};const calls=[];p.prompt=async(...args)=>calls.push(args);
+    for(const attach of [true,false]) {
+      p.session={paused:{text:'Continue',attach,label:'arquivo',queue:[]}};
+      await p.resumePausedExecution();assert.equal(calls.at(-1)[1],attach);
+      assert.equal(calls.at(-1)[2],'arquivo');
+    }
+  } finally {p.cleanup();}
+});
+
 test('failover: prompt novo durante a troca de engine vai para a fila, sem rodar em paralelo', async () => {
   let active = 0;
   let maxActive = 0;

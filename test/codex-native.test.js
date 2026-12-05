@@ -31,6 +31,25 @@ test('engine GPT direto repassa os agentes nativos e preserva recibo único de u
   assert.equal(result.usage.input + result.usage.cacheRead + result.usage.output, 110);
 });
 
+test('saída não zero sem turn.failed marca subagentes pendentes como falha', async t => {
+  const {dir,exe}=fixture(t),updates=[];
+  const engine=new CodexEngine({exe,cwd:dir,env:{FAKE_CODEX_AGENTS:'1',FAKE_CODEX_EXIT:'1'},log:()=>{},onUpdate:u=>updates.push(u),onExit:()=>{}});
+  t.after(()=>engine.dispose());await assert.rejects(engine.prompt([{type:'text',text:'verifique'}]),/código 7/);
+  const last=new Map(updates.filter(u=>u.sessionUpdate==='codex_agents').flatMap(u=>u.list.map(n=>[n.id,n])));
+  assert.equal(last.get('child-alpha').status,'failed');assert.equal(last.get('child-beta').status,'failed');
+});
+
+test('cancelamento solicitado continua interrompendo subagentes sem marcar falha', {timeout:15000}, async t => {
+  const {dir,exe}=fixture(t),updates=[];
+  const engine=new CodexEngine({exe,cwd:dir,env:{FAKE_CODEX_AGENTS:'1',FAKE_CODEX_PENDING:'1'},log:()=>{},onUpdate:u=>{
+    updates.push(u);if(u.sessionUpdate==='codex_agents' && u.list.some(n=>n.status==='in_progress'))setImmediate(()=>engine.cancel());
+  },onExit:()=>{}});
+  t.after(()=>engine.dispose());const result=await engine.prompt([{type:'text',text:'verifique'}]);
+  assert.equal(result.stopReason,'cancelled');
+  const last=new Map(updates.filter(u=>u.sessionUpdate==='codex_agents').flatMap(u=>u.list.map(n=>[n.id,n])));
+  assert.equal(last.get('child-alpha').status,'cancelled');assert.equal(last.get('child-beta').status,'cancelled');
+});
+
 test('ponte transmite a árvore separada dos recibos e não retoma a mesma thread em paralelo', async t => {
   const { dir, exe } = fixture(t);
   const events = path.join(dir, 'agents.jsonl'), usage = path.join(dir, 'usage.jsonl'), log = path.join(dir, 'calls.jsonl');

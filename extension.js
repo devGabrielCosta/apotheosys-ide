@@ -6051,7 +6051,7 @@ class ApotheosysProvider {
     const text = 'Retome a execução pausada do pedido abaixo, usando o histórico e o Livro deste chat. ' +
       'Confira o estado do que ficou em andamento antes de agir; preserve o que já foi concluído e não repita operações externas já realizadas.\n\nPedido original:\n' + paused.text;
     this.post({ type: 'userBubble', text: 'Continuar execução pausada', label: 'Retomar' });
-    await this.prompt(text, false, paused.label, [], { resumePaused: true });
+    await this.prompt(text, !!paused.attach, paused.label, [], { resumePaused: true });
   }
 
   buildPrompt(text, attach, images) {

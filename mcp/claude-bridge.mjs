@@ -3,6 +3,7 @@ import { serve, runChild, resolveCwd, safeOption, clampTimeout, accessLevel, val
 import modelPolicy from '../lib/model-policy.js';
 const { policy: modelLimits, catalog: modelCatalog } = modelPolicy.fromEnv();
 const allowedModels = modelPolicy.filterChoices(modelCatalog.filter(c => c.value.startsWith('claude:')), modelLimits, 'claude');
+const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 // degraus do escalonamento: o agente que responder ESCALAR sobe um
 const CLAUDE_LADDER = ["haiku", "sonnet", "opus"].filter(m => !modelPolicy.restricted(modelLimits, 'claude') || allowedModels.some(c => c.value === 'claude:' + m));
 
@@ -59,7 +60,7 @@ const TOOLS = [
         cwd: { type: "string", description: "Pasta do projeto (caminho absoluto)." },
         mode: { type: "string", enum: ["plan", "edit"], description: "plan (padrão) só lê; edit pode editar arquivos." },
         model: { type: "string", description: "opus, sonnet (padrão) ou haiku." },
-        effort: { type: 'string', enum: modelPolicy.LEVELS, description: 'Esforço permitido nas configurações de modelos.' },
+        effort: { type: 'string', enum: CLAUDE_EFFORTS, description: 'Esforço permitido nas configurações de modelos.' },
         agent: { type: "string", description: "Nome opcional de um agente de .claude/agents para assumir a tarefa." },
         nova_conversa: {
           type: "boolean",
@@ -84,6 +85,8 @@ async function askClaude(a, ctx) {
   // sem modelo pedido: leitura e análise (mode plan) vão no degrau leve; o ESCALAR sobe se não der
   let model = safeOption(a.model, "model") || (a.mode === "edit" ? "sonnet" : "haiku");
   let effort = safeOption(a.effort, 'effort');
+  const choice = modelCatalog.find(c => c.value === 'claude:' + model);
+  if (effort && !(choice && choice.efforts && choice.efforts.length ? choice.efforts : CLAUDE_EFFORTS).includes(effort)) return text(`Esforço inválido para Claude: ${effort}.`, true);
   try { ({ model, effort } = modelPolicy.resolve('claude', model, effort, modelCatalog, modelLimits, { explicitModel: !!a.model, explicitEffort: !!a.effort })); }
   catch (e) { return text(e.message, true); }
   if (!MODELS.test(model)) return text(`Modelo desconhecido: ${model}. Use opus, sonnet ou haiku.`, true);

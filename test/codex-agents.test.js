@@ -56,3 +56,17 @@ test('leitor de telemetria espera linha completa e preserva UTF-8 e offset', t =
   tail.read(file, e => seen.push(e));
   assert.deepEqual(seen, [{ name: 'revisão' }]);
 });
+
+test('leitor pula linha maior que 1 MiB e continua após newline, append e truncamento', t => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'apo-agent-long-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const file=path.join(dir,'events.jsonl'),tail=new JsonlTail(),seen=[];
+  fs.writeFileSync(file,'x'.repeat(2*1024*1024+17));
+  for(let i=0;i<4;i++)tail.read(file,e=>seen.push(e));
+  assert.equal(tail.offset,fs.statSync(file).size);assert.ok(tail.partial.length<=1024*1024);
+  fs.appendFileSync(file,'{"fake":true}\n{"name":"revisão"}\n');
+  tail.read(file,e=>seen.push(e));tail.read(file,e=>seen.push(e));
+  assert.deepEqual(seen,[{name:'revisão'}]);
+  fs.writeFileSync(file,'{"new":true}\n');tail.read(file,e=>seen.push(e));
+  assert.deepEqual(seen,[{name:'revisão'},{new:true}]);
+});

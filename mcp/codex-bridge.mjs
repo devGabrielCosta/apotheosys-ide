@@ -222,7 +222,8 @@ async function askGpt(a, ctx) {
       const from = effort || "medium";
       if (!nextEffort) return text(`[O GPT (esforço ${from}) pediu um modelo maior, mas este já é o esforço máximo. O que ele disse:]\n\n${esc}`);
       ctx.progress(`GPT pediu escalonamento: esforço ${from} -> ${nextEffort}`);
-      const up = await askGpt({ ...a, _telemetryPrompt: a._telemetryPrompt || a.prompt, effort: nextEffort, nova_conversa: true, prompt: escalatedPrompt(a.prompt, `o GPT com esforço ${from}`, esc) }, ctx);
+      const escalationModel = supported && supported.ids ? supported.ids[nextEffort] || supported.ids.default || model : model;
+      const up = await askGpt({ ...a, model: escalationModel, _telemetryPrompt: a._telemetryPrompt || a.prompt, effort: nextEffort, nova_conversa: true, prompt: escalatedPrompt(a.prompt, `o GPT com esforço ${from}`, esc) }, ctx);
       return prefixed(up, `[escalei o GPT de esforço ${from} para ${nextEffort}: ${esc.split(/\r?\n/)[0].slice(0, 200)}]\n\n`);
     }
     if (LIMIT.test(r.err + r.out + last)) limitUntil = Date.now() + LIMIT_LOCK_MS;
